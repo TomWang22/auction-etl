@@ -162,6 +162,7 @@ propagate_catalog_identity_to_siblings = (
 )
 catalog_identity_groups = collection_shelf.catalog_identity_groups
 fill_same_catalog_identities = collection_shelf.fill_same_catalog_identities
+title_identity_groups = collection_shelf.title_identity_groups
 listing_url_for_copy = collection_shelf.listing_url_for_copy
 apply_common_record_fields = collection_shelf.apply_common_record_fields
 save_owned_copy = collection_shelf.save_owned_copy
@@ -1009,11 +1010,14 @@ def _show_fill_status() -> None:
     if status == "catalogs-filled":
         stats = st.session_state.pop("collection-shelf-catalog-stats", {}) or {}
         copied = int(stats.get("copied") or 0)
+        title_copied = int(stats.get("title_copied") or 0)
         filled = int(stats.get("filled_search") or 0)
         searched = int(stats.get("searched") or 0)
         skipped = int(stats.get("skipped") or 0)
+        catalog_copied = max(copied - title_copied, 0)
         st.success(
-            f"Filled {copied} same-catalog copies without Discogs. "
+            f"Filled {catalog_copied} same-catalog and {title_copied} "
+            f"same-title copies (catalog/matrix from Discogs pressing). "
             f"Searched {searched} catalogs and filled {filled}. "
             f"{skipped} still need a pick."
         )
@@ -1035,21 +1039,31 @@ def _render_catalog_fill(
     account_id: str,
     user_id: str,
 ) -> None:
-    """Same catalogs inherit identity. Leftover catalogs get one Discogs search."""
+    """Same catalogs/titles inherit Discogs identity (including matrix)."""
 
     rows = frame.to_dict("records")
     groups = catalog_identity_groups(rows)
+    title_groups = title_identity_groups(rows)
     copyable = [group for group in groups if group.pressing_id is not None]
+    title_copyable = [
+        group for group in title_groups if group.pressing_id is not None
+    ]
     searchable = [group for group in groups if group.needs_search]
-    if not copyable and not searchable:
+    if not copyable and not searchable and not title_copyable:
         return
     sibling_copies = sum(max(len(group.copies) - 1, 0) for group in copyable)
+    title_siblings = sum(max(len(group.copies) - 1, 0) for group in title_copyable)
     st.caption(
         f"{sibling_copies} copies share a catalog already identified. "
+        f"{title_siblings} copies share a title with a Discogs pressing "
+        "(catalog/matrix reuse, no extra search). "
         f"{len(searchable)} catalogs still need Discogs. "
-        "One search per leftover catalog. Condition stays on each copy."
+        "Condition stays on each copy."
     )
-    if not st.button("Fill same catalogs", key="collection-fill-catalogs"):
+    if not st.button(
+        "Fill same catalogs & titles",
+        key="collection-fill-catalogs",
+    ):
         return
     client = DiscogsClient(timeout=8.0) if searchable else None
     stats = fill_same_catalog_identities(

@@ -283,7 +283,7 @@ Do **not** “fix” scrape failures by enabling headless or by pointing cloud h
 
 - Warehouse key is **listing id**, not title. Two sales of the same album are two rows (correct for market history).
 - Discogs matching folds title/artist aliases via `canonical_title_key` / `canonical_artist_key` so identity fill does not invent a second pressing for “鄧麗君” vs “Teresa Teng”.
-- **My collection:** same **catalog** (folded) can inherit Discogs identity across copies without another HTTP call; condition stays per copy.
+- **My collection:** same **catalog** (folded) or same **canonical title** (+ artist) can inherit Discogs identity — including `matrix_number` already stored from the Discogs API — across copies without another HTTP call; condition stays per copy.
 - Do not collapse two different listing ids into one auction row because titles match — that would destroy provenance.
 
 ---
@@ -358,4 +358,4 @@ is dominated by Python over the kept pile, not by SQL (~0.5s).
 - DB: `DATABASE_URL=postgresql+psycopg://auction:auction@127.0.0.1:5544/auction_warehouse`
 - UI: `https://localhost:8501` with mkcert TLS
 - GitHub is the promotion boundary; cloud must not attach to loopback Postgres
-- Specs: `docs/superpowers/specs/2026-11-21-local-recoverability-design.md`, `2026-11-21-headed-purchase-ingest-design.md`, `2026-11-21-recordcity-bulk-invoice-design.md`
+- Specs: `docs/superpowers/specs/2026-11-21-local-recoverability-design.md`, `2026-11-21-headed-purchase-ingest-design.md`, `2026-11-21-recordcity-bulk-invoice-design.md`, `2026-11-21-discogs-title-match-design.md`

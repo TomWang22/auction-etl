@@ -49,6 +49,8 @@ from auction_etl.services.discogs_client import (
 )
 from auction_etl.services.discogs_fill import apply_release_choice, assign_known_pressing
 from auction_etl.services.discogs_identity import (
+    canonical_artist_key,
+    canonical_title_key,
     catalog_has_range,
     catno_locks_listing,
     fold_catalog,
@@ -898,6 +900,20 @@ class CatalogIdentityGroup:
     donor: dict[str, Any] | None = None
 
 
+@dataclass(frozen=True)
+class TitleIdentityGroup:
+    """Copies that share one canonical title, ready to inherit a Discogs pressing."""
+
+    title_key: str
+    artist_key: str
+    copies: tuple[tuple[str, str], ...]
+    rows: tuple[dict[str, Any], ...]
+    pressing_id: int | None
+    thumb_url: str | None
+    needs_search: bool
+    donor: dict[str, Any] | None = None
+
+
 def _copy_key(row: dict[str, Any]) -> tuple[str, str] | None:
     marketplace = str(row.get("marketplace") or "").strip().lower()
     listing_id = str(row.get("listing_id") or "").strip()
@@ -1014,6 +1030,188 @@ def catalog_identity_groups(
             )
         )
     return groups
+
+
+def _row_title_text(row: dict[str, Any]) -> str:
+    """Album-ish title for sibling matching.
+
+    Prefer explicit album_title. Listing titles often end with shop noise
+    ``(CBS SONY) (25AH-191) (3211316)`` — strip trailing parentheses so
+    ``Momoe Yamaguchi - Shunkinsho (CBS SONY)`` groups with ``Shunkinsho``.
+    """
+
+    for field in ("album_title", "listing_title", "title"):
+        text = str(row.get(field) or "").strip()
+        if not text or text.casefold() in {"nan", "none", "nat"}:
+            continue
+        if field != "album_title":
+            cleaned = text
+            while True:
+                match = re.search(r"\([^)]*\)\s*$", cleaned)
+                if match is None:
+                    break
+                cleaned = cleaned[: match.start()].strip(" -")
+            text = cleaned or text
+        return text
+    return ""
+
+
+def _row_artist_text(row: dict[str, Any]) -> str:
+    for field in ("artist_name", "artist"):
+        text = str(row.get(field) or "").strip()
+        if text and text.casefold() not in {"nan", "none", "nat"}:
+            return text
+    return ""
+
+
+def title_identity_groups(
+    rows: Sequence[dict[str, Any]],
+) -> list[TitleIdentityGroup]:
+    """Group shelf copies by canonical artist+title for same-pressing reuse."""
+
+    buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in rows:
+        media = row.get("manual_media_type") or row.get("media_type")
+        if collection_bulk_lot(media):
+            continue
+        if _copy_key(row) is None:
+            continue
+        title_key = canonical_title_key(_row_title_text(row))
+        if not title_key:
+            continue
+        artist_key = canonical_artist_key(_row_artist_text(row)) or ""
+        buckets.setdefault((artist_key, title_key), []).append(row)
+
+    groups: list[TitleIdentityGroup] = []
+    for (artist_key, title_key), copies in buckets.items():
+        keys: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        identified: list[dict[str, Any]] = []
+        pressing_ids: set[int] = set()
+        for row in copies:
+            key = _copy_key(row)
+            if key is None or key in seen:
+                continue
+            seen.add(key)
+            keys.append(key)
+            pressing_id = _row_pressing_id(row)
+            if pressing_id is not None:
+                identified.append(row)
+                pressing_ids.add(pressing_id)
+        # Only reuse when exactly one Discogs pressing is already accepted.
+        donor = identified[0] if len(pressing_ids) == 1 else None
+        pressing_id = next(iter(pressing_ids)) if len(pressing_ids) == 1 else None
+        if len(keys) < 2 and pressing_id is None:
+            continue
+        groups.append(
+            TitleIdentityGroup(
+                title_key=title_key,
+                artist_key=artist_key,
+                copies=tuple(keys),
+                rows=tuple(copies),
+                pressing_id=pressing_id,
+                thumb_url=(
+                    str(donor.get("discogs_thumb_url") or "").strip() or None
+                    if donor
+                    else None
+                ),
+                needs_search=False,
+                donor=donor,
+            )
+        )
+    return groups
+
+
+def fill_same_title_identities(
+    engine: Engine,
+    *,
+    account_id: str,
+    user_id: str,
+    rows: Sequence[dict[str, Any]],
+) -> dict[str, int]:
+    """Copy Discogs pressing/catalog/matrix onto same-title siblings.
+
+    Only runs when a donor copy already has a pressing_id (accepted Discogs
+    identity). Does not search Discogs — that stays on catalog fill.
+    """
+
+    stats = {"copied": 0, "skipped": 0}
+    for group in title_identity_groups(rows):
+        if group.pressing_id is None or group.donor is None:
+            stats["skipped"] += 1
+            continue
+        values = identity_values_from_row(group.donor)
+        donor_key = _copy_key(group.donor)
+        for marketplace, listing_id in group.copies:
+            if donor_key == (marketplace, listing_id):
+                continue
+            # Skip recipients that already have a different pressing.
+            recipient = next(
+                (
+                    row
+                    for row in group.rows
+                    if _copy_key(row) == (marketplace, listing_id)
+                ),
+                None,
+            )
+            existing = _row_pressing_id(recipient) if recipient else None
+            if existing is not None and existing != group.pressing_id:
+                continue
+            if not ensure_anatomy_copy(
+                engine,
+                account_id=account_id,
+                user_id=user_id,
+                marketplace=marketplace,
+                listing_id=listing_id,
+            ):
+                continue
+            assign_known_pressing(
+                engine,
+                marketplace=marketplace,
+                listing_id=listing_id,
+                pressing_id=group.pressing_id,
+                thumb_url=group.thumb_url,
+            )
+            if values:
+                save_copy_anatomy(
+                    engine,
+                    account_id=account_id,
+                    user_id=user_id,
+                    marketplace=marketplace,
+                    listing_id=listing_id,
+                    values=values,
+                )
+            # Keep owned_copy.catalog_number when Discogs supplied one.
+            catalog = str(values.get("manual_catalog_number") or "").strip()
+            if catalog:
+                with engine.begin() as connection:
+                    connection.execute(
+                        text(
+                            """
+                            UPDATE warehouse.owned_copy
+                            SET catalog_number = COALESCE(
+                                    NULLIF(btrim(catalog_number), ''),
+                                    :catalog_number
+                                ),
+                                pressing_id = :pressing_id,
+                                updated_at = now()
+                            WHERE account_id = CAST(:account_id AS uuid)
+                              AND lower(btrim(source)) =
+                                  lower(btrim(:marketplace))
+                              AND external_id::text =
+                                  CAST(:listing_id AS text)
+                            """
+                        ),
+                        {
+                            "account_id": account_id,
+                            "marketplace": marketplace,
+                            "listing_id": listing_id,
+                            "catalog_number": catalog,
+                            "pressing_id": group.pressing_id,
+                        },
+                    )
+            stats["copied"] += 1
+    return stats
 
 
 def unique_catalog_release_id(
@@ -1161,6 +1359,16 @@ def fill_same_catalog_identities(
             thumb_url=applied.get("discogs_thumb_url"),
         )
         stats["filled_search"] += 1
+    # After catalog families, reuse Discogs pressings across same-title copies
+    # so matrix/catalog from the API fill without another search.
+    title_stats = fill_same_title_identities(
+        engine,
+        account_id=account_id,
+        user_id=user_id,
+        rows=rows,
+    )
+    stats["title_copied"] = int(title_stats.get("copied") or 0)
+    stats["copied"] = int(stats.get("copied") or 0) + stats["title_copied"]
     return stats
 
 

@@ -1585,7 +1585,10 @@ def search_artist(artist: str | None, title: str | None = None) -> str | None:
     """Latin Discogs artist query; drop barcodes and map tracked CJK names."""
     for latin, local_names in (
         ("Teresa Teng", ("テレサ", "テレサ・テン", "鄧麗君", "邓丽君", "teresa", "deng lijun")),
-        ("Momoe Yamaguchi", ("山口百恵", "山口百惠", "百恵", "momoe", "yamaguchi")),
+        (
+            "Momoe Yamaguchi",
+            ("山口百恵", "山口百惠", "百恵", "momoe", "yamaguchi", "yamguchi"),
+        ),
         ("Akina Nakamori", ("中森明菜", "明菜", "nakamori")),
         ("Anita Mui", ("梅艷芳", "梅艳芳", "anita mui")),
     ):
@@ -1946,6 +1949,8 @@ _ARTIST_EQUIVALENCE_GROUPS = (
         "Momoe Yamaguchi",
         "Yamaguchi Momoe",
         "Momoe",
+        "Yamguchi",
+        "Momoe Yamguchi",
         "山口百恵",
         "山口百惠",
         "百恵",

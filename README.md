@@ -52,7 +52,7 @@ Measured latency and warehouse counts: [docs/superpowers/specs/2026-11-19-perfor
 
 **Buyee completeness:** every closed-watchlist identity must be in the warehouse with a listing ID, title, and JPY sold price. Live item-detail pages are extra enrichment, not the identity itself.
 
-**My collection bills:** prefer **Import Buyee packages (headed)** or **Import eBay purchases (headed)** on My collection (Package Information PDFs / purchase history). File drop remains the fallback (Buyee invoice PDF, eBay order HTML, Record City paste). Album title and item price stay as they are; shipping/tax/fees come from the bill. **Leave out** / **Leave out all pending** remove unrelated queued rows without writing the shelf; dismiss skips packages/orders on later headed runs. Record City bulk invoices (`[Shipping]` + many line items) become one confirm row per line with shipping split across copies.
+**My collection bills:** prefer **Import Buyee packages (headed)** or **Import eBay purchases (headed)** on My collection (Package Information PDFs / purchase history). File drop remains the fallback (Buyee invoice PDF, eBay order HTML, Record City paste). Album title and item price stay as they are; shipping/tax/fees come from the bill. **Leave out** / **Leave out all pending** remove unrelated queued rows without writing the shelf; dismiss skips packages/orders on later headed runs. Record City bulk invoices (`[Shipping]` + many line items) become one confirm row per line with shipping split across copies. **Fill same catalogs & titles** reuses a Discogs pressing (catalog + matrix from the API) onto other copies of that album without another search.
 
 ## Architecture overview
 
