@@ -133,6 +133,7 @@ _psql "SELECT name||E'\t'||setting||E'\t'||source FROM pg_settings ORDER BY name
 _psql "SELECT extname||E'\t'||extversion FROM pg_extension ORDER BY 1" >"$OUTDIR/${LABEL}-extensions.tsv"
 _psql "SELECT schemaname||E'\t'||tablename FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema') ORDER BY schemaname, tablename" >"$OUTDIR/${LABEL}-schemas.tsv"
 _psql "SELECT schemaname||E'\t'||relname||E'\t'||n_live_tup FROM pg_stat_user_tables ORDER BY schemaname, relname" >"$OUTDIR/${LABEL}-table-counts.tsv"
+_psql "SELECT schemaname||E'\t'||indexname||E'\t'||tablename||E'\t'||indexdef FROM pg_indexes WHERE schemaname NOT IN ('pg_catalog','information_schema') ORDER BY schemaname, indexname" >"$OUTDIR/${LABEL}-indexes.tsv"
 
 size_dump="$(ls -lh "$OUTDIR/${LABEL}.dump" 2>/dev/null | awk '{print $5}')"
 size_sql="$(ls -lh "$OUTDIR/${LABEL}.sql.gz" 2>/dev/null | awk '{print $5}')"
@@ -146,7 +147,8 @@ for required in \
   "$OUTDIR/${LABEL}-pg_settings.tsv" \
   "$OUTDIR/${LABEL}-extensions.tsv" \
   "$OUTDIR/${LABEL}-schemas.tsv" \
-  "$OUTDIR/${LABEL}-table-counts.tsv"
+  "$OUTDIR/${LABEL}-table-counts.tsv" \
+  "$OUTDIR/${LABEL}-indexes.tsv"
 do
   if [[ ! -s "$required" ]]; then
     echo "Missing or empty ${required}" >&2
@@ -157,6 +159,21 @@ done
 if [[ "$FAILURES" -gt 0 ]]; then
   echo "Backup validation failed (${FAILURES} issue(s)): $OUTDIR" >&2
   exit 1
+fi
+
+# Keep only this newest backup folder (rolling retention).
+if [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
+  AUCTION_BACKUP_BASE="$BACKUP_BASE" AUCTION_BACKUP_KEEP="$OUTDIR" \
+    "${REPO_ROOT}/.venv/bin/python" - <<'PY'
+import os
+from pathlib import Path
+from auction_etl.services.local_warehouse_backup import prune_old_backups
+
+base = Path(os.environ["AUCTION_BACKUP_BASE"])
+keep = Path(os.environ["AUCTION_BACKUP_KEEP"])
+removed = prune_old_backups(base, keep=keep)
+print(f"Pruned {len(removed)} older backup folder(s); kept {keep}")
+PY
 fi
 
 echo "Backup complete: $OUTDIR"

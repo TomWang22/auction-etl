@@ -66,6 +66,16 @@ def test_should_run_debounced_backup_window() -> None:
     assert should_run_debounced_backup(161.0, 100.0, debounce_seconds=60.0)
 
 
+def test_backup_script_captures_indexes_and_prunes() -> None:
+    root = Path(__file__).resolve().parents[1]
+    script = (root / "scripts" / "backup-auction-warehouse.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "indexes.tsv" in script
+    assert "pg_indexes" in script
+    assert "prune_old_backups" in script
+
+
 def test_scrub_worker_environment_strips_cursor_sandbox() -> None:
     env = {
         "HOME": "/Users/tom",
