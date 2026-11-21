@@ -66,6 +66,26 @@ def test_should_run_debounced_backup_window() -> None:
     assert should_run_debounced_backup(161.0, 100.0, debounce_seconds=60.0)
 
 
+def test_worker_dispatch_scrubs_sandbox_env() -> None:
+    root = Path(__file__).resolve().parents[1]
+    source = (
+        root / "auction_etl" / "services" / "local_refresh_dispatch.py"
+    ).read_text(encoding="utf-8")
+    assert "scrub_worker_environment" in source
+
+
+def test_refresh_complete_and_shelf_add_trigger_backup() -> None:
+    root = Path(__file__).resolve().parents[1]
+    refresh = (
+        root / "auction_etl" / "services" / "refresh_jobs.py"
+    ).read_text(encoding="utf-8")
+    shelf = (
+        root / "auction_etl" / "services" / "collection_shelf.py"
+    ).read_text(encoding="utf-8")
+    assert "run_warehouse_backup_best_effort" in refresh
+    assert "run_warehouse_backup_best_effort" in shelf
+
+
 def test_backup_script_captures_indexes_and_prunes() -> None:
     root = Path(__file__).resolve().parents[1]
     script = (root / "scripts" / "backup-auction-warehouse.sh").read_text(

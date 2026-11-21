@@ -5,17 +5,23 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from auction_etl.services.account_scope import account_transaction
+from auction_etl.services.local_warehouse_backup import (
+    run_warehouse_backup_best_effort,
+)
 from auction_etl.services.refresh_job_inputs import (
     StructuredEbayJobInput,
     get_refresh_job_input_from_connection,
     persist_refresh_job_input,
 )
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 MARKETPLACES: tuple[tuple[str, int], ...] = (
     ("buyee", 1),
@@ -1709,10 +1715,16 @@ def mark_refresh_job_completed(
             message=message,
         )
 
-        return _job_from_row(
+        completed = _job_from_row(
             connection,
             row,
         )
+
+    run_warehouse_backup_best_effort(
+        repo_root=_REPO_ROOT,
+        reason=f"refresh_job_completed:{validated_job_id}",
+    )
+    return completed
 
 
 def mark_refresh_job_failed(

@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -14,6 +15,9 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from auction_etl.services.account_scope import account_transaction
+from auction_etl.services.local_warehouse_backup import (
+    run_warehouse_backup_best_effort,
+)
 from auction_etl.services.collection_billing import (
     BillLine,
     collection_bulk_lot,
@@ -1792,6 +1796,7 @@ def save_owned_copy(
 ) -> None:
     """Store a shop order that was never scraped as a marketplace sale."""
 
+    created_new = False
     with engine.begin() as connection:
         current = connection.execute(
             text(
@@ -1809,6 +1814,7 @@ def save_owned_copy(
                 "external_id": purchase.external_id,
             },
         ).mappings().first()
+        created_new = current is None
         title, stored_catalog, stored_paid = _owned_copy_values(
             purchase,
             catalog_number=catalog_number,
@@ -1899,6 +1905,11 @@ def save_owned_copy(
                 "billing_note": purchase.billing_note or "",
                 "media_type": purchase_media(title, purchase.billing_note) or None,
             },
+        )
+    if created_new:
+        run_warehouse_backup_best_effort(
+            repo_root=Path(__file__).resolve().parents[2],
+            reason=f"owned_copy_created:{purchase.source}:{purchase.external_id}",
         )
 
 

@@ -21,6 +21,7 @@ from auction_etl.runtime_authority import (
     cloud_runtime_detected,
     require_database_access_allowed_here,
 )
+from auction_etl.services.local_warehouse_backup import scrub_worker_environment
 from auction_etl.services.refresh_jobs import (
     build_refresh_engine,
     create_refresh_job,
@@ -76,13 +77,15 @@ def ensure_local_refresh_worker(
         if _pid_is_running(existing):
             return existing
 
-    worker_environment = os.environ.copy()
+    worker_environment = scrub_worker_environment(os.environ)
     if environment is not None:
         worker_environment.update(
-            {
-                str(key): str(value)
-                for key, value in environment.items()
-            }
+            scrub_worker_environment(
+                {
+                    str(key): str(value)
+                    for key, value in environment.items()
+                }
+            )
         )
     worker_environment["DATABASE_URL"] = url
     worker_environment.setdefault("AUCTION_ENV", "development")
@@ -92,6 +95,7 @@ def ensure_local_refresh_worker(
             worker_environment.pop(key, None)
     worker_environment.setdefault("AUCTION_WORKER_LEASE_SECONDS", "1800")
     worker_environment["AUCTION_MARKETPLACE_BROWSER_MODE"] = "managed"
+    worker_environment = scrub_worker_environment(worker_environment)
 
     with WORKER_LOG_PATH.open("a", encoding="utf-8") as log_file:
         process = subprocess.Popen(
