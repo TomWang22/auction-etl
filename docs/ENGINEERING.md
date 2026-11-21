@@ -25,6 +25,8 @@ Companion ops history: [`RUNBOOK.md`](RUNBOOK.md). Architecture history:
 | Discogs | Discogs API client in `discogs_client` | Pressing identity after ingest |
 | FX | `auction_etl.services.fx` + `scripts/update_auction_fx.py` | Local→USD |
 | Jobs | `ops.refresh_*` tables + `run_latest_auction_refresh.py` | Durable refresh outside HTTP |
+| Local DB host | Colima + `compose.auction-etl.yml` (`auction-etl-db-1` on `:5544`) | Recreated by `./scripts/start-local.sh` |
+| Backups | `scripts/backup-auction-warehouse.sh` + `local_warehouse_backup` | Newest-only dump under `output/backups/`; indexes.tsv + ANALYZE enforce |
 
 **Not in the data plane:** Vercel, Railway, Neon (shells / history only).
 
@@ -57,8 +59,13 @@ auction_etl/
     discogs_identity.py       Search keys, aliases, catalog fold
     discogs_fill.py           Assign pressings
     collection_*              My collection intake / bills / charts
+    purchase_ingest_*         Headed Buyee packages / eBay purchase history
+    local_warehouse_backup.py Latest dump, prune, worker sandbox scrub
   reporting/                  Review dataset integration
 scripts/
+  start-local.sh              Colima + db create/restore + Streamlit
+  backup-auction-warehouse.sh RP-style dump + indexes.tsv + newest-only prune
+  enforce-local-warehouse-tuning.sh
   run_latest_auction_refresh.py
   run_ebay_owner.py / ensure_ebay_owner.py
   run_buyee_owner.py / ensure_buyee_owner.py
@@ -73,7 +80,7 @@ scripts/
 | Area | What the operator gets |
 | --- | --- |
 | **Review** | Search/filter sales; grades; Discogs fill; scenes; bulk lots |
-| **My collection** | Bring in bills; shelf anatomy; speed fill; same-catalog Discogs; acquisition charts |
+| **My collection** | Headed Buyee/eBay purchase import + file drop; Leave out / dismiss; Record City bulk invoices; shelf anatomy; Discogs; charts |
 | **Latest refresh** | Kick / watch eBay+Gripsweat+Yahoo Auctions+Yahoo フリマ (Buyee optional) |
 | **Tracked artists** | Scope which artists drive eBay/Gripsweat/Yahoo JP search |
 | **Pressing library** | Reference pressings, evidence, matrices |
@@ -283,11 +290,23 @@ Do **not** “fix” scrape failures by enabling headless or by pointing cloud h
 
 ## 7. My collection intake (not marketplace scrape)
 
-1. Operator drops Buyee invoice PDF / Record City text / screenshots.
-2. `collection_import` OCR/parses purchases (110% hammers, tax-inclusive yen).
-3. `collection_shelf` classifies: match existing sale, new copy of known catalog, or owned_copy stub.
-4. Bills → `collection_bill` / `collection_bill_line` (yen charges; landed uses FX).
-5. Anatomy + optional Discogs; acquisition charts fold artists and package shapes.
+1. **Preferred:** headed import on My collection  
+   - **Buyee packages** — Package Information / Delivery → `https://buyee.jp/mybaggages/pdfoutput/{K…}?lang=default` (multi-item packages stay N copies).  
+   - **eBay purchases** — `/mye/myebay/purchase` via storage-state jar.  
+2. **Fallback:** drop Buyee invoice PDF / eBay order HTML / Record City text / screenshots.
+3. `collection_import` parses purchases (Buyee PDF charges, Record City bulk lines + shared shipping split, eBay order details).
+4. Confirm queue: **Leave out** / **Leave out all pending** delete unrelated rows without writing the shelf; **Dismiss package/order** skips them on later headed runs (`~/.auction-etl/runtime/purchase-ingest/`).
+5. `collection_shelf` classifies: match existing sale, new copy of known catalog, or owned_copy stub.
+6. Bills → `collection_bill` / `collection_bill_line` (yen charges; landed uses FX).
+7. Anatomy + optional Discogs; acquisition charts fold artists and package shapes.
+
+### Record City bulk invoice
+
+One paste with many `1 LP JP￥… (CATALOG) (lineId)` lines plus `[Shipping]` / `[Invoice Total]` becomes one confirm row per line. Item yen stays on the copy; shipping is split by item weight so shares sum to the invoice shipping. Leave out any line that is not yours.
+
+### Local recoverability
+
+`./scripts/start-local.sh` starts or **creates** Colima + `auction-etl-db-1`. An empty volume **must** restore the latest `output/backups/auction-warehouse-*/5544-auction_warehouse.dump`, then Alembic + `enforce-local-warehouse-tuning.sh` (ANALYZE). Successful refresh and new shelf copies trigger a best-effort backup; only the newest backup folder is kept.
 
 ---
 
@@ -339,3 +358,4 @@ is dominated by Python over the kept pile, not by SQL (~0.5s).
 - DB: `DATABASE_URL=postgresql+psycopg://auction:auction@127.0.0.1:5544/auction_warehouse`
 - UI: `https://localhost:8501` with mkcert TLS
 - GitHub is the promotion boundary; cloud must not attach to loopback Postgres
+- Specs: `docs/superpowers/specs/2026-11-21-local-recoverability-design.md`, `2026-11-21-headed-purchase-ingest-design.md`, `2026-11-21-recordcity-bulk-invoice-design.md`

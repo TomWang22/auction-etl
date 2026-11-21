@@ -52,7 +52,7 @@ Measured latency and warehouse counts: [docs/superpowers/specs/2026-11-19-perfor
 
 **Buyee completeness:** every closed-watchlist identity must be in the warehouse with a listing ID, title, and JPY sold price. Live item-detail pages are extra enrichment, not the identity itself.
 
-**My collection bills:** on My collection, drag and drop a Buyee invoice PDF (or paste the text) onto a copy already on the shelf. The album title and item price stay as they are. The bill is labeled yen charges only. Shipping, tax, and fees stay in yen; landed adds their dollar value from the printed USD pair on that copy.
+**My collection bills:** prefer **Import Buyee packages (headed)** or **Import eBay purchases (headed)** on My collection (Package Information PDFs / purchase history). File drop remains the fallback (Buyee invoice PDF, eBay order HTML, Record City paste). Album title and item price stay as they are; shipping/tax/fees come from the bill. **Leave out** / **Leave out all pending** remove unrelated queued rows without writing the shelf; dismiss skips packages/orders on later headed runs. Record City bulk invoices (`[Shipping]` + many line items) become one confirm row per line with shipping split across copies.
 
 ## Architecture overview
 
@@ -172,7 +172,7 @@ flowchart LR
 | Layer | What it owns |
 | --- | --- |
 | **Streamlit pages** | Auth, navigation, grids, forms. No long marketplace crawls inside a request. |
-| **collection_*** | My collection: intake bills, shelf writes, acquisition charts, anatomy gaps. |
+| **collection_*** / **purchase_ingest_*** | My collection: headed Buyee/eBay import, bills, leave-out/dismiss, shelf, charts. |
 | **discogs_*** | Catalog search, release fetch, pressing upsert, same-catalog sibling fill (no HTTP when a pressing is already known). |
 | **warehouse / parse / fx** | Canonical `(marketplace, listing_id)` sales, money, FX. |
 | **scripts/run_latest_auction_refresh.py** | eBay + Gripsweat + Yahoo Auctions + Yahoo フリマ (+ optional Buyee) outside the UI process. |

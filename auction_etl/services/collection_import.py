@@ -6513,6 +6513,14 @@ def _canonicalize_record_city_line(line: str) -> str | None:
     return f"{head.group('qty')} {fmt} JP ¥ {amount} {body}"
 
 
+_RC_SEPARATOR_LINE = re.compile(r"^[\-_=]{3,}$")
+_RC_META_LINE = re.compile(
+    r"^\[(?:Payment\s+Method|Order\s+Number|Purchase\s+Total|Shipping|"
+    r"Invoice\s+Total|Estimated\s+Shipping|Subtotal|Total)\]",
+    re.IGNORECASE,
+)
+
+
 def _record_city_item_matches(text: str) -> list[re.Match[str]]:
     """One match per item line. A totals line does not swallow the last LP."""
 
@@ -6522,7 +6530,11 @@ def _record_city_item_matches(text: str) -> list[re.Match[str]]:
         line = raw_line.strip()
         if not line:
             continue
-        if _RC_TOTAL_LINE.match(line):
+        if (
+            _RC_TOTAL_LINE.match(line)
+            or _RC_SEPARATOR_LINE.match(line)
+            or _RC_META_LINE.match(line)
+        ):
             pending = None
             continue
         canonical = _canonicalize_record_city_line(line)
@@ -6532,6 +6544,9 @@ def _record_city_item_matches(text: str) -> list[re.Match[str]]:
             pending = canonical
             continue
         if pending is None or re.match(r"^\d+\s+\S", line):
+            continue
+        if line.startswith("["):
+            pending = None
             continue
         pending = f"{pending} {line}"
         wrapped = _RC_ITEM_LINE.match(pending)

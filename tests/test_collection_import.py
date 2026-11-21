@@ -293,6 +293,29 @@ def test_record_city_invoice_keeps_line_ids_and_splits_shipping() -> None:
     assert "Purchase" not in by_id["3211116"].billing_note
 
 
+def test_record_city_momoe_paste_ignores_separators_and_payment_header() -> None:
+    """Dashed rules and [Payment Method] must not swallow trailing line ids."""
+
+    page = """
+    [Payment Method] PayPal
+    ----------------------------------------------------------------------------
+      1  LP  JP￥1380  Tomokazu Miura/Momoe Yamaguchi - Shunkinsho (CBS SONY) (25AH-191) (3211316)
+      1  LP  JP￥1280  Ost, Momoe Yamaguchi, Tomokazu Miura - Zesshou (CBS SONY) (25AH429) (2942440)
+      1  LP  JP￥480  Momoe Yamaguchi - Zessyo (CBS SONY) (SOLL 208) (3600619)
+    ----------------------------------------------------------------------------
+    [Purchase Total] JP￥3140
+    [Shipping] JP￥23750
+    [Invoice Total] JP￥26890
+    """
+    parsed = parse_purchase_export(page)
+    by_id = {row.external_id: row for row in parsed.purchases}
+    assert set(by_id) == {"3211316", "2942440", "3600619"}
+    assert by_id["3600619"].catalog_number == "SOLL-208"
+    assert by_id["3600619"].paid_amount == Decimal("480")
+    ships = [copy_costs(row.billing_note)["shipping"] for row in parsed.purchases]
+    assert sum(ships, Decimal("0")) == Decimal("23750")
+
+
 def test_record_city_order_keeps_every_lp_and_the_order_date() -> None:
     """July 22, 2025 is the order time. The LP before the totals is still a copy."""
 
