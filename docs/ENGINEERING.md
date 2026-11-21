@@ -290,15 +290,18 @@ Do **not** “fix” scrape failures by enabling headless or by pointing cloud h
 
 ## 7. My collection intake (not marketplace scrape)
 
+User-facing name is **My Collection**. Code may say “shelf” (`collection_shelf`); that is the owned-copy list inside My Collection, not a separate product.
+
 1. **Preferred:** headed import on My collection  
-   - **Buyee packages** — Package Information / Delivery → `https://buyee.jp/mybaggages/pdfoutput/{K…}?lang=default` (multi-item packages stay N copies).  
+   - **Buyee packages** — Package Information / Delivery discovers package keys, then automatically fetches each `https://buyee.jp/mybaggages/pdfoutput/{K…}?lang=default` PDF (scrape-style). Multi-item packages stay N copies.  
    - **eBay purchases** — `/mye/myebay/purchase` via storage-state jar.  
 2. **Fallback:** drop Buyee invoice PDF / eBay order HTML / Record City text / screenshots.
-3. `collection_import` parses purchases (Buyee PDF charges, Record City bulk lines + shared shipping split, eBay order details).
-4. Confirm queue: **Leave out** / **Leave out all pending** delete unrelated rows without writing the shelf; **Dismiss package/order** skips them on later headed runs (`~/.auction-etl/runtime/purchase-ingest/`).
-5. `collection_shelf` classifies: match existing sale, new copy of known catalog, or owned_copy stub.
-6. Bills → `collection_bill` / `collection_bill_line` (yen charges; landed uses FX).
-7. Anatomy + optional Discogs; acquisition charts fold artists and package shapes.
+3. **Manual add stays first-class** — Facebook / private / off-platform buys that never appear in Buyee·eBay·Record City history are entered by hand; automation must not replace that path.
+4. `collection_import` parses purchases (Buyee PDF charges, Record City bulk lines + shared shipping split, eBay order details).
+5. Confirm queue: **Leave out** / **Leave out all pending** delete unrelated rows without writing the collection; **Dismiss package/order** skips them on later headed runs (`~/.auction-etl/runtime/purchase-ingest/`).
+6. `collection_shelf` classifies: match existing sale, new copy of known catalog, or owned_copy stub.
+7. Bills → `collection_bill` / `collection_bill_line` (yen charges; landed uses FX).
+8. Anatomy + optional Discogs; acquisition charts fold artists and package shapes.
 
 ### Record City bulk invoice
 

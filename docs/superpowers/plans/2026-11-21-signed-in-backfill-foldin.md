@@ -2,20 +2,25 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Against the signed-in local account, backfill marketplace sales since the 2026-10-06 restore cutoff through now, ingest Buyee/eBay purchase history, paste the three Record City JP invoices, then run same-catalog/same-title Discogs fill so missing matrix/catalog catches up without weak auto-assign.
+**Goal:** Against the signed-in local account: (1) refresh marketplace sales **2026-10-06 → today**, (2) ingest purchase history into **My Collection** (eBay headed + Buyee Package Information PDFs + Record City JP invoices + manual add for off-platform), (3) only then run Discogs hybrid fill (**approach C**) as a post-ingest extension. Bulk-lot delivery dates: editing one copy in an order applies to the whole order.
 
-**Architecture:** Local authority DB (`127.0.0.1:5544`) already restored from the Oct 6 dump. Fold-in is operator-driven through Streamlit (My Collection + Refresh) using the headed sessions already exported for eBay/Buyee, plus Record City paste fixtures. No new marketplace scraper for Record City — the three invoices are the source of truth for those line ids.
+**Architecture:** Local authority DB (`127.0.0.1:5544`) already restored from the Oct 6 dump. Fold-in is operator-driven through Streamlit **My Collection** (and Refresh for sales) using headed sessions for eBay/Buyee, plus Record City paste fixtures. The in-page list of owned copies is the **collection view** (internally `collection_shelf` / “shelf” in code) — user-facing copy must say **My Collection**, not a separate “shelf app.” No new marketplace scraper for Record City — the three invoices are the source of truth for those line ids. Facebook / private sales stay **manual add** forever; automation never replaces that path.
 
-**Tech Stack:** Streamlit My Collection, local refresh worker, headed CDP sessions, `parse_purchase_export` / Record City paste, `fill_same_catalog_identities` (+ same-title inheritance).
+**Tech Stack:** Streamlit My Collection, local refresh worker, headed CDP sessions (Buyee Package Information PDFs + eBay purchase history), `parse_purchase_export` / Record City paste, manual intake, `fill_same_catalog_identities` (+ same-title inheritance), Discogs API.
 
 ## Global Constraints
 
 - Never wipe or empty the local warehouse; restore/backup ladder stays as-is.
-- Discogs: unique catalog or operator pick only for *new* searches; sibling fill reuses accepted `pressing_id` only.
-- Leave out / dismiss over-ingested Buyee packages and eBay orders — do not invent shelf rows.
-- Record City shipping splits across line items by weight/share rules already in `collection_import`; verify totals match invoice shipping.
+- **User language:** say **My Collection** in UI/docs; “shelf” is internal code only.
+- **Manual add stays first-class** — Facebook, private deals, anything missing from Buyee/eBay/Record City official history must still be addable by hand. Automatic ingest only covers transactions that exist in those official channels.
+- **Buyee path:** headed walk of Package Information → discover package/order keys → fetch each `pdfoutput/{K…}` PDF automatically (scrape-style), then parse into the confirm queue. Leave out / dismiss still apply.
+- **eBay path:** headed purchase-history walk → order details → confirm queue; dismiss junk.
+- **Discogs = approach C (hybrid), after purchases** — not interleaved with refresh/ingest. One search per leftover unique catalog; auto-assign only when catalog locks a single release; same-catalog + same-title siblings inherit accepted `pressing_id` (matrix from API); ties / promo-vs-stock / title-only → operator pick. Never title-only auto-assign.
+- **Bulk-lot delivery:** Save delivered-on (and order paid-on) on **any one** copy stamps **all** sibling copies from that purchase lot by default. `order_id` is only an internal join key to find those siblings — not a My Collection column the operator cares about. What matters is filling the real collection fields (`paid_on`, `delivered_on`, item yen, shipping/fees, catalog, etc.) on every owned copy. Opt-out only via explicit “selected copies only.”
+- **Live order of work (locked):** (1) refresh marketplace sales 10/6→today, (2) purchase history into My Collection, (3) Discogs C to restore identity lost since the restore.
+- Leave out / dismiss over-ingested Buyee packages and eBay orders — do not invent collection rows.
+- Record City shipping splits across line items; verify totals match invoice shipping.
 - Account context = whatever account is signed into Streamlit for this fold-in.
-
 ---
 
 ## File map
@@ -98,34 +103,47 @@ pg_isready -h 127.0.0.1 -p 5544
 
 ---
 
-### Task 4: Purchase history (Buyee + eBay)
+### Task 4: Purchase history (Buyee Package Information + eBay) — automatic where official
 
-- [ ] **Step 1: My Collection → Import Buyee packages (headed)** — Package Information PDFs from mybaggages; **Leave out** / **Leave out all pending** anything not yours; dismiss sticks for later runs.
+- [ ] **Step 1: My Collection → Import Buyee packages (headed)** — open Package Information / Delivery, discover each package/order key, **automatically fetch** `pdfoutput/{K…}` PDFs (scrape-style), parse into the confirm queue. **Leave out** / **Leave out all pending** anything not yours; dismiss sticks for later runs.
 
-- [ ] **Step 2: My Collection → Import eBay purchases (headed)** — purchase history since 10/6 (and earlier gaps if the account still needs them); dismiss junk orders.
+- [ ] **Step 2: My Collection → Import eBay purchases (headed)** — purchase history since 10/6 (and earlier gaps if needed); dismiss junk orders.
 
-- [ ] **Step 3: Confirm queue** — each kept row attaches yen/shipping to the matching owned copy; no duplicate phantom copies.
+- [ ] **Step 3: Confirm queue** — each kept row attaches yen/shipping into **My Collection**; no duplicate phantom copies.
+
+- [ ] **Step 4: Manual add still available** — for Facebook / private / anything not in Buyee·eBay·Record City history, use the existing manual / lot intake on My Collection. Automation must not hide or remove that path.
 
 ---
 
 ### Task 5: Record City three invoices
 
-- [ ] **Step 1: Paste** `order_1625636053.txt`, then `1695240418`, then `7880614` into My Collection bill paste (or one combined paste if the parser keeps order boundaries). Prefer one order per paste if multi-order paste is ambiguous.
+- [ ] **Step 1: Paste** `order_1625636053.txt`, then `1695240418`, then `7880614` into My Collection bill paste (one order per paste if multi-order paste is ambiguous).
 
 - [ ] **Step 2: Confirm counts** — 2 + 50 + 60 = **112** confirm rows; shipping sums 2808 / 23750 / 10416 respectively.
 
-- [ ] **Step 3: Accept onto shelf** for the signed-in account; verify line ids (e.g. `3211316`, `3562388`) land as `recordcity` owned copies with item price + split shipping.
+- [ ] **Step 3: Accept into My Collection** for the signed-in account; verify line ids (e.g. `3211316`, `3562388`) land as `recordcity` owned copies with item price + split shipping.
 
 ---
 
-### Task 6: Discogs fill (catalog + same-title matrix)
+### Task 6: Discogs fill (decide approach before the live pass)
 
-- [ ] **Step 1: On My Collection shelf, click Fill same catalogs & titles** — leftover unique catalogs may search Discogs once; same-title siblings inherit `pressing_id` / catalog / matrix without another call.
+**Why this is the hard part:** ~112 Record City lines share many catalogs (including promo vs stock and two physical copies of the same catalog). Same-title inheritance speeds matrix fill only when one accepted Discogs pressing already exists. Facebook/manual copies may have weak or no catalog. Discogs rate limits punish “search every row.”
 
-- [ ] **Step 2: Manual pick** any remaining ties (promo vs stock, dual pressings). Do not force title-only auto-assign.
+**Approaches (pick one before running live fill):**
 
-- [ ] **Step 3: Spot-check** Shunkinsho / dual Akai Giawaku / promo Hit Zenkyokusyu: same catalog siblings share matrix; different pressings stay distinct.
+| | Approach | Behavior | Trade-off |
+|---|----------|----------|-----------|
+| **A** | Aggressive auto | Search Discogs for every unique folded catalog on the collection; auto-assign unique hits; inherit same-title/catalog siblings | Fastest completeness; risk of wrong promo/stock lock if “unique” is too loose |
+| **B** | Operator-every-hit | Never auto-assign from search; operator picks every Discogs shortlist; siblings may still inherit after a pick | Safest; slow on 50+ unique catalogs |
+| **C (recommended)** | Hybrid evidence | One search per leftover unique catalog; auto-assign **only** when catalog locks a single release; same-catalog + same-title siblings inherit that accepted `pressing_id` (matrix from API); ties / promo-vs-stock / title-only → operator pick; manual/Facebook copies join the same rules once a catalog or donor pressing exists | Matches Design D; balances speed and evidence |
 
+- [ ] **Step 0: User approves A / B / C** (or a variant) — write short note into `docs/superpowers/specs/2026-11-21-discogs-title-match-design.md` or a fold-in addendum before clicking fill.
+
+- [ ] **Step 1: My Collection → Fill same catalogs & titles** under the chosen approach.
+
+- [ ] **Step 2: Manual pick** remaining ties (promo vs stock, dual pressings, Facebook rows without catalog).
+
+- [ ] **Step 3: Spot-check** Shunkinsho / dual Akai Giawaku / promo Hit Zenkyokusyu / same-title empty-catalog siblings: shared matrix only when pressing is the same; different pressings stay distinct.
 ---
 
 ### Task 7: Post-fold-in backup + docs touch
