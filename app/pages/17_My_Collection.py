@@ -25,6 +25,8 @@ import auction_etl.services.discogs_fill as discogs_fill
 import auction_etl.services.discogs_identity as discogs_identity
 import auction_etl.services.fx as fx
 import auction_etl.services.informal_lot as informal_lot
+import auction_etl.services.purchase_ingest_buyee as purchase_ingest_buyee
+import auction_etl.services.purchase_ingest_state as purchase_ingest_state
 from auction_etl.auth.streamlit_auth import (
     render_account_menu,
     require_authenticated_account,
@@ -48,6 +50,8 @@ reload_modules_if_changed(
         informal_lot,
         collection_import,
         collection_shelf,
+        purchase_ingest_buyee,
+        purchase_ingest_state,
         fx,
         collector_review_support,
         app_navigation,
@@ -125,6 +129,10 @@ buyee_invoice_lines = collection_import.buyee_invoice_lines
 buyee_package_display_lines = collection_import.buyee_package_display_lines
 buyee_package_landed_extras = collection_import.buyee_package_landed_extras
 hold_import_purchases = collection_import.hold_import_purchases
+fetch_buyee_packages_headed = purchase_ingest_buyee.fetch_buyee_packages_headed
+load_purchase_ingest_state = purchase_ingest_state.load_purchase_ingest_state
+save_purchase_ingest_state = purchase_ingest_state.save_purchase_ingest_state
+dismiss_package = purchase_ingest_state.dismiss_package
 shelf_charge_amounts = collection_import.shelf_charge_amounts
 copy_cost_currency = collection_import.copy_cost_currency
 bill_usd_rate = collection_import.bill_usd_rate
@@ -3246,17 +3254,103 @@ def _record_city_with_discogs(parsed):
     return parsed
 
 
+def _merge_headed_purchases_into_pending(purchases) -> None:
+    """Append headed-ingest purchases into the Bring-in confirm queue."""
+
+    parked = list(st.session_state.get("collection-import-pending") or [])
+    kept = hold_import_purchases(
+        purchases,
+        parked,
+        _import_done_ids(),
+    )
+    st.session_state["collection-import-pending"] = kept
+
+
+def _run_headed_buyee_package_import(account_id: str, *, force: bool) -> None:
+    """Headed Buyee mybaggages → package PDFs → pending confirm queue."""
+
+    state = load_purchase_ingest_state(account_id)
+    try:
+        result = fetch_buyee_packages_headed(state=state, force=force)
+    except Exception as exc:
+        st.error(f"Buyee package import failed: {exc}")
+        return
+    st.session_state["collection-buyee-package-ingest-note"] = result.note
+    st.session_state["collection-buyee-package-fetched"] = list(
+        result.packages_fetched
+    )
+    if result.parsed.purchases:
+        _merge_headed_purchases_into_pending(result.parsed.purchases)
+    if result.packages_fetched:
+        updated = set(state.ingested_package_ids)
+        updated.update(result.packages_fetched)
+        state.ingested_package_ids = updated
+        save_purchase_ingest_state(account_id, state)
+    if result.packages_failed:
+        st.warning(
+            "Some package PDFs failed: "
+            + ", ".join(result.packages_failed)
+        )
+    if result.parsed.purchases:
+        st.success(
+            f"Queued {len(result.parsed.purchases)} Buyee purchases from "
+            f"{len(result.packages_fetched)} package PDF(s). "
+            "Leave out any unrelated rows before adding."
+        )
+    else:
+        st.info(result.note or "No new Buyee package purchases to queue.")
+    st.rerun()
+
+
 def _render_import(account_id: str, user_id: str) -> None:
     st.caption(
-        "Save eBay purchase history or the eBay order details, a Buyee invoice PDF, "
-        "a Discogs order, or Record City history, and drag it onto the box below. "
+        "Prefer headed Buyee package import for volume. "
+        "Or drop eBay purchase history / order details, a Buyee invoice PDF, "
+        "a Discogs order, or Record City history onto the box below. "
         "Several eBay orders in one drop stay separate purchases. "
         "A combined eBay order still brings in every album in that package. "
         "Gripsweat rows use the eBay item number. "
-        "The item price, date, seller, and catalog are filled in. "
-        "The bill keeps the charges and leaves out names and addresses. "
+        "Leave out any unrelated rows (or Leave out all pending) before adding. "
         "Magazines, photos, posters, and pins are left out."
     )
+    headed_cols = st.columns(2)
+    with headed_cols[0]:
+        run_buyee = st.button(
+            "Import Buyee packages (headed)",
+            key="collection-import-buyee-headed",
+            help="Opens the Buyee profile, reads Package Information / Delivery, "
+            "downloads each shipped package PDF, and queues purchases for confirm.",
+        )
+    with headed_cols[1]:
+        force_buyee = st.checkbox(
+            "Re-read already ingested packages",
+            key="collection-import-buyee-force",
+            value=False,
+        )
+    if run_buyee:
+        with st.spinner("Importing Buyee package invoices…"):
+            _run_headed_buyee_package_import(account_id, force=force_buyee)
+
+    note = st.session_state.get("collection-buyee-package-ingest-note")
+    if note:
+        st.caption(f"Last Buyee package import: {note}")
+    fetched = list(st.session_state.get("collection-buyee-package-fetched") or [])
+    if fetched:
+        dismiss_id = st.selectbox(
+            "Dismiss a Buyee package (skip on later headed runs)",
+            options=[""] + fetched,
+            key="collection-import-buyee-dismiss-pick",
+        )
+        if dismiss_id and st.button(
+            "Dismiss package",
+            key="collection-import-buyee-dismiss",
+        ):
+            state = load_purchase_ingest_state(account_id)
+            state = dismiss_package(state, dismiss_id)
+            save_purchase_ingest_state(account_id, state)
+            st.success(f"Dismissed {dismiss_id}.")
+            st.rerun()
+
     parsed = parse_purchase_pages(_read_dropped_page())
     parsed = _record_city_with_discogs(parsed)
     parked = list(st.session_state.get("collection-import-pending") or [])
