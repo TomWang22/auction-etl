@@ -3782,6 +3782,17 @@ def _review_purchases(
     }.get(parsed.source, parsed.source)
 
     st.subheader(f"{source_label}: {len(parsed.purchases)} purchases")
+    leave_out_all = st.button(
+        "Leave out all pending",
+        key=f"{key_prefix}-leave-out-all",
+        help="Remove every row in this import queue without writing the shelf. "
+        "Use this when headed ingest pulled too many or unrelated purchases.",
+    )
+    if leave_out_all:
+        _remove_pending_purchases(
+            [purchase.external_id for purchase in parsed.purchases]
+        )
+        st.rerun()
     status_bits = []
     if ready:
         status_bits.append(f"{len(ready)} ready to add")
