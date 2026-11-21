@@ -250,9 +250,11 @@ The table exposes `Opened`, `Closed`, `Added`, `Activity`, and
 
 ### Start the application
 
-One command brings up the existing Postgres on port 5544 and Collector Review
-at `https://localhost:8501`. If either one stops, the watcher starts it again.
-It does not create a new database.
+One command brings up Postgres on port 5544 and Collector Review at
+`https://localhost:8501`. If Colima or the db container is missing, it creates
+them. If the volume is empty, it restores the latest dump under
+`output/backups/` (never boots an empty warehouse). If either Postgres or
+Streamlit stops, the watcher starts it again.
 
 ```bash
 ./scripts/start-local.sh
@@ -261,10 +263,13 @@ It does not create a new database.
 The log is `logs/collector-ui/start-local.log`. Stop the watcher with
 `kill "$(cat logs/collector-ui/start-local.pid)"`.
 
-Back up `auction_warehouse` to `output/backups/`. That folder is gitignored.
+Back up `auction_warehouse` to `output/backups/` (custom dump, sql.gz, metadata
+TSVs including indexes). After a successful backup only the newest folder is
+kept. Refresh completion and new shelf copies also trigger this backup.
 
 ```bash
 ./scripts/backup-auction-warehouse.sh
+./scripts/enforce-local-warehouse-tuning.sh
 ```
 
 The same app can be started by hand:

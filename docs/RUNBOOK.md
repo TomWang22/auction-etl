@@ -170,7 +170,7 @@ See also [`ENGINEERING.md`](ENGINEERING.md).
 ## Safe commands
 
 ```bash
-# UI
+# UI + local warehouse (creates Colima/db if missing; restores latest dump if empty)
 ./scripts/start-local.sh
 
 # Full refresh (local only)
@@ -180,8 +180,17 @@ DATABASE_URL='postgresql+psycopg://auction:auction@127.0.0.1:5544/auction_wareho
 # Watch scrape Chrome on-screen (debug only)
 AUCTION_CHROME_VISIBLE=1  # then ensure_*_owner / refresh
 
-# Backup
+# Backup (indexes.tsv + newest-only retention)
 ./scripts/backup-auction-warehouse.sh
+
+# Post-restore ANALYZE / GUC snapshot
+./scripts/enforce-local-warehouse-tuning.sh
 ```
+
+### Colima wipe / empty warehouse
+
+If the Colima profile or `auction-etl-db-1` volume is gone, `./scripts/start-local.sh` recreates Colima + the db container and **must** restore `output/backups/auction-warehouse-*/5544-auction_warehouse.dump` (latest). Empty warehouse is never accepted. Keep at least one dump under `output/backups/` before deleting Colima.
+
+Successful marketplace refresh and new My collection shelf copies also trigger a best-effort backup (debounced); only the newest backup folder is kept.
 
 Never point Vercel/Railway at `127.0.0.1:5544`.
