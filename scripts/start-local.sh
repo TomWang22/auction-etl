@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # One command for local Collector Review.
 #
-# Brings up the existing Colima Postgres on 127.0.0.1:5544 if it is down,
-# then keeps https://localhost:8501 up. If Streamlit exits, this starts it
-# again. It does not create a database, volume, or container.
+# Ensures Colima + Postgres on 127.0.0.1:5544 (create if missing), restores
+# the latest warehouse dump when the volume is empty, then keeps
+# https://localhost:8501 up. Never treats an empty warehouse as success.
 #
 # Usage:
 #   ./scripts/start-local.sh
@@ -15,21 +15,34 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
+if [[ -f "${REPO_ROOT}/.env.auction-etl.private" ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "${REPO_ROOT}/.env.auction-etl.private"
+  set +a
+fi
+
 APP_HOST="127.0.0.1"
 APP_PORT="8501"
 APP_URL="https://localhost:${APP_PORT}"
 HEALTH_URL="${APP_URL}/_stcore/health"
 
 DB_HOST="127.0.0.1"
-DB_PORT="5544"
-DB_NAME="auction_warehouse"
-DB_USER="auction"
-DB_PASSWORD="${AUCTION_DB_PASSWORD:-auction}"
+DB_PORT="${AUCTION_DB_PORT:-5544}"
+DB_NAME="${POSTGRES_DB:-auction_warehouse}"
+DB_USER="${POSTGRES_USER:-auction}"
+DB_PASSWORD="${AUCTION_DB_PASSWORD:-${POSTGRES_PASSWORD:-auction}}"
 
 DOCKER_CONTEXT_NAME="${DOCKER_CONTEXT_NAME:-colima}"
 COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-auction-etl}"
+COMPOSE_FILE="${AUCTION_COMPOSE_FILE:-compose.auction-etl.yml}"
+COMPOSE_ENV_FILE="${AUCTION_COMPOSE_ENV_FILE:-.env.auction-etl.private}"
 DATABASE_SERVICE="${AUCTION_DATABASE_SERVICE:-db}"
 PREFERRED_CONTAINER="${AUCTION_DB_CONTAINER:-auction-etl-db-1}"
+COLIMA_CPUS="${COLIMA_CPUS:-4}"
+COLIMA_MEMORY="${COLIMA_MEMORY:-4}"
+COLIMA_DISK="${COLIMA_DISK:-60}"
+BACKUP_BASE="${REPO_ROOT}/output/backups"
 
 LOG_DIR="${REPO_ROOT}/logs/collector-ui"
 LOG_PATH="${LOG_DIR}/start-local.log"
@@ -78,7 +91,7 @@ docker_cmd() {
 }
 
 # Prefer the known container name. Fall back to the compose service
-# label only when exactly one container matches. Never create one.
+# label only when exactly one container matches.
 find_database_container() {
   local id name
   local candidates=()
@@ -102,31 +115,119 @@ find_database_container() {
   return 1
 }
 
-# Start Colima and the existing Postgres container when port 5544 is down.
+warehouse_empty() {
+  AUCTION_CHECK_DATABASE_URL="$DATABASE_URL" "${REPO_ROOT}/.venv/bin/python" - <<'PY'
+import os
+import sys
+from auction_etl.services.local_warehouse_backup import warehouse_looks_empty
+
+sys.exit(
+    0
+    if warehouse_looks_empty(database_url=os.environ["AUCTION_CHECK_DATABASE_URL"])
+    else 1
+)
+PY
+}
+
+resolve_latest_dump() {
+  AUCTION_BACKUP_BASE="$BACKUP_BASE" "${REPO_ROOT}/.venv/bin/python" - <<'PY'
+import os
+from auction_etl.services.local_warehouse_backup import latest_dump_path
+from pathlib import Path
+path = latest_dump_path(Path(os.environ["AUCTION_BACKUP_BASE"]))
+if path is None:
+    raise SystemExit(1)
+print(path)
+PY
+}
+
+create_database_container() {
+  local env_args=()
+  if [[ -f "${REPO_ROOT}/${COMPOSE_ENV_FILE}" ]]; then
+    env_args+=(--env-file "${REPO_ROOT}/${COMPOSE_ENV_FILE}")
+  fi
+  echo "Creating ${PREFERRED_CONTAINER} via compose (db only)..."
+  docker_cmd compose \
+    "${env_args[@]}" \
+    -f "${REPO_ROOT}/${COMPOSE_FILE}" \
+    -p "$COMPOSE_PROJECT_NAME" \
+    up -d db
+}
+
+wait_postgres_ready() {
+  local attempt
+  for attempt in $(seq 1 60); do
+    if postgres_ready; then
+      echo "Postgres is up on ${DB_HOST}:${DB_PORT}/${DB_NAME}."
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+restore_latest_warehouse_dump() {
+  local dump_path
+  dump_path="$(resolve_latest_dump)" || {
+    echo "No warehouse backup dump found under ${BACKUP_BASE}/auction-warehouse-*/5544-auction_warehouse.dump." >&2
+    echo "Place a restore dump there, then re-run ./scripts/start-local.sh. Empty warehouse is not allowed." >&2
+    return 1
+  }
+  echo "Restoring latest dump: ${dump_path}"
+  pg_restore --no-owner --no-privileges \
+    -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" \
+    "$dump_path" || true
+  # pg_restore can exit non-zero on benign notices; require warehouse.auction.
+  if warehouse_empty; then
+    echo "ERROR: pg_restore left an empty warehouse (auction table missing)." >&2
+    return 1
+  fi
+  echo "Running alembic upgrade head..."
+  (
+    cd "$REPO_ROOT"
+    export DATABASE_URL
+    "${REPO_ROOT}/.venv/bin/alembic" upgrade head
+  )
+  echo "Enforcing local warehouse tuning..."
+  "${REPO_ROOT}/scripts/enforce-local-warehouse-tuning.sh"
+}
+
+# Start or create Colima Postgres on 5544. Restore latest dump when empty.
 # A wrong host port is left alone so a second database is not published.
 ensure_postgres() {
   if postgres_ready; then
-    echo "Postgres is already up on ${DB_HOST}:${DB_PORT}/${DB_NAME}."
+    if warehouse_empty; then
+      echo "Postgres answers but the warehouse is empty. Restoring latest dump..."
+      restore_latest_warehouse_dump || return 1
+    else
+      echo "Postgres is already up on ${DB_HOST}:${DB_PORT}/${DB_NAME}."
+    fi
     return 0
   fi
 
   command -v colima >/dev/null 2>&1 || fail "Colima is not installed, and Postgres on port ${DB_PORT} is down."
   command -v docker >/dev/null 2>&1 || fail "Docker CLI is not installed, and Postgres on port ${DB_PORT} is down."
+  command -v pg_restore >/dev/null 2>&1 || fail "pg_restore is required to restore the warehouse dump."
 
   if ! colima status >/dev/null 2>&1; then
-    echo "Starting Colima..."
-    colima start
+    echo "Starting Colima (cpu=${COLIMA_CPUS} memory=${COLIMA_MEMORY} disk=${COLIMA_DISK})..."
+    colima start --cpu "$COLIMA_CPUS" --memory "$COLIMA_MEMORY" --disk "$COLIMA_DISK"
   fi
 
-  docker context inspect "$DOCKER_CONTEXT_NAME" >/dev/null 2>&1 ||
-    fail "Docker context ${DOCKER_CONTEXT_NAME} does not exist."
+  if ! docker context inspect "$DOCKER_CONTEXT_NAME" >/dev/null 2>&1; then
+    echo "Docker context ${DOCKER_CONTEXT_NAME} missing; ensuring Colima docker context..."
+    docker context use colima >/dev/null 2>&1 || true
+    docker context inspect "$DOCKER_CONTEXT_NAME" >/dev/null 2>&1 ||
+      fail "Docker context ${DOCKER_CONTEXT_NAME} does not exist."
+  fi
 
-  local container_id container_name binding host_port running attempt
+  local container_id container_name binding host_port running
   container_id="$(find_database_container || true)"
-  [[ -n "$container_id" ]] || {
-    echo "Existing ${PREFERRED_CONTAINER} was not found. Nothing was created." >&2
-    return 1
-  }
+  if [[ -z "$container_id" ]]; then
+    create_database_container
+    container_id="$(find_database_container || true)"
+    [[ -n "$container_id" ]] || fail "Compose created no ${PREFERRED_CONTAINER} container."
+  fi
 
   container_name="$(docker_cmd inspect --format '{{.Name}}' "$container_id" | sed 's#^/##')"
   binding="$(
@@ -141,21 +242,20 @@ ensure_postgres() {
 
   running="$(docker_cmd inspect --format '{{.State.Running}}' "$container_id")"
   if [[ "$running" != "true" ]]; then
-    echo "Starting existing database container ${container_name}..."
+    echo "Starting database container ${container_name}..."
     docker_cmd start "$container_id" >/dev/null
   fi
 
-  for attempt in $(seq 1 60); do
-    if postgres_ready; then
-      echo "Postgres is up on ${DB_HOST}:${DB_PORT}/${DB_NAME}."
-      return 0
-    fi
-    sleep 1
-  done
+  if ! wait_postgres_ready; then
+    docker_cmd logs --tail 80 "$container_id" || true
+    echo "Postgres on port ${DB_PORT} did not become ready." >&2
+    return 1
+  fi
 
-  docker_cmd logs --tail 80 "$container_id" || true
-  echo "Postgres on port ${DB_PORT} did not become ready." >&2
-  return 1
+  if warehouse_empty; then
+    restore_latest_warehouse_dump || return 1
+  fi
+  return 0
 }
 
 # Refuse to watch a process that is pointed at some other database.
@@ -200,14 +300,14 @@ run_streamlit() {
     --browser.gatherUsageStats false
 }
 
-# Stay up. If Postgres drops, start the existing container again.
+# Stay up. If Postgres drops, recreate/start it (and restore if empty).
 # If Streamlit exits and port 8501 is free, start it again.
 # A foreign process already bound to 8501 is not killed.
 supervise() {
   cd "$REPO_ROOT"
   while true; do
     if ! postgres_ready; then
-      echo "$(date -Iseconds) Postgres is down. Bringing the existing database back."
+      echo "$(date -Iseconds) Postgres is down. Bringing the local warehouse back."
       if ! ensure_postgres; then
         sleep 5
         continue
