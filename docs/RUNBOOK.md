@@ -198,9 +198,10 @@ Successful marketplace refresh and new My collection shelf copies also trigger a
 On **My collection → Bring in purchases**:
 
 1. Prefer **Import Buyee packages (headed)** (Buyee profile / CDP). It reads Package Information / Delivery, downloads `https://buyee.jp/mybaggages/pdfoutput/{K…}?lang=default` for shipped packages, and queues purchases for confirm.
-2. Multi-item packages stay multiple shelf matches (existing bill rules).
-3. **Leave out** / **Leave out all pending** remove unrelated rows without writing the shelf.
-4. **Dismiss package** skips that `K…` on later headed runs (`~/.auction-etl/runtime/purchase-ingest/`).
-5. File/PDF drop remains the fallback.
+2. **Import eBay purchases (headed)** uses the eBay storage-state jar and `/mye/myebay/purchase`.
+3. Multi-item Buyee packages stay multiple shelf matches (existing bill rules).
+4. **Leave out** / **Leave out all pending** remove unrelated rows without writing the shelf.
+5. **Dismiss package** / **Dismiss eBay order** skip those ids on later headed runs (`~/.auction-etl/runtime/purchase-ingest/`).
+6. File/PDF drop remains the fallback.
 
 Never point Vercel/Railway at `127.0.0.1:5544`.

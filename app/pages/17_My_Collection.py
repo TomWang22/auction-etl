@@ -26,6 +26,7 @@ import auction_etl.services.discogs_identity as discogs_identity
 import auction_etl.services.fx as fx
 import auction_etl.services.informal_lot as informal_lot
 import auction_etl.services.purchase_ingest_buyee as purchase_ingest_buyee
+import auction_etl.services.purchase_ingest_ebay as purchase_ingest_ebay
 import auction_etl.services.purchase_ingest_state as purchase_ingest_state
 from auction_etl.auth.streamlit_auth import (
     render_account_menu,
@@ -51,6 +52,7 @@ reload_modules_if_changed(
         collection_import,
         collection_shelf,
         purchase_ingest_buyee,
+        purchase_ingest_ebay,
         purchase_ingest_state,
         fx,
         collector_review_support,
@@ -130,9 +132,11 @@ buyee_package_display_lines = collection_import.buyee_package_display_lines
 buyee_package_landed_extras = collection_import.buyee_package_landed_extras
 hold_import_purchases = collection_import.hold_import_purchases
 fetch_buyee_packages_headed = purchase_ingest_buyee.fetch_buyee_packages_headed
+fetch_ebay_purchases_headed = purchase_ingest_ebay.fetch_ebay_purchases_headed
 load_purchase_ingest_state = purchase_ingest_state.load_purchase_ingest_state
 save_purchase_ingest_state = purchase_ingest_state.save_purchase_ingest_state
 dismiss_package = purchase_ingest_state.dismiss_package
+dismiss_ebay_order = purchase_ingest_state.dismiss_ebay_order
 shelf_charge_amounts = collection_import.shelf_charge_amounts
 copy_cost_currency = collection_import.copy_cost_currency
 bill_usd_rate = collection_import.bill_usd_rate
@@ -3266,6 +3270,35 @@ def _merge_headed_purchases_into_pending(purchases) -> None:
     st.session_state["collection-import-pending"] = kept
 
 
+def _run_headed_ebay_purchase_import(account_id: str) -> None:
+    """Headed eBay purchase history → pending confirm queue."""
+
+    state = load_purchase_ingest_state(account_id)
+    try:
+        result = fetch_ebay_purchases_headed(state=state)
+    except Exception as exc:
+        st.error(f"eBay purchase import failed: {exc}")
+        return
+    st.session_state["collection-ebay-purchase-ingest-note"] = result.note
+    order_ids = sorted(
+        {
+            str(purchase.order_id).strip()
+            for purchase in result.parsed.purchases
+            if str(purchase.order_id or "").strip()
+        }
+    )
+    st.session_state["collection-ebay-orders-fetched"] = order_ids
+    if result.parsed.purchases:
+        _merge_headed_purchases_into_pending(result.parsed.purchases)
+        st.success(
+            f"Queued {len(result.parsed.purchases)} eBay purchases. "
+            "Leave out any unrelated rows before adding."
+        )
+    else:
+        st.info(result.note or "No eBay purchases to queue.")
+    st.rerun()
+
+
 def _run_headed_buyee_package_import(account_id: str, *, force: bool) -> None:
     """Headed Buyee mybaggages → package PDFs → pending confirm queue."""
 
@@ -3313,7 +3346,7 @@ def _render_import(account_id: str, user_id: str) -> None:
         "Leave out any unrelated rows (or Leave out all pending) before adding. "
         "Magazines, photos, posters, and pins are left out."
     )
-    headed_cols = st.columns(2)
+    headed_cols = st.columns(3)
     with headed_cols[0]:
         run_buyee = st.button(
             "Import Buyee packages (headed)",
@@ -3322,6 +3355,13 @@ def _render_import(account_id: str, user_id: str) -> None:
             "downloads each shipped package PDF, and queues purchases for confirm.",
         )
     with headed_cols[1]:
+        run_ebay = st.button(
+            "Import eBay purchases (headed)",
+            key="collection-import-ebay-headed",
+            help="Opens eBay with your storage-state jar, reads purchase history, "
+            "and queues purchases for confirm. Leave out unrelated rows.",
+        )
+    with headed_cols[2]:
         force_buyee = st.checkbox(
             "Re-read already ingested packages",
             key="collection-import-buyee-force",
@@ -3330,10 +3370,16 @@ def _render_import(account_id: str, user_id: str) -> None:
     if run_buyee:
         with st.spinner("Importing Buyee package invoices…"):
             _run_headed_buyee_package_import(account_id, force=force_buyee)
+    if run_ebay:
+        with st.spinner("Importing eBay purchase history…"):
+            _run_headed_ebay_purchase_import(account_id)
 
     note = st.session_state.get("collection-buyee-package-ingest-note")
     if note:
         st.caption(f"Last Buyee package import: {note}")
+    ebay_note = st.session_state.get("collection-ebay-purchase-ingest-note")
+    if ebay_note:
+        st.caption(f"Last eBay purchase import: {ebay_note}")
     fetched = list(st.session_state.get("collection-buyee-package-fetched") or [])
     if fetched:
         dismiss_id = st.selectbox(
@@ -3349,6 +3395,22 @@ def _render_import(account_id: str, user_id: str) -> None:
             state = dismiss_package(state, dismiss_id)
             save_purchase_ingest_state(account_id, state)
             st.success(f"Dismissed {dismiss_id}.")
+            st.rerun()
+    ebay_orders = list(st.session_state.get("collection-ebay-orders-fetched") or [])
+    if ebay_orders:
+        dismiss_order = st.selectbox(
+            "Dismiss an eBay order (skip on later headed runs)",
+            options=[""] + ebay_orders,
+            key="collection-import-ebay-dismiss-pick",
+        )
+        if dismiss_order and st.button(
+            "Dismiss eBay order",
+            key="collection-import-ebay-dismiss",
+        ):
+            state = load_purchase_ingest_state(account_id)
+            state = dismiss_ebay_order(state, dismiss_order)
+            save_purchase_ingest_state(account_id, state)
+            st.success(f"Dismissed eBay order {dismiss_order}.")
             st.rerun()
 
     parsed = parse_purchase_pages(_read_dropped_page())

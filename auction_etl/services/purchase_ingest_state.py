@@ -127,6 +127,21 @@ def undismiss_package(
     return state
 
 
+def dismiss_ebay_order(
+    state: PurchaseIngestState,
+    order_id: str,
+) -> PurchaseIngestState:
+    """Mark an eBay order id as dismissed for later headed runs."""
+
+    cleaned = str(order_id or "").strip()
+    if not cleaned:
+        return state
+    updated = set(state.dismissed_ebay_order_ids)
+    updated.add(cleaned)
+    state.dismissed_ebay_order_ids = updated
+    return state
+
+
 def leave_out_pending_ids(
     pending_ids: list[str] | tuple[str, ...],
     already_done: set[str],
