@@ -102,6 +102,19 @@ Same family as marketplace refresh: headed, human-paced delays, reuse Buyee stor
 - Billing panel save still owns writing `collection_bill` / lines.
 - Progress: packages/orders scanned, PDFs fetched, matched, unmatched, skipped (not shipped), auth errors.
 
+### Delete / leave out (required)
+
+Over-ingest and unrelated rows are expected. The collector must be able to throw them away without writing the shelf:
+
+| Action | Behavior |
+|---|---|
+| **Leave out** (per row) | Remove that purchase/bill match from the pending queue (reuse `_remove_pending_purchases` / “Leave out”). |
+| **Leave out selected / Leave out all pending** | Clear many or all pending import rows in one click. |
+| **Dismiss package** | Mark Buyee package id `K…` (or eBay order id) as dismissed so headed re-runs skip it; optional “undo dismiss” list. |
+| **Already on shelf** | “Remove from shelf” stays the shelf action; leave-out does **not** delete warehouse rows. |
+
+Dismissed ids are account-scoped durable state (same store as watermarks). Leaving out a row that was only in the session queue does not require a watermark write; dismissing a whole package does.
+
 ## Watermarks / idempotency
 
 Store per-account import cursors (e.g. last eBay purchase page date; set of ingested Buyee package ids) in local durable state (warehouse table or `~/.auction-etl/runtime/…` JSON — prefer warehouse if account-scoped). Re-runs skip unchanged package ids and already-billed listing ids unless “force re-read” is checked.
@@ -142,3 +155,4 @@ Store per-account import cursors (e.g. last eBay purchase page date; set of inge
 - Headed is primary; file drop is fallback.
 - No silent writes; confirm queue required.
 - Respect not-yet-shipped packages by skipping until billable.
+- Collector can **delete/leave out** pending rows and **dismiss** whole packages/orders so over-ingest is recoverable.
