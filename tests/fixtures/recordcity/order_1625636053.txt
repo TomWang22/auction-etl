@@ -1,0 +1,13 @@
+[Order Number] 1625636053
+    [Order Time] 2025/04/08 11:39:54
+    [Payment Method] Credit card
+
+    ----------------------------------------------------------------------------
+      1  LP  JP￥8480  Teresa Teng - Best Hit Album (POLYDOR) (MR 3037) (3224142)
+      1  LP  JP￥6480  Teresa Teng - Airport (POLYDOR) (MR 2259) (3390905)
+    ----------------------------------------------------------------------------
+
+    [Purchase Total] JPY14960
+    [Shipping] JPY2808
+
+    [Invoice Total] JPY17768

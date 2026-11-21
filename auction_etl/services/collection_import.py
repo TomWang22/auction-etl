@@ -6356,12 +6356,14 @@ _RC_TOTAL_LINE = re.compile(
     r"Subtotal|Total|Order\s|Payment\s)",
     re.IGNORECASE,
 )
+# Totals print as ``JP ¥ 2808``, ``JP￥2808``, or bare ``JPY2808``.
+_RC_YEN_AMOUNT = r"(?:JP\s*[¥￥]|JPY\s*[¥￥]?)\s*([0-9][0-9,]*)"
 _RC_ESTIMATED_SHIPPING = re.compile(
-    r"[\[(](?:Estimated Shipping Fee|Shipping)\]\s*JP\s*[¥￥]\s*([0-9][0-9,]*)",
+    rf"[\[(](?:Estimated Shipping Fee|Shipping)\]\s*{_RC_YEN_AMOUNT}",
     re.IGNORECASE,
 )
 _RC_ORDER_TOTAL = re.compile(
-    r"[\[(](?:Invoice Total|Total)\]\s*JP\s*[¥￥]\s*([0-9][0-9,]*)",
+    rf"[\[(](?:Invoice Total|Total)\]\s*{_RC_YEN_AMOUNT}",
     re.IGNORECASE,
 )
 _RC_ORDER_NUMBER = re.compile(

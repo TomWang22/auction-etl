@@ -1,0 +1,61 @@
+[Order Number] 1695240418
+    [Order Time] July 22, 2025 14:12:17
+    [Payment Method] PayPal
+
+    ----------------------------------------------------------------------------
+      1  LP  JP￥1380  Tomokazu Miura/Momoe Yamaguchi - Shunkinsho (CBS SONY) (25AH-191) (3211316)
+      1  LP  JP￥1280  Ost, Momoe Yamaguchi, Tomokazu Miura - Zesshou (CBS SONY) (25AH429) (2942440)
+      1  LP  JP￥480  Momoe Yamaguchi - Zessyo (CBS SONY) (SOLL 208) (3600619)
+      1  LP  JP￥379  Momoe Yamaguchi - Yokosuka Story (CBS SONY) (25AH48) (3532449)
+      1  LP  JP￥380  Momoe Yamaguchi - White Love (CBS SONY) (25AH 790) (3550561)
+      1  LP  JP￥549  Momoe Yamaguchi - Utaitsugareteiku 73 77 (CBS SONY) (40AH1167~8) (3563964)
+      1  LP  JP￥1780  Momoe Yamaguchi - Utai Tsugarete yuku Uta no youni '78-80 (CBS SONY) (40AH 1169~70) (3532885)
+      1  LP  JP￥580  Momoe Yamaguchi - Toshigoro (CBS SONY) (SOLJ-80) (2313851)
+      1  LP  JP￥680  Momoe Yamaguchi - This Is My Trial (CBS SONY) (27AH 1112) (3481991)
+      1  LP  JP￥979  Momoe Yamaguchi - Shiosai (CBS SONY) (SOLL 150) (2668796)
+      1  LP  JP￥780  Momoe Yamaguchi - Sasayakana Yokubou (CBS SONY) (SOLL 195) (3452171)
+      1  LP  JP￥1024  Momoe Yamaguchi - Pearl Color ni Yurete (CBS SONY) (25AH 124) (954304)
+      1  LP  JP￥579  Momoe Yamaguchi - Momoe Yamguchi Hit Zenkyokusyu (CBS SONY) (SOLL-170) (2503945)
+      1  LP  JP￥680  Momoe Yamaguchi - Momoe Yamguchi (CBS SONY) (38AH217~8) (3122166)
+      1  LP  JP￥1980  Momoe Yamaguchi - Momoe Yamaguchi Recital (CBS SONY) (40AH 907〜8) (3014361)
+      1  LP  JP￥1080  Momoe Yamaguchi - Momoe Monogatari (CBS SONY) (25AH 301) (3598600)
+      1  LP  JP￥780  Momoe Yamaguchi - Momoe Live Momoe chan matsuri ' 78 (CBS SONY) (38AH 639~40) (3452178)
+      1  LP  JP￥879  Momoe Yamaguchi - Momoe Live (CBS SONY) (SOLI 70~71) (2697677)
+      1  LP  JP￥780  Momoe Yamaguchi - Momoe In Koma (CBS SONY) (38AH 299~300) (2794463)
+      1  LP  JP￥579  Momoe Yamaguchi - Momoe Hakusyo (CBS SONY) (25AH 199) (3452176)
+      1  LP  JP￥380  Momoe Yamaguchi - Akai Giawaku (CBS SONY) (SOLL 218) (3552212)
+      1  LP  JP￥680  Momoe Yamaguchi - Akai Giawaku (CBS SONY) (SOLL 218) (2587202)
+      1  LP  JP￥580  Momoe Yamaguchi - 16 sai no Theme (CBS SONY) (SOLL-141) (2587198)
+      1  LP  JP￥280  Momoe Yamaguchi - Aoi Kajitsu (CBS SONY) (SOLL 57) (3509936)
+      1  LP  JP￥780  Momoe Yamaguchi - Aoi Kajitsu (CBS SONY) (SOLL 57) (3452161)
+      1  LP  JP￥980  Momoe Yamaguchi - Momoe no Kisetsu 15 sai noTheme (CBS SONY) (SOLL-65) (3452162)
+      1  LP  JP￥480  Momoe Yamaguchi - 15 sai (CBS SONY) (SOLL-114) (3359240)
+      1  LP  JP￥680  Momoe Yamaguchi - Best (CBS SONY) (38AH 591-2) (3505227)
+      1  LP  JP￥780  Momoe Yamaguchi - BEST (CBS SONY) (25AH 744) (3587616)
+      1  LP  JP￥980  Momoe Yamaguchi - Best (CBS SONY) (40AH 831~2) (3492371)
+      1  LP  JP￥780  Momoe Yamaguchi - Mobius's Game (CBS SONY) (25AH 974) (2905193)
+      1  LP  JP￥480  Momoe Yamaguchi - La Blue (CBS SONY) (25AH 769) (3532951)
+      1  LP  JP￥579  Momoe Yamaguchi - Jyu Nanasai No Tema (    CBS SONY) (SOLL 213) (3452172)
+      1  LP  JP￥580  Ost, Momoe Yamaguchi - Izu No Odoriko (CBS SONY) (25AH427) (2942441)
+      1  LP  JP￥780  Momoe Yamaguchi - Hito Natsu no Keiken 15 sai no Theme (CBS SONY) (SOLL-75) (3452165)
+      1  LP  JP￥449  Momoe Yamaguchi - Hit Zenkyokusyu (CBS SONY) (SOLL-107) (3452166)
+      1  LP  JP￥380  Momoe Yamaguchi - Hatachi no Kinenhi Manjyusyage (CBS SONY) (25AH 662) (3528280)
+      1  LP  JP￥680  Momoe Yamaguchi - Harutsugedori (CBS SONY) (25AH 928) (2073915)
+      1  LP  JP￥879  Momoe Yamaguchi - Hanazakari (CBS SONY) (25AH 371) (3452177)
+      1  LP  JP￥500  Momoe Yamaguchi - Golden Flight (CBS SONY) (25AH 250) (2646875)
+      1  LP  JP￥980  Momoe Yamaguchi - Fushicyou Densetsu (CBS SONY) (38AH 1039～40) (3528527)
+      1  LP  JP￥350  Momoe Yamaguchi - Dramatic (CBS SONY) (25AH 550) (3461427)
+      1  LP  JP￥780  Momoe Yamaguchi - Dorodarakenojunjo (CBS SONY) (25AH296) (1693285)
+      1  LP  JP￥980  Momoe Yamaguchi - Densetsu kara Shinwa he (CBS SONY) (70AH 1141~3) (2882749)
+      1  LP  JP￥780  Momoe Yamaguchi - Deluxe (CBS SONY) (SOLI-56-7) (3452163)
+      1  LP  JP￥780  Momoe Yamaguchi - Cosmos Ucyu (CBS SONY) (25AH 424) (2723278)
+      1  LP  JP￥579  Momoe Yamaguchi - Best Play Back (CBS SONY) (25AH 521) (3009952)
+      1  LP  JP￥780  Momoe Yamaguchi - Best Of Best (CBS SONY) (38AH 9~10) (3474006)
+      1  LP  JP￥579  Momoe Yamaguchi - A Face In A Vision (CBS SONY) (25AH 673) (3176445)
+      1  LP  JP￥580  Momoe Yamaguchi - Hit Zenkyokusyu (CBS SONY) (25AH81) (2562286)
+    ----------------------------------------------------------------------------
+
+    [Purchase Total] JP￥37463
+    [Shipping] JP￥23750
+
+    [Invoice Total] JP￥61213

@@ -266,6 +266,23 @@ def test_record_city_bill_backfills_the_owned_copy_without_the_line_id() -> None
     assert match.listing_id == "2503945"
 
 
+def test_record_city_invoice_accepts_bare_jpy_shipping_totals() -> None:
+    """Some receipts print ``JPY2808`` with no yen glyph."""
+
+    page = """
+    [Order Number] 1625636053
+    1 LP JP￥8480 Teresa Teng - Best Hit Album (POLYDOR) (MR 3037) (3224142)
+    1 LP JP￥6480 Teresa Teng - Airport (POLYDOR) (MR 2259) (3390905)
+    [Purchase Total] JPY14960
+    [Shipping] JPY2808
+    [Invoice Total] JPY17768
+    """
+    parsed = parse_purchase_export(page)
+    ships = [copy_costs(row.billing_note)["shipping"] for row in parsed.purchases]
+    assert sum(ships, Decimal("0")) == Decimal("2808")
+    assert "Order total 17768 JPY" in parsed.purchases[0].billing_note
+
+
 def test_record_city_invoice_keeps_line_ids_and_splits_shipping() -> None:
     """A long Record City history uses [Shipping] and [Invoice Total]."""
 
