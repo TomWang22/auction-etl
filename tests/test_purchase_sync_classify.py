@@ -1,0 +1,117 @@
+"""Sync decision: auto-shelf clear matches, review leftovers, skip noise."""
+
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal
+
+from auction_etl.services.collection_import import ParsedPurchase
+from auction_etl.services.collection_shelf import ImportMatch
+from auction_etl.services.purchase_sync_classify import (
+    decide_sync_outcome,
+    partition_sync_decisions,
+)
+
+
+def _purchase(**overrides) -> ParsedPurchase:
+    base = dict(
+        source="buyee",
+        external_id="m111",
+        title="テレサ・テン / 演歌のメッセージ",
+        seller="JDirectItems",
+        paid_amount=Decimal("1000"),
+        paid_currency="JPY",
+        paid_on=date(2026, 10, 1),
+        catalog_number="AX-7401",
+    )
+    base.update(overrides)
+    return ParsedPurchase(**base)
+
+
+def _match(status: str, purchase: ParsedPurchase | None = None, **kwargs) -> ImportMatch:
+    return ImportMatch(
+        purchase=purchase or _purchase(),
+        status=status,
+        marketplace=kwargs.get("marketplace", ""),
+        listing_id=kwargs.get("listing_id", ""),
+        pressings=kwargs.get("pressings", ()),
+        reason=kwargs.get("reason", ""),
+    )
+
+
+TRACKED = ("Teresa Teng", "Momoe Yamaguchi", "Anita Mui")
+
+
+def test_ready_listing_is_auto_shelf() -> None:
+    decision = decide_sync_outcome(
+        _match("ready", marketplace="buyee", listing_id="m111"),
+        tracked_names=TRACKED,
+    )
+    assert decision.outcome == "auto_shelf"
+
+
+def test_backfill_bill_is_auto_shelf() -> None:
+    decision = decide_sync_outcome(
+        _match("backfill", marketplace="buyee", listing_id="m111"),
+        tracked_names=TRACKED,
+    )
+    assert decision.outcome == "auto_shelf"
+
+
+def test_new_copy_tracked_artist_is_auto_shelf() -> None:
+    decision = decide_sync_outcome(
+        _match("new_copy", _purchase(title="テレサ・テン LP AX-7401")),
+        tracked_names=TRACKED,
+    )
+    assert decision.outcome == "auto_shelf"
+
+
+def test_new_copy_unknown_artist_is_review() -> None:
+    decision = decide_sync_outcome(
+        _match("new_copy", _purchase(title="Random Jazz Quartet live LP")),
+        tracked_names=TRACKED,
+    )
+    assert decision.outcome == "review"
+
+
+def test_pick_pressing_is_review() -> None:
+    decision = decide_sync_outcome(
+        _match("pick", reason="More than one pressing"),
+        tracked_names=TRACKED,
+    )
+    assert decision.outcome == "review"
+
+
+def test_left_out_and_already_are_skip() -> None:
+    assert (
+        decide_sync_outcome(_match("left_out"), tracked_names=TRACKED).outcome
+        == "skip"
+    )
+    assert (
+        decide_sync_outcome(_match("already"), tracked_names=TRACKED).outcome
+        == "skip"
+    )
+
+
+def test_incomplete_parse_is_review() -> None:
+    decision = decide_sync_outcome(
+        _match(
+            "new_copy",
+            _purchase(external_id="", title="", paid_amount=None),
+        ),
+        tracked_names=TRACKED,
+    )
+    assert decision.outcome == "review"
+
+
+def test_partition_groups_outcomes() -> None:
+    matches = [
+        _match("ready", _purchase(external_id="a"), marketplace="buyee", listing_id="a"),
+        _match("new_copy", _purchase(external_id="b", title="Unknown Band LP")),
+        _match("already", _purchase(external_id="c")),
+        _match("left_out", _purchase(external_id="d", title="Pin badge")),
+    ]
+    parts = partition_sync_decisions(matches, tracked_names=TRACKED)
+    assert [d.match.purchase.external_id for d in parts.auto_shelf] == ["a"]
+    assert [d.match.purchase.external_id for d in parts.review] == ["b"]
+    assert {d.match.purchase.external_id for d in parts.skip} == {"c", "d"}
