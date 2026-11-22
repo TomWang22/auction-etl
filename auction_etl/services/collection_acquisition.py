@@ -22,6 +22,10 @@ _DEFAULT_SALE_TYPES = {
 _DEFAULT_DELIVERY_LAG = {
     "buyee": 4,
     "recordcity": 4,
+    # Backfill purchases are already home; use the same lag as a stand-in
+    # when the carrier date was never captured.
+    "ebay": 7,
+    "gripsweat": 7,
 }
 _TYPE_ORDER = ("Auction", "Fixed", "OBO", "Unlabeled")
 _SHOP_ORDER = ("eBay", "Buyee", "Discogs", "Other")
@@ -88,7 +92,12 @@ def default_delivered_on(
     paid_on: date | None,
     delivered_on: date | None,
 ) -> date | None:
-    """Buyee and Record City land about four days after the order date."""
+    """Fill a delivery date when the carrier date was never tracked.
+
+    Backfill imports (Buyee, Record City, eBay) are already home; use a
+    short lag from paid_on so the shelf shows Delivered without inventing
+    a tracked tracking event.
+    """
 
     if delivered_on is not None:
         return delivered_on

@@ -3472,7 +3472,9 @@ def _render_import(account_id: str, user_id: str) -> None:
         run_ebay = st.button(
             "Import eBay",
             key="collection-import-ebay-headed",
-            help="Walk purchase history + order details into the queue.",
+            help="Opens Chrome for purchase history. If eBay asks you to "
+            "sign in, finish it in that window (up to ~5 minutes) — the "
+            "import continues once purchase history loads.",
         )
     force_buyee = st.checkbox(
         "Re-read already ingested Buyee packages",

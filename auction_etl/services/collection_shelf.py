@@ -1700,7 +1700,7 @@ def save_package_bill(
         return 0
     first = copies[0][2]
     source = str(first.source or "typed").strip().lower()
-    if source not in {"ebay", "buyee", "discogs"}:
+    if source not in {"ebay", "buyee", "discogs", "recordcity"}:
         source = "typed"
     currency = (
         copy_cost_currency(first.billing_note) or first.paid_currency or "USD"
