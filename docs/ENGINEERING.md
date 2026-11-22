@@ -96,9 +96,10 @@ scripts/
 1. **Acquire** HTML or structured cards (browser or HTTPS).
 2. **Store** raw evidence (`raw.page` and/or staging).
 3. **Parse** into listing identity + money + media hints.
-4. **Upsert** `warehouse.auction` (or `gripsweat_sale`) on `(marketplace, listing_id)`.
-5. **Enrich** (optional detail crawl, Discogs, FX).
-6. **Never delete** a baseline identity without an explicit prune path.
+4. **Upsert** listing facts — eBay/Buyee/Yahoo → `warehouse.auction`; Gripsweat search → `gripsweat_sale` **then** promote Gripsweat-only rows into `warehouse.auction` so Review can show them.
+5. **Publish visibility** (`account.auction_listing`) + collector features so **Review marketplace sales** updates.
+6. **Enrich** (optional detail crawl, Discogs, FX).
+7. **Never delete** a baseline identity without an explicit prune path.
 
 ### Yahoo Auctions (`yahoo_auction`)
 
@@ -133,13 +134,14 @@ scripts/
 
 ### Gripsweat
 
-- **Path:** HTTP probe/import of artist search pages (no persistent Chrome owner).
-- **Role:** archive of the same eBay sale; **official transaction-day USD** on duplicates.
+- **Path:** HTTP probe/import of artist search pages (no persistent Chrome owner) → `warehouse.gripsweat_sale`.
+- **Review display:** every refresh then **promotes** Gripsweat-only sales into `warehouse.auction` (`gripsweat_publish.upsert_gripsweat_auctions_for_review`) and publishes `account.auction_listing`, so **Review marketplace sales** shows them. “No new item keys” only means the id was already in `gripsweat_sale` — it must not skip this auction publish step.
+- **Role:** archive of the same eBay sale; **official transaction-day USD** on duplicates. Listing ids that already exist on eBay stay on eBay (seller name lives there).
 - **OBO:** Gripsweat is the source of truth for the *accepted* price when eBay only stored the ask (`sold_item_overlap.gripsweat_should_stamp_obo_hammer`).
 
 ### Refresh orchestration
 
-`scripts/run_latest_auction_refresh.py` runs Buyee → eBay → Gripsweat → Yahoo Auctions → Yahoo フリマ → features/reclassify → FX → doctor → new-only export → backup. Progress lives in `ops.refresh_job` / `refresh_marketplace` / `refresh_event`. UI planned sources (5): `ebay`, `gripsweat`, `yahoo_auction`, `yahoo_fleamarket`, `buyee`.
+`scripts/run_latest_auction_refresh.py` runs Buyee → eBay → Gripsweat (**sale import + auction promote for Review**) → Yahoo Auctions → Yahoo フリマ → features/reclassify → FX → doctor → new-only export → backup. Progress lives in `ops.refresh_job` / `refresh_marketplace` / `refresh_event`. UI planned sources (5): `ebay`, `gripsweat`, `yahoo_auction`, `yahoo_fleamarket`, `buyee`. Each marketplace that finishes must leave identities visible in **Review marketplace sales** (`warehouse.auction` + account visibility), not only in a side table.
 
 **Daily lookback:** `--lookback-days` (default 3) computes
 `max(ended_at|sold_at) - N days` in PostgreSQL via `refresh_lookback.py`.

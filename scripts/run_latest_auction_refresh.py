@@ -6137,8 +6137,9 @@ def main() -> int:
         else:
             logger.info("")
             logger.info(
-                "No new Gripsweat identities; "
-                "detail-page crawl skipped."
+                "No new Gripsweat item keys in gripsweat_sale; "
+                "detail-page crawl skipped. Still publishing "
+                "known sales into Review (warehouse.auction)."
             )
 
         gripsweat_discovered_count = max(
@@ -6243,6 +6244,29 @@ def main() -> int:
                     detail_incomplete
                 ),
             )
+
+        from sqlalchemy import create_engine as create_gripsweat_publish_engine
+        from auction_etl.services.gripsweat_publish import (
+            upsert_gripsweat_auctions_for_review,
+        )
+
+        gripsweat_publish_engine = create_gripsweat_publish_engine(
+            sqlalchemy_database_url
+        )
+        try:
+            gripsweat_publish = upsert_gripsweat_auctions_for_review(
+                gripsweat_publish_engine
+            )
+        finally:
+            gripsweat_publish_engine.dispose()
+        logger.info("")
+        logger.info(
+            "Gripsweat → Review auction rows "
+            "(inserted=%s updated=%s skipped=%s)",
+            gripsweat_publish.get("inserted", 0),
+            gripsweat_publish.get("updated", 0),
+            gripsweat_publish.get("skipped", 0),
+        )
 
         publish_source_visibility(
             database_url=psql_url,

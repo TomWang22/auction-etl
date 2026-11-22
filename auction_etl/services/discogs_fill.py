@@ -26,6 +26,9 @@ from auction_etl.parsers.buyee import parse_image as parse_buyee_image
 from auction_etl.parsers.ebay import parse_image as parse_ebay_image
 from auction_etl.classifiers.labels import extract_record_label
 from auction_etl.classifiers.media import classify_media_details, is_job_lot
+from auction_etl.services.gripsweat_publish import (
+    upsert_gripsweat_auctions_for_review,
+)
 from auction_etl.services.tracked_listing_scope import (
     enabled_tracked_artist_names,
     listing_belongs_to_tracked_artists,
@@ -1122,7 +1125,7 @@ def fill_unmatched_identities(
             _reclassify_listing_facts(connection)
             _backfill_listing_catalogs_from_pressings(connection)
             _retag_and_park_job_lots(connection)
-            _upsert_gripsweat_auctions(connection)
+            upsert_gripsweat_auctions_for_review(connection)
             _apply_known_pressings(connection)
             _reset_tracked_artist_pieces(connection)
             stats.shortlists_promoted = _promote_unmatched_shortlists(connection)
@@ -6250,94 +6253,6 @@ def _apply_known_pressings(connection: Connection) -> int:
         if _reuse_local_pressing(connection, row=dict(row), token=token):
             applied += 1
     return applied
-
-
-def _upsert_gripsweat_auctions(connection: Connection) -> int:
-    """Persist Gripsweat-only sales so Discogs/catalog fill the whole review set."""
-    ebay_ids = {
-        str(listing_id)
-        for listing_id in connection.execute(
-            text(
-                """
-                SELECT listing_id
-                FROM warehouse.auction
-                WHERE marketplace = 'ebay'
-                """
-            )
-        ).scalars()
-    }
-    inserted = 0
-    for sale in connection.execute(
-        text(
-            """
-            SELECT
-                original_listing_id,
-                gripsweat_item_id,
-                gripsweat_url,
-                source_name,
-                configured_artist,
-                title,
-                raw_text,
-                sold_price,
-                currency,
-                sold_at,
-                image_url,
-                first_seen_at
-            FROM warehouse.gripsweat_sale
-            """
-        )
-    ).mappings():
-        listing_id = (
-            str(sale.get("original_listing_id") or "").strip()
-            or gripsweat_original_listing_id(sale.get("gripsweat_url"))
-            or str(sale.get("gripsweat_item_id") or "").strip()
-        )
-        if not listing_id or listing_id in ebay_ids:
-            continue
-        title = parse_gripsweat_title(sale.get("title"), sale.get("raw_text"))
-        if not title:
-            continue
-        details = classify_media_details(title)
-        token = catalog_token(title=title)
-        result = connection.execute(
-            text(
-                """
-                INSERT INTO warehouse.auction (
-                    marketplace, listing_id, auction_url, seller, artist, title,
-                    media_type, catalog_number, bulk_lot, image_url,
-                    final_price, gross_price, currency, ended_at, closing_at,
-                    opening_at, auction_format, identity_status, identity_source
-                )
-                VALUES (
-                    'gripsweat', :listing_id, :auction_url, :seller, :artist, :title,
-                    :media_type, :catalog_number, CAST(:bulk_lot AS boolean), :image_url,
-                    :final_price, :gross_price, :currency, :ended_at, :closing_at,
-                    :opening_at, 'AUCTION', 'unmatched', 'listing'
-                )
-                ON CONFLICT ON CONSTRAINT uq_auction_marketplace_listing
-                DO NOTHING
-                """
-            ),
-            {
-                "listing_id": listing_id,
-                "auction_url": sale.get("gripsweat_url"),
-                "seller": sale.get("source_name"),
-                "artist": sale.get("configured_artist"),
-                "title": title,
-                "media_type": details.format,
-                "catalog_number": token,
-                "bulk_lot": bool(details.bulk_lot or is_job_lot(title)),
-                "image_url": sale.get("image_url"),
-                "final_price": sale.get("sold_price"),
-                "gross_price": sale.get("sold_price"),
-                "currency": str(sale.get("currency") or "").strip().upper() or None,
-                "ended_at": sale.get("sold_at"),
-                "closing_at": sale.get("sold_at"),
-                "opening_at": sale.get("first_seen_at"),
-            },
-        )
-        inserted += int(result.rowcount or 0)
-    return inserted
 
 
 def _backfill_missing_discogs_thumbs(engine: Engine) -> int:
