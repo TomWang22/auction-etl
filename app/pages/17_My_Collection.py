@@ -27,7 +27,9 @@ import auction_etl.services.fx as fx
 import auction_etl.services.informal_lot as informal_lot
 import auction_etl.services.purchase_ingest_buyee as purchase_ingest_buyee
 import auction_etl.services.purchase_ingest_ebay as purchase_ingest_ebay
+import auction_etl.services.purchase_ingest_queue as purchase_ingest_queue
 import auction_etl.services.purchase_ingest_state as purchase_ingest_state
+import auction_etl.services.purchase_sync_apply as purchase_sync_apply
 from auction_etl.auth.streamlit_auth import (
     render_account_menu,
     require_authenticated_account,
@@ -53,7 +55,9 @@ reload_modules_if_changed(
         collection_shelf,
         purchase_ingest_buyee,
         purchase_ingest_ebay,
+        purchase_ingest_queue,
         purchase_ingest_state,
+        purchase_sync_apply,
         fx,
         collector_review_support,
         app_navigation,
@@ -137,6 +141,7 @@ load_purchase_ingest_state = purchase_ingest_state.load_purchase_ingest_state
 save_purchase_ingest_state = purchase_ingest_state.save_purchase_ingest_state
 dismiss_package = purchase_ingest_state.dismiss_package
 dismiss_ebay_order = purchase_ingest_state.dismiss_ebay_order
+apply_purchase_sync = purchase_sync_apply.apply_purchase_sync
 shelf_charge_amounts = collection_import.shelf_charge_amounts
 copy_cost_currency = collection_import.copy_cost_currency
 bill_usd_rate = collection_import.bill_usd_rate
@@ -869,6 +874,23 @@ def _bump_fill_seq(name: str) -> int:
     return nxt
 
 
+def _import_account_id() -> str:
+    return str(st.session_state.get("collection-import-account-id") or "").strip()
+
+
+def _sync_pending_durable() -> None:
+    """Mirror the Bring-in confirm queue to disk for this account."""
+
+    account_id = _import_account_id()
+    if not account_id:
+        return
+    parked = list(st.session_state.get("collection-import-pending") or [])
+    if parked:
+        purchase_ingest_queue.save_pending_purchases(account_id, parked)
+    else:
+        purchase_ingest_queue.clear_pending_purchases(account_id)
+
+
 def _clear_import_drop(*, keep_pages: bool = False) -> None:
     """Drop parked Bring-in screenshots. After a save, drop the extracted text too."""
 
@@ -880,6 +902,7 @@ def _clear_import_drop(*, keep_pages: bool = False) -> None:
     st.session_state.pop("collection-import-raw", None)
     st.session_state.pop("collection-import-pending", None)
     st.session_state.pop("collection-import-done", None)
+    _sync_pending_durable()
     _bump_fill_seq("collection-import-paste-seq")
 
 
@@ -897,6 +920,7 @@ def _pending_import_purchases(parsed):
         _import_done_ids(),
     )
     st.session_state["collection-import-pending"] = kept
+    _sync_pending_durable()
     return replace(parsed, purchases=tuple(kept))
 
 
@@ -910,6 +934,7 @@ def _remove_pending_purchases(external_ids: list[str]) -> None:
         parked,
         done,
     )
+    _sync_pending_durable()
 
 
 def _clear_fill_bill(*, keep_extracted_pages: bool = False) -> None:
@@ -3272,16 +3297,72 @@ def _record_city_with_discogs(parsed):
     return parsed
 
 
-def _merge_headed_purchases_into_pending(purchases) -> None:
+def _hydrate_pending_purchases(account_id: str) -> None:
+    """Merge durable pending purchases into the Bring-in confirm queue."""
+
+    parked = list(st.session_state.get("collection-import-pending") or [])
+    durable = purchase_ingest_queue.load_pending_purchases(account_id)
+    if not durable:
+        return
+    kept = hold_import_purchases(durable, parked, _import_done_ids())
+    if len(kept) != len(parked) or {
+        getattr(row, "external_id", "") for row in kept
+    } != {getattr(row, "external_id", "") for row in parked}:
+        st.session_state["collection-import-pending"] = kept
+
+
+def _merge_headed_purchases_into_pending(purchases, *, account_id: str = "") -> None:
     """Append headed-ingest purchases into the Bring-in confirm queue."""
 
     parked = list(st.session_state.get("collection-import-pending") or [])
+    if account_id:
+        parked = hold_import_purchases(
+            purchase_ingest_queue.load_pending_purchases(account_id),
+            parked,
+            _import_done_ids(),
+        )
     kept = hold_import_purchases(
         purchases,
         parked,
         _import_done_ids(),
     )
     st.session_state["collection-import-pending"] = kept
+    if account_id:
+        purchase_ingest_queue.save_pending_purchases(account_id, kept)
+
+
+def _run_purchase_sync_apply(account_id: str, user_id: str) -> None:
+    """Auto-shelf clear matches from durable pending; leave leftovers for review."""
+
+    pending = purchase_ingest_queue.load_pending_purchases(account_id)
+    parked = list(st.session_state.get("collection-import-pending") or [])
+    if parked:
+        pending = hold_import_purchases(parked, pending, _import_done_ids())
+    if not pending:
+        st.info("Nothing queued to sync. Import Buyee/eBay first, or drop a bill.")
+        return
+    result = apply_purchase_sync(
+        engine,
+        account_id=account_id,
+        user_id=user_id,
+        purchases=pending,
+    )
+    st.session_state["collection-import-pending"] = list(result.review_purchases)
+    st.session_state["collection-purchase-sync-note"] = result.note
+    load_collected.clear()
+    load_owned.clear()
+    if result.shelved_count:
+        st.success(
+            f"Shelved {result.shelved_count} clear match(es). "
+            f"{result.review_count} need review · {result.skipped_count} skipped."
+        )
+    elif result.review_count:
+        st.info(
+            f"Nothing auto-shelved. {result.review_count} purchase(s) need review."
+        )
+    else:
+        st.info(result.note or "Up to date.")
+    st.rerun()
 
 
 def _run_headed_ebay_purchase_import(account_id: str) -> None:
@@ -3303,7 +3384,10 @@ def _run_headed_ebay_purchase_import(account_id: str) -> None:
     )
     st.session_state["collection-ebay-orders-fetched"] = order_ids
     if result.parsed.purchases:
-        _merge_headed_purchases_into_pending(result.parsed.purchases)
+        _merge_headed_purchases_into_pending(
+            result.parsed.purchases,
+            account_id=account_id,
+        )
         st.success(
             f"Queued {len(result.parsed.purchases)} eBay purchases. "
             "Leave out any unrelated rows before adding."
@@ -3327,7 +3411,10 @@ def _run_headed_buyee_package_import(account_id: str, *, force: bool) -> None:
         result.packages_fetched
     )
     if result.parsed.purchases:
-        _merge_headed_purchases_into_pending(result.parsed.purchases)
+        _merge_headed_purchases_into_pending(
+            result.parsed.purchases,
+            account_id=account_id,
+        )
     if result.packages_fetched:
         updated = set(state.ingested_package_ids)
         updated.update(result.packages_fetched)
@@ -3350,37 +3437,51 @@ def _run_headed_buyee_package_import(account_id: str, *, force: bool) -> None:
 
 
 def _render_import(account_id: str, user_id: str) -> None:
+    st.session_state["collection-import-account-id"] = account_id
+    _hydrate_pending_purchases(account_id)
     st.caption(
-        "Prefer headed Buyee package import for volume. "
-        "Or drop eBay purchase history / order details, a Buyee invoice PDF, "
-        "a Discogs order, or Record City history onto the box below. "
-        "Several eBay orders in one drop stay separate purchases. "
-        "A combined eBay order still brings in every album in that package. "
-        "Gripsweat rows use the eBay item number. "
-        "Leave out any unrelated rows (or Leave out all pending) before adding. "
-        "Magazines, photos, posters, and pins are left out."
+        "Sync purchases auto-shelves clear tracked-artist matches and leaves "
+        "only leftovers for review. Import Buyee/eBay (or drop a bill) to "
+        "fill the queue; Sync lands them on the shelf."
     )
-    headed_cols = st.columns(3)
-    with headed_cols[0]:
+    parked_n = len(st.session_state.get("collection-import-pending") or [])
+    if parked_n:
+        st.info(
+            f"{parked_n} purchase(s) in the queue. "
+            "Sync purchases shelves clear matches; review leftovers below."
+        )
+    sync_note = st.session_state.get("collection-purchase-sync-note")
+    if sync_note:
+        st.caption(f"Last sync: {sync_note}")
+    sync_cols = st.columns([2, 1, 1])
+    with sync_cols[0]:
+        run_sync = st.button(
+            "Sync purchases",
+            type="primary",
+            key="collection-import-sync",
+            help="Auto-shelf clear matches from the queue; leave leftovers "
+            "for review. Full background Buyee/eBay crawl comes next.",
+        )
+    with sync_cols[1]:
         run_buyee = st.button(
-            "Import Buyee packages (headed)",
+            "Import Buyee",
             key="collection-import-buyee-headed",
-            help="Opens the Buyee profile, reads Package Information / Delivery, "
-            "downloads each shipped package PDF, and queues purchases for confirm.",
+            help="Walk every Delivery page, download package PDFs, queue purchases.",
         )
-    with headed_cols[1]:
+    with sync_cols[2]:
         run_ebay = st.button(
-            "Import eBay purchases (headed)",
+            "Import eBay",
             key="collection-import-ebay-headed",
-            help="Opens eBay with your storage-state jar, reads purchase history, "
-            "and queues purchases for confirm. Leave out unrelated rows.",
+            help="Walk purchase history + order details into the queue.",
         )
-    with headed_cols[2]:
-        force_buyee = st.checkbox(
-            "Re-read already ingested packages",
-            key="collection-import-buyee-force",
-            value=False,
-        )
+    force_buyee = st.checkbox(
+        "Re-read already ingested Buyee packages",
+        key="collection-import-buyee-force",
+        value=False,
+    )
+    if run_sync:
+        with st.spinner("Syncing purchases onto the shelf…"):
+            _run_purchase_sync_apply(account_id, user_id)
     if run_buyee:
         with st.spinner("Importing Buyee package invoices…"):
             _run_headed_buyee_package_import(account_id, force=force_buyee)
