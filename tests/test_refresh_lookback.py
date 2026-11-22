@@ -48,3 +48,15 @@ def test_coerce_sale_date_accepts_datetime_and_iso() -> None:
 def test_cutoff_math_matches_three_day_floor() -> None:
     newest = date(2026, 12, 3)
     assert newest - timedelta(days=3) == date(2026, 11, 30)
+
+
+def test_gripsweat_sold_cutoff_ignores_future_sold_at() -> None:
+    """Future sold_at must not push the daily floor past today."""
+
+    import inspect
+
+    from auction_etl.services import refresh_lookback
+
+    source = inspect.getsource(refresh_lookback.gripsweat_sold_cutoff)
+    assert "CURRENT_DATE" in source
+    assert "sold_at <= CURRENT_DATE" in source

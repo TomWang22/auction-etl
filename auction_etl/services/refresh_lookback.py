@@ -88,7 +88,12 @@ def gripsweat_sold_cutoff(
     *,
     lookback_days: int = DEFAULT_LOOKBACK_DAYS,
 ) -> date | None:
-    """Return ``max(sold_at) - lookback`` for Gripsweat archive rows."""
+    """Return ``max(sold_at) - lookback`` for Gripsweat archive rows.
+
+    Ignore future ``sold_at`` values — bad parses (e.g. Dec while today is
+    still November) would otherwise push the daily floor past “today” and
+    skip the real Oct→now gap.
+    """
 
     days = normalize_lookback_days(lookback_days)
     connection, owns = _connect(bind)
@@ -99,6 +104,7 @@ def gripsweat_sold_cutoff(
                 SELECT max(sold_at) AS newest
                 FROM warehouse.gripsweat_sale
                 WHERE sold_at IS NOT NULL
+                  AND sold_at <= CURRENT_DATE
                 """
             )
         ).mappings().one()
