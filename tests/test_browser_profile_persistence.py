@@ -49,7 +49,7 @@ def test_named_profile_uses_configured_root(
 
 
 def test_ebay_local_crawl_uses_installed_chrome_matching_storage_state() -> None:
-    """Installed Chrome plus a home handshake, not a new Chrome per 403."""
+    """Prefer live CDP, with installed Chrome plus healthy state as fallback."""
     source = (
         Path(__file__).resolve().parents[1]
         / "auction_etl"
@@ -57,16 +57,17 @@ def test_ebay_local_crawl_uses_installed_chrome_matching_storage_state() -> None
         / "manager.py"
     ).read_text(encoding="utf-8")
 
-    ebay_start = source.index("ebay_state = ebay_storage_state_path()")
-    ebay_end = source.index("kwargs = {", ebay_start)
+    ebay_start = source.index("ebay_cdp = ebay_cdp_url()")
+    ebay_end = source.index("raise RuntimeError(", ebay_start)
     ebay_block = source[ebay_start:ebay_end]
 
     assert "--window-position=-32000,-32000" not in source
-    assert 'channel="chrome"' in ebay_block
+    assert "connect_ebay_cdp_context" in ebay_block
+    assert "AUCTION_BROWSER_EBAY cdp=true" in ebay_block
+    assert "ebay_storage_state_health(ebay_state)" in ebay_block
     assert "storage_state" in ebay_block
     assert "ebay_context_storage_state(" in ebay_block
-    assert "self._owned_browsers[-1]" in ebay_block
-    assert "ignore_default_args" in ebay_block
+    assert "open_ebay_context(" in ebay_block
     assert "LOCAL_CHROME_IGNORE_DEFAULT_ARGS" in source
     assert "https://www.ebay.com/" in source
     assert "reuse_browser=1" in source

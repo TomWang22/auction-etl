@@ -5,12 +5,30 @@ from __future__ import annotations
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html import unescape
 from urllib.parse import urljoin, urlparse, urlunparse
 
-from auction_etl.browser.ebay_owner import EbayOwnerError
-from auction_etl.services.collection_import import ParseResult, parse_purchase_pages
+from playwright.sync_api import sync_playwright
+
+from auction_etl.browser.defaults import chrome_launch_window_args
+from auction_etl.browser.ebay_cdp import (
+    connect_ebay_cdp_context,
+    ebay_cdp_url,
+)
+from auction_etl.browser.ebay_owner import EbayOwnerError, storage_state_path
+from auction_etl.browser.manager import (
+    DEFAULT_EBAY_STORAGE_STATE,
+    ebay_context_storage_state,
+    ebay_storage_state_health,
+)
+from auction_etl.services.collection_import import (
+    ParseResult,
+    ParsedPurchase,
+    ebay_title_is_promo,
+    ebay_title_needs_history_fallback,
+    parse_purchase_pages,
+)
 from auction_etl.services.purchase_ingest_state import PurchaseIngestState
 
 logger = logging.getLogger(__name__)
@@ -18,7 +36,15 @@ logger = logging.getLogger(__name__)
 EBAY_PURCHASE_HISTORY_URL = "https://www.ebay.com/mye/myebay/purchase"
 DEFAULT_EBAY_PURCHASE_MAX_PAGES = 50
 DEFAULT_EBAY_ORDER_DETAIL_CAP = 500
-DEFAULT_EBAY_SIGNIN_WAIT_SECONDS = 300
+DEFAULT_EBAY_SIGNIN_WAIT_SECONDS = 600
+
+_PASSWORD_FALLBACK_TEXTS = (
+    "Use password instead",
+    "Use your password",
+    "Sign in with password",
+    "Continue with password",
+    "Enter your password",
+)
 
 _ORDER_DETAIL_HREF_RE = re.compile(
     r"""(?:href|data-href)\s*=\s*["']([^"']*(?:
@@ -56,6 +82,109 @@ def ebay_url_needs_signin(url: str | None) -> bool:
     return "signin" in text or "login" in text
 
 
+def page_looks_like_passkey_signin(page) -> bool:
+    """True when eBay is offering passkey as the primary sign-in CTA."""
+
+    try:
+        body = str(page.locator("body").inner_text(timeout=2_000) or "")
+    except Exception:
+        return False
+    folded = body.casefold()
+    if "passkey" not in folded:
+        return False
+    return any(
+        needle in folded
+        for needle in (
+            "sign in with a passkey",
+            "continue with passkey",
+            "use a passkey",
+            "welcome back",
+        )
+    )
+
+
+def open_ebay_password_signin(page) -> bool:
+    """Open eBay's password fallback when stuck on a passkey-only screen.
+
+    Playwright Chrome does not share the collector's passkey vault, so the
+    blue passkey button is a dead end. Prefer the password path once.
+    """
+
+    def _click_first_matching(labels: tuple[str, ...], *, tag: str) -> bool:
+        for label in labels:
+            try:
+                matches = page.get_by_text(label, exact=False)
+                if matches.count() == 0:
+                    continue
+                matches.first.click(timeout=2_500)
+                print(f"{tag} clicked={label!r}", flush=True)
+                return True
+            except Exception:
+                continue
+        return False
+
+    if _click_first_matching(
+        _PASSWORD_FALLBACK_TEXTS,
+        tag="EBAY_SIGNIN_PASSWORD_FALLBACK",
+    ):
+        return True
+
+    # Expand "Need help signing in?" then retry password links.
+    for help_label in (
+        "Need help signing in?",
+        "Need help signing in",
+        "More options",
+        "Other options",
+    ):
+        try:
+            help_matches = page.get_by_text(help_label, exact=False)
+            if help_matches.count() == 0:
+                continue
+            help_matches.first.click(timeout=2_500)
+            print(f"EBAY_SIGNIN_HELP clicked={help_label!r}", flush=True)
+            page.wait_for_timeout(800)
+            if _click_first_matching(
+                _PASSWORD_FALLBACK_TEXTS,
+                tag="EBAY_SIGNIN_PASSWORD_FALLBACK",
+            ):
+                return True
+        except Exception:
+            continue
+
+    # Last resort: switch account to get the username → password form.
+    if _click_first_matching(
+        ("Switch accounts", "Switch account"),
+        tag="EBAY_SIGNIN_SWITCH_ACCOUNT",
+    ):
+        return True
+    return False
+
+
+def ebay_purchase_chrome_args(
+    base_args: tuple[str, ...] | list[str] | None = None,
+) -> list[str]:
+    """Headed Chrome args for purchase import: on-screen, no WebAuthn."""
+
+    cleaned: list[str] = []
+    feature_parts: list[str] = []
+    for arg in list(base_args or ()):
+        text = str(arg)
+        if text.startswith("--window-position="):
+            continue
+        if text.startswith("--disable-features="):
+            for part in text.split("=", 1)[-1].split(","):
+                piece = part.strip()
+                if piece and piece not in feature_parts:
+                    feature_parts.append(piece)
+            continue
+        cleaned.append(text)
+    if "WebAuthentication" not in feature_parts:
+        feature_parts.append("WebAuthentication")
+    cleaned.append("--disable-features=" + ",".join(feature_parts))
+    cleaned.append("--window-position=80,80")
+    return cleaned
+
+
 def wait_for_ebay_purchase_sign_in(
     page,
     *,
@@ -65,13 +194,19 @@ def wait_for_ebay_purchase_sign_in(
 ) -> bool:
     """Give the collector time to sign in in the headed Chrome window.
 
+    Do **not** re-navigate while sign-in is open — that cancels passkey and
+    password entry. Prefer the password fallback once; Playwright Chrome
+    cannot use the collector's passkey vault.
+
     Returns True once purchase history is reachable without a sign-in URL.
     """
 
+    del purchase_url  # kept for call-site compatibility; never reload mid-signin
     deadline = time.time() + max(0, int(timeout_seconds))
+    password_nudge_attempted = False
     print(
         f"EBAY_SIGNIN_WAIT up_to={timeout_seconds}s "
-        "Sign in in the Chrome window if asked…",
+        "Use password in the Chrome window (passkey usually fails here)…",
         flush=True,
     )
     while True:
@@ -86,24 +221,32 @@ def wait_for_ebay_purchase_sign_in(
             f"EBAY_SIGNIN_WAITING remaining={remaining}s url={url[:100]}",
             flush=True,
         )
-        page.wait_for_timeout(max(500, int(poll_ms)))
-        # If still stuck on sign-in, nudge back toward purchase history.
-        if ebay_url_needs_signin(page.url or ""):
+        if (
+            not password_nudge_attempted
+            and ebay_url_needs_signin(url)
+            and page_looks_like_passkey_signin(page)
+        ):
+            password_nudge_attempted = True
             try:
-                page.goto(
-                    purchase_url,
-                    wait_until="domcontentloaded",
-                    timeout=60_000,
-                )
+                opened = open_ebay_password_signin(page)
             except Exception:
                 logger.warning(
-                    "eBay sign-in wait navigation failed",
+                    "eBay password fallback nudge failed",
                     exc_info=True,
                 )
+                opened = False
+            if not opened:
+                print(
+                    "EBAY_SIGNIN_HINT open 'Need help signing in?' "
+                    "→ Use password instead (do not rely on passkey)",
+                    flush=True,
+                )
+        page.wait_for_timeout(max(500, int(poll_ms)))
     raise EbayOwnerError(
         "eBay purchase history still requires sign-in after waiting "
-        f"{timeout_seconds}s. Finish sign-in in the Chrome window, then "
-        "run Import eBay again."
+        f"{timeout_seconds}s. In the Chrome window use password "
+        "(Need help signing in? → Use password instead), not passkey, "
+        "then run Import eBay again."
     )
 
 
@@ -234,19 +377,42 @@ def ingest_ebay_purchase_pages(
         for part in parsed_parts
         for purchase in part.purchases
     }
+    detail_external_ids = {key[1] for key in detail_keys if key[1]}
+    detail_order_ids = {key[0] for key in detail_keys if key[0]}
+    history_by_external_id: dict[str, ParsedPurchase] = {}
+    history_by_order_id: dict[str, ParsedPurchase] = {}
     if history:
         history_parsed = parse_purchase_pages(history)
+        history_by_external_id = {
+            str(purchase.external_id or "").strip(): purchase
+            for purchase in history_parsed.purchases
+            if str(purchase.external_id or "").strip()
+            and not ebay_title_needs_history_fallback(purchase.title)
+        }
+        history_by_order_id = {
+            str(purchase.order_id or purchase.external_id or "").strip(): purchase
+            for purchase in history_parsed.purchases
+            if str(purchase.order_id or purchase.external_id or "").strip()
+            and not ebay_title_needs_history_fallback(purchase.title)
+        }
         if detail_keys:
             gap = [
                 purchase
                 for purchase in history_parsed.purchases
-                if (
+                if not ebay_title_is_promo(purchase.title)
+                and (
                     str(purchase.order_id or "").strip(),
                     str(purchase.external_id or "").strip(),
                 )
                 not in detail_keys
                 and str(purchase.external_id or "").strip()
-                not in {key[1] for key in detail_keys if key[1]}
+                not in detail_external_ids
+                # Order details already cover this checkout — do not add a
+                # history twin with a stolen "More like this" title.
+                and (
+                    not str(purchase.order_id or "").strip()
+                    or str(purchase.order_id or "").strip() not in detail_order_ids
+                )
             ]
             if gap:
                 parsed_parts.append(
@@ -257,8 +423,43 @@ def ingest_ebay_purchase_pages(
                     )
                 )
         else:
-            parsed_parts.append(history_parsed)
+            parsed_parts.append(
+                ParseResult(
+                    source=history_parsed.source or "ebay",
+                    purchases=tuple(
+                        purchase
+                        for purchase in history_parsed.purchases
+                        if not ebay_title_is_promo(purchase.title)
+                    ),
+                    note=history_parsed.note,
+                )
+            )
     parsed = _merge_ebay_parse_results(parsed_parts)
+    if history_by_external_id or history_by_order_id:
+        repaired = []
+        for purchase in parsed.purchases:
+            if not ebay_title_needs_history_fallback(purchase.title):
+                repaired.append(purchase)
+                continue
+            eid = str(purchase.external_id or "").strip()
+            oid = str(purchase.order_id or "").strip()
+            alt = history_by_external_id.get(eid) or history_by_order_id.get(oid)
+            if alt is not None and not ebay_title_needs_history_fallback(alt.title):
+                repaired.append(
+                    replace(
+                        purchase,
+                        title=alt.title,
+                        catalog_number=alt.catalog_number or purchase.catalog_number,
+                        seller=purchase.seller or alt.seller,
+                    )
+                )
+            else:
+                repaired.append(purchase)
+        parsed = ParseResult(
+            source=parsed.source or "ebay",
+            purchases=tuple(repaired),
+            note=parsed.note,
+        )
     filtered, skipped = filter_dismissed_ebay_purchases(parsed, state)
     note = (
         f"pages={len(history)}; details={len(details)}; "
@@ -339,41 +540,46 @@ def fetch_ebay_purchases_headed(
     max_order_details: int = DEFAULT_EBAY_ORDER_DETAIL_CAP,
     signin_wait_seconds: int = DEFAULT_EBAY_SIGNIN_WAIT_SECONDS,
 ) -> EbayPurchaseIngestResult:
-    """Open the eBay storage-state browser and read all purchase + order pages."""
-
-    from playwright.sync_api import sync_playwright
-
-    from auction_etl.browser.defaults import chrome_launch_window_args
-    from auction_etl.browser.ebay_owner import storage_state_path
-    from auction_etl.browser.manager import (
-        DEFAULT_EBAY_STORAGE_STATE,
-        ebay_context_storage_state,
-    )
+    """Open the live eBay browser or healthy fallback and read purchases."""
 
     try:
         state_file = storage_state_path()
     except EbayOwnerError:
         state_file = DEFAULT_EBAY_STORAGE_STATE
-    if not state_file.is_file():
-        raise EbayOwnerError(
-            "eBay storage-state jar missing at "
-            f"{state_file}. Export it with "
-            "scripts/export_ebay_storage_state.py first."
-        )
-    storage = ebay_context_storage_state(state_file)
     pages_html: list[str] = []
     detail_urls: list[str] = []
     seen_details: set[str] = set()
     detail_html: list[str] = []
 
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(
-            channel="chrome",
-            headless=False,
-            args=list(chrome_launch_window_args()),
-            ignore_default_args=["--no-sandbox"],
-        )
-        context = browser.new_context(storage_state=storage)
+        # On-screen window + WebAuthn disabled: passkeys never work in this
+        # Playwright Chrome, and the default off-desktop park hides the form.
+        launch_args = ebay_purchase_chrome_args(chrome_launch_window_args())
+        cdp_url = ebay_cdp_url()
+        if cdp_url is not None:
+            browser, context = connect_ebay_cdp_context(playwright, cdp_url)
+            borrowed_browser = browser
+        else:
+            if not state_file.is_file():
+                raise EbayOwnerError(
+                    "eBay storage-state jar missing at "
+                    f"{state_file}. Export it with "
+                    "scripts/export_ebay_storage_state.py first."
+                )
+            if not ebay_storage_state_health(state_file)["healthy"]:
+                raise EbayOwnerError(
+                    "eBay browser is unavailable: start ensure_ebay_owner.py "
+                    "or refresh the live local eBay session."
+                )
+            storage = ebay_context_storage_state(state_file)
+            browser = playwright.chromium.launch(
+                channel="chrome",
+                headless=False,
+                args=launch_args,
+                ignore_default_args=["--no-sandbox"],
+            )
+            context = browser.new_context(storage_state=storage)
+            borrowed_browser = None
         page = context.new_page()
         try:
             page.goto(purchase_url, wait_until="domcontentloaded", timeout=120_000)
@@ -445,8 +651,13 @@ def fetch_ebay_purchases_headed(
                     except Exception:
                         logger.exception("Failed loading eBay order detail %s", url)
         finally:
-            context.close()
-            browser.close()
+            try:
+                page.close()
+            except Exception:
+                logger.warning("Could not close eBay purchase page", exc_info=True)
+            if borrowed_browser is None:
+                context.close()
+                browser.close()
 
     return ingest_ebay_purchase_pages(
         pages_html,

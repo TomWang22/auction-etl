@@ -25,6 +25,12 @@ from auction_etl.browser.buyee_cdp import (
     buyee_profile_name,
     connect_buyee_cdp_context,
 )
+from auction_etl.browser.ebay_cdp import (
+    connect_ebay_cdp_context,
+    ebay_cdp_url,
+    ebay_profile_name,
+    open_ebay_context,
+)
 
 
 VISIBLE_CHROME_ARGS = chrome_launch_window_args()
@@ -107,8 +113,72 @@ def ebay_storage_state_path() -> Path | None:
     return None
 
 
+def ebay_storage_state_health(
+    path: Path,
+    *,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Summarize whether the operator jar still has live Akamai sensors.
+
+    Sold-search 403 with the orange-jacket Error Page usually means this jar
+    is stale: `_abck` / `bm_*` missing or expired after ~1 day.
+    """
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    cookies = payload.get("cookies")
+    if not isinstance(cookies, list):
+        cookies = []
+    clock = time.time() if now is None else now
+    live_sensors: list[str] = []
+    expired_sensors: list[str] = []
+    missing_critical = [
+        name
+        for name in ("_abck", "ak_bmsc", "bm_sz", "bm_sv")
+        if not any(
+            isinstance(cookie, dict)
+            and str(cookie.get("name") or "").casefold() == name
+            for cookie in cookies
+        )
+    ]
+    for cookie in cookies:
+        if not isinstance(cookie, dict):
+            continue
+        name = str(cookie.get("name") or "")
+        if not is_ebay_waf_cookie(name):
+            continue
+        expires = cookie.get("expires")
+        if (
+            isinstance(expires, (int, float))
+            and 0 < expires < clock
+        ):
+            expired_sensors.append(name)
+            continue
+        live_sensors.append(name)
+    age_hours: float | None = None
+    try:
+        age_hours = max(0.0, (clock - path.stat().st_mtime) / 3600.0)
+    except OSError:
+        age_hours = None
+    # Need at least one live bot-manager stamp; `_abck` is the strongest signal
+    # but some fresh jars only carry `ak_bmsc` + `bm_*` briefly.
+    healthy = bool(live_sensors) and "_abck" not in missing_critical
+    return {
+        "path": str(path),
+        "healthy": healthy,
+        "live_sensors": sorted(set(live_sensors)),
+        "expired_sensors": sorted(set(expired_sensors)),
+        "missing_critical": missing_critical,
+        "age_hours": age_hours,
+    }
+
+
 def ebay_context_storage_state(path: Path) -> dict[str, Any]:
-    """Load the operator jar without expired or bot-manager 403 stamps."""
+    """Load the operator jar for headed sold-search.
+
+    Keep first-party session *and* Akamai sensor cookies from a fresh export.
+    Stripping sensors caused immediate sold-search 403 while homepage still
+    worked. Still drop third-party/ad cookies, expired cookies, and origins.
+    """
     payload = json.loads(path.read_text(encoding="utf-8"))
     cookies = payload.get("cookies")
     if not isinstance(cookies, list):
@@ -116,25 +186,26 @@ def ebay_context_storage_state(path: Path) -> dict[str, Any]:
 
     now = time.time()
     kept: list[dict[str, Any]] = []
-    dropped_sensor = 0
+    kept_sensor = 0
     dropped_expired = 0
     dropped_third_party = 0
+
+    session_names = {
+        item.casefold() for item in EBAY_SESSION_COOKIE_NAMES
+    }
 
     for cookie in cookies:
         if not isinstance(cookie, dict):
             continue
         name = str(cookie.get("name") or "")
         domain = str(cookie.get("domain") or "")
-        if is_ebay_waf_cookie(name):
-            dropped_sensor += 1
-            continue
+        folded = name.strip().casefold()
+        is_session = folded in session_names
+        is_sensor = is_ebay_waf_cookie(name)
         if not is_ebay_first_party_cookie_domain(domain):
             dropped_third_party += 1
             continue
-        if name.strip().casefold() not in {
-            item.casefold()
-            for item in EBAY_SESSION_COOKIE_NAMES
-        }:
+        if not is_session and not is_sensor:
             dropped_third_party += 1
             continue
         expires = cookie.get("expires")
@@ -144,16 +215,35 @@ def ebay_context_storage_state(path: Path) -> dict[str, Any]:
         ):
             dropped_expired += 1
             continue
+        if is_sensor:
+            kept_sensor += 1
         kept.append(cookie)
 
+    health = ebay_storage_state_health(path, now=now)
     print(
         "AUCTION_BROWSER_EBAY_STATE "
         f"kept={len(kept)} "
-        f"sensor_dropped={dropped_sensor} "
+        f"sensor_kept={kept_sensor} "
         f"third_party_dropped={dropped_third_party} "
         f"expired_dropped={dropped_expired}",
         flush=True,
     )
+    if not health["healthy"]:
+        age = health.get("age_hours")
+        age_part = (
+            f" age_hours={age:.1f}"
+            if isinstance(age, (int, float))
+            else ""
+        )
+        print(
+            "AUCTION_BROWSER_EBAY_STATE_STALE"
+            f"{age_part} "
+            f"missing_critical={','.join(health['missing_critical']) or '-'} "
+            f"expired_sensors={','.join(health['expired_sensors']) or '-'} "
+            "hint=AUCTION_CHROME_VISIBLE=1 .venv/bin/python "
+            "scripts/export_ebay_storage_state.py",
+            flush=True,
+        )
     return {
         **payload,
         "cookies": kept,
@@ -162,58 +252,32 @@ def ebay_context_storage_state(path: Path) -> dict[str, Any]:
 
 
 def warmup_ebay_home(context: BrowserContext) -> None:
-    """Establish a normal eBay home session before sold-search navigation."""
-    page = context.new_page()
-    try:
-        prepare_ebay_search_tab(page)
-    finally:
-        try:
-            page.close()
-        except Exception:
-            pass
+    """No-op: homepage warmup currently poisons sold-search (Akamai 403)."""
+    del context
+    print(
+        "AUCTION_BROWSER_EBAY_HOME warmup=skip reason=sold_search_poison",
+        flush=True,
+    )
 
 
 def prepare_ebay_search_tab(page: Any, *, page_number: int | None = None) -> None:
-    """Load ebay.com on this tab so sold-search is not a cold deep link."""
+    """Skip ebay.com handshake before sold-search.
+
+    As of 2026-11-22, navigating homepage then sold-search with a fresh jar
+    returns Akamai Error Page 403; cold sold-search on the same jar returns
+    200 with listings. Keep the hook so call sites stay stable.
+    """
+    del page
     suffix = (
         f" page={page_number}"
         if page_number is not None
         else ""
     )
-    try:
-        print(
-            f"AUCTION_BROWSER_EBAY_HOME warmup=1{suffix}",
-            flush=True,
-        )
-        page.goto(
-            EBAY_HOME_URL,
-            wait_until="commit",
-            timeout=25_000,
-        )
-        try:
-            page.wait_for_load_state(
-                "domcontentloaded",
-                timeout=8_000,
-            )
-        except Exception:
-            pass
-        page.wait_for_timeout(2_500)
-        title = ""
-        try:
-            title = page.title()
-        except Exception:
-            pass
-        print(
-            "AUCTION_BROWSER_EBAY_HOME "
-            f"title={(title or '')[:80]}{suffix}",
-            flush=True,
-        )
-    except Exception as exc:
-        print(
-            "AUCTION_BROWSER_EBAY_HOME "
-            f"warmup_nonfatal={type(exc).__name__}{suffix}",
-            flush=True,
-        )
+    print(
+        f"AUCTION_BROWSER_EBAY_HOME warmup=skip{suffix} "
+        "reason=sold_search_poison",
+        flush=True,
+    )
 
 
 class BrowserManager:
@@ -248,44 +312,6 @@ class BrowserManager:
 
             return context
 
-        ebay_state = ebay_storage_state_path()
-        if (
-            ebay_state is not None
-            and profile != buyee_profile_name()
-            and is_ebay_storage_profile(profile)
-        ):
-            if self._owned_browsers:
-                owned_browser = self._owned_browsers[-1]
-            else:
-                owned_browser = self._playwright.chromium.launch(
-                    channel="chrome",
-                    headless=HEADLESS,
-                    args=list(VISIBLE_CHROME_ARGS),
-                    ignore_default_args=list(
-                        LOCAL_CHROME_IGNORE_DEFAULT_ARGS
-                    ),
-                )
-                self._owned_browsers.append(owned_browser)
-            context_options: dict[str, object] = {
-                "storage_state": ebay_context_storage_state(ebay_state),
-                "viewport": VIEWPORT,
-                "locale": LOCALE,
-                "timezone_id": TIMEZONE,
-                "color_scheme": COLOR_SCHEME,
-            }
-            if USER_AGENT is not None:
-                context_options["user_agent"] = USER_AGENT
-            context = owned_browser.new_context(**context_options)
-            self._contexts[profile] = context
-            print(
-                "AUCTION_BROWSER_EBAY "
-                "cdp=false storage_state=true "
-                "channel=chrome "
-                f"profile={profile}",
-                flush=True,
-            )
-            return context
-
         kwargs = {
             "user_data_dir": str(profile_path(profile)),
             "headless": HEADLESS,
@@ -306,6 +332,60 @@ class BrowserManager:
         if CHANNEL is not None:
             kwargs["channel"] = CHANNEL
 
+        ebay_cdp = ebay_cdp_url()
+        ebay_state = ebay_storage_state_path()
+
+        if (
+            profile != buyee_profile_name()
+            and is_ebay_storage_profile(profile)
+        ):
+            if ebay_cdp is not None:
+                cdp_browser, context = connect_ebay_cdp_context(
+                    self._playwright,
+                    ebay_cdp,
+                )
+                self._cdp_browsers[profile] = cdp_browser
+                self._borrowed_profiles.add(profile)
+                self._contexts[profile] = context
+                print(
+                    "AUCTION_BROWSER_EBAY cdp=true "
+                    "storage_state=false "
+                    f"profile={profile}",
+                    flush=True,
+                )
+                return context
+
+            if (
+                ebay_state is not None
+                and ebay_storage_state_health(ebay_state)["healthy"]
+            ):
+                storage_state = ebay_context_storage_state(ebay_state)
+                context, owns_context, borrowed_browser = open_ebay_context(
+                    self._playwright,
+                    profile_dir=profile_path(ebay_profile_name()),
+                    headless=HEADLESS,
+                    launch_options=kwargs,
+                    storage_state=storage_state,
+                )
+                if borrowed_browser is not None:
+                    self._cdp_browsers[profile] = borrowed_browser
+                if not owns_context:
+                    self._borrowed_profiles.add(profile)
+                self._contexts[profile] = context
+                print(
+                    "AUCTION_BROWSER_EBAY cdp=false "
+                    "storage_state=true "
+                    "channel=chrome "
+                    f"profile={profile}",
+                    flush=True,
+                )
+                return context
+
+            raise RuntimeError(
+                "eBay browser is unavailable: start ensure_ebay_owner.py or "
+                "refresh the live local eBay session."
+            )
+
         context = self._playwright.chromium.launch_persistent_context(
             **kwargs
         )
@@ -315,15 +395,16 @@ class BrowserManager:
         return context
 
     def replace_context(self, profile: str) -> BrowserContext:
-        """Drop a poisoned context and rebuild it on the same Chrome process.
+        """Drop a cached context and reconnect without killing owner Chrome.
 
         Akamai stamps 403 cookies onto the live Playwright context. A new tab
-        in that same context still sends them. Killing Chrome and launching
-        another process is what turns a one-shot error page into a brick.
+        in that same context still sends them. Owned contexts can be rebuilt,
+        but a borrowed CDP context must remain alive for the owner process.
         """
         existing = self._contexts.pop(profile, None)
+        borrowed = profile in self._borrowed_profiles
         self._borrowed_profiles.discard(profile)
-        if existing is not None:
+        if existing is not None and not borrowed:
             try:
                 existing.close()
             except Exception:

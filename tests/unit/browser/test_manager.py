@@ -13,6 +13,7 @@ from auction_etl.browser.ebay_cdp import (
 from auction_etl.browser.manager import (
     BrowserManager,
     ebay_context_storage_state,
+    ebay_storage_state_health,
     is_ebay_first_party_cookie_domain,
     is_ebay_storage_profile,
     is_ebay_waf_cookie,
@@ -23,6 +24,19 @@ def test_manager_starts_empty():
     manager = BrowserManager()
 
     assert manager._contexts == {}
+
+
+def test_manager_prefers_live_ebay_cdp(monkeypatch, tmp_path):
+    monkeypatch.setenv("AUCTION_EBAY_CDP_URL", "http://127.0.0.1:9223")
+    source = Path("auction_etl/browser/manager.py").read_text(encoding="utf-8")
+    assert "connect_ebay_cdp_context" in source
+    assert "AUCTION_BROWSER_EBAY cdp=true" in source
+
+
+def test_manager_rejects_stale_jar_without_cdp(tmp_path):
+    source = Path("auction_etl/browser/manager.py").read_text(encoding="utf-8")
+    assert "AUCTION_BROWSER_EBAY_STATE_STALE" in source
+    assert "raise RuntimeError" in source
 
 
 def test_ebay_cdp_url_reads_environment(monkeypatch):
@@ -182,7 +196,7 @@ def test_is_ebay_first_party_cookie_domain() -> None:
     assert is_ebay_first_party_cookie_domain("src.ebay-us.com") is False
 
 
-def test_ebay_context_storage_state_drops_sensor_and_expired(
+def test_ebay_storage_state_health_flags_missing_abck(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "ebay-storage-state.json"
@@ -199,7 +213,42 @@ def test_ebay_context_storage_state_drops_sensor_and_expired(
                     },
                     {
                         "name": "ak_bmsc",
-                        "value": "blocked",
+                        "value": "expired",
+                        "domain": ".ebay.com",
+                        "path": "/",
+                        "expires": 1,
+                    },
+                ],
+                "origins": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    health = ebay_storage_state_health(path, now=1_000.0)
+    assert health["healthy"] is False
+    assert "_abck" in health["missing_critical"]
+    assert "ak_bmsc" in health["expired_sensors"]
+
+
+def test_ebay_context_storage_state_keeps_sensor_drops_expired(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "ebay-storage-state.json"
+    path.write_text(
+        json.dumps(
+            {
+                "cookies": [
+                    {
+                        "name": "nonsession",
+                        "value": "keep",
+                        "domain": ".ebay.com",
+                        "path": "/",
+                        "expires": -1,
+                    },
+                    {
+                        "name": "ak_bmsc",
+                        "value": "sensor",
                         "domain": ".ebay.com",
                         "path": "/",
                         "expires": 9_999_999_999,
@@ -221,10 +270,10 @@ def test_ebay_context_storage_state_drops_sensor_and_expired(
     state = ebay_context_storage_state(path)
 
     names = [cookie["name"] for cookie in state["cookies"]]
-    assert names == ["nonsession"]
+    assert names == ["nonsession", "ak_bmsc"]
 
 
-def test_ebay_context_storage_state_drops_403_stamps_and_ad_cookies(
+def test_ebay_context_storage_state_keeps_sensor_drops_ad_cookies(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "ebay-storage-state.json"
@@ -241,7 +290,7 @@ def test_ebay_context_storage_state_drops_403_stamps_and_ad_cookies(
                     },
                     {
                         "name": "__uzmc",
-                        "value": "blocked",
+                        "value": "sensor",
                         "domain": ".ebay.com",
                         "path": "/",
                         "expires": 9_999_999_999,
@@ -275,7 +324,7 @@ def test_ebay_context_storage_state_drops_403_stamps_and_ad_cookies(
     state = ebay_context_storage_state(path)
 
     names = [cookie["name"] for cookie in state["cookies"]]
-    assert names == ["ebay"]
+    assert names == ["ebay", "__uzmc"]
     assert state["origins"] == []
 
 
@@ -309,3 +358,24 @@ def test_replace_context_reuses_owned_browser(monkeypatch) -> None:
     assert manager._owned_browsers == [owned]
     assert result is rebuilt
     assert manager._contexts["ebay-public"] is rebuilt
+
+
+def test_replace_context_does_not_close_borrowed_cdp_context(
+    monkeypatch,
+) -> None:
+    manager = BrowserManager()
+    closed: list[str] = []
+
+    class Ctx:
+        def close(self) -> None:
+            closed.append("context")
+
+    existing = Ctx()
+    manager._contexts["ebay-public"] = existing
+    manager._borrowed_profiles.add("ebay-public")
+    monkeypatch.setattr(manager, "context", lambda profile: existing)
+
+    result = manager.replace_context("ebay-public")
+
+    assert result is existing
+    assert closed == []
