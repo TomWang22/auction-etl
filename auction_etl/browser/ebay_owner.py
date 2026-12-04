@@ -28,6 +28,20 @@ def owner_cdp_url(debug_port: int = DEFAULT_DEBUG_PORT) -> str:
     return f"http://127.0.0.1:{debug_port}"
 
 
+def cdp_port_is_available(debug_port: int) -> bool:
+    """Return whether the owner can bind its loopback DevTools port."""
+
+    owner_cdp_url(debug_port)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        try:
+            listener.bind(("127.0.0.1", debug_port))
+        except OSError:
+            return False
+
+    return True
+
+
 def cdp_endpoint_is_ready(
     endpoint_url: str,
     *,

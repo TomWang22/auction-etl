@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -13,6 +14,7 @@ import pytest
 
 from auction_etl.browser.ebay_owner import (
     OWNER_PROTOCOL_VERSION,
+    cdp_port_is_available,
     cdp_endpoint_is_ready,
     forwarded_environment,
     owner_cdp_url,
@@ -209,6 +211,43 @@ def test_cdp_readiness_probe_requires_devtools_version_response() -> None:
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_owner_rejects_an_occupied_cdp_port_before_launch(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        debug_port = int(listener.getsockname()[1])
+
+        monkeypatch.setattr(
+            run_ebay_owner,
+            "parse_arguments",
+            lambda: argparse.Namespace(
+                profile_dir=tmp_path / "profile",
+                debug_port=debug_port,
+                socket_path=tmp_path / "owner.sock",
+            ),
+        )
+        monkeypatch.setattr(
+            run_ebay_owner,
+            "cloud_runtime_detected",
+            lambda: False,
+        )
+        monkeypatch.setattr(
+            run_ebay_owner,
+            "sync_playwright",
+            lambda: pytest.fail(
+                "Chrome launch attempted with an occupied CDP port."
+            ),
+        )
+
+        assert cdp_port_is_available(debug_port) is False
+
+        with pytest.raises(RuntimeError, match="already occupied"):
+            run_ebay_owner.main()
 
 
 def test_ensure_reuses_healthy_cdp_owner_without_storage_state(

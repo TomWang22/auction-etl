@@ -33,6 +33,7 @@ from auction_etl.browser.ebay_cdp import ebay_profile_name
 from auction_etl.browser.ebay_owner import (
     OWNER_PROTOCOL_VERSION,
     cdp_endpoint_is_ready,
+    cdp_port_is_available,
     owner_cdp_url,
 )
 from auction_etl.browser.profiles import profile_path
@@ -432,6 +433,12 @@ def main() -> int:
     debug_port = arguments.debug_port
     cdp_url = owner_cdp_url(debug_port)
     socket_path = arguments.socket_path.expanduser().resolve()
+
+    if not cdp_port_is_available(debug_port):
+        raise RuntimeError(
+            "eBay owner CDP port is already occupied: "
+            f"127.0.0.1:{debug_port}"
+        )
 
     profile_dir.mkdir(parents=True, exist_ok=True)
     socket_path.parent.mkdir(parents=True, exist_ok=True)
