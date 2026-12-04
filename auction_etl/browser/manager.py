@@ -58,6 +58,13 @@ EBAY_SENSOR_COOKIE_PREFIXES = (
     "__uzm",
     "__ssuz",
 )
+EBAY_CRITICAL_SENSOR_COOKIE_NAMES = (
+    "_abck",
+    "ak_bmsc",
+    "bm_sz",
+    "bm_sv",
+)
+EBAY_STORAGE_STATE_MAX_AGE_HOURS = 24.0
 EBAY_SESSION_COOKIE_NAMES = frozenset(
     {
         "ebay",
@@ -124,26 +131,58 @@ def ebay_storage_state_health(
     is stale: `_abck` / `bm_*` missing or expired after ~1 day.
     """
 
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    clock = time.time() if now is None else now
+    age_hours: float | None = None
+    try:
+        age_hours = max(0.0, (clock - path.stat().st_mtime) / 3600.0)
+    except OSError:
+        return {
+            "path": str(path),
+            "healthy": False,
+            "live_sensors": [],
+            "expired_sensors": [],
+            "missing_critical": list(EBAY_CRITICAL_SENSOR_COOKIE_NAMES),
+            "age_hours": None,
+            "error": "unreadable",
+        }
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except OSError:
+        return {
+            "path": str(path),
+            "healthy": False,
+            "live_sensors": [],
+            "expired_sensors": [],
+            "missing_critical": list(EBAY_CRITICAL_SENSOR_COOKIE_NAMES),
+            "age_hours": age_hours,
+            "error": "unreadable",
+        }
+    except (json.JSONDecodeError, UnicodeError):
+        return {
+            "path": str(path),
+            "healthy": False,
+            "live_sensors": [],
+            "expired_sensors": [],
+            "missing_critical": list(EBAY_CRITICAL_SENSOR_COOKIE_NAMES),
+            "age_hours": age_hours,
+            "error": "invalid_json",
+        }
+
+    if not isinstance(payload, dict):
+        payload = {}
     cookies = payload.get("cookies")
     if not isinstance(cookies, list):
         cookies = []
-    clock = time.time() if now is None else now
     live_sensors: list[str] = []
     expired_sensors: list[str] = []
-    missing_critical = [
-        name
-        for name in ("_abck", "ak_bmsc", "bm_sz", "bm_sv")
-        if not any(
-            isinstance(cookie, dict)
-            and str(cookie.get("name") or "").casefold() == name
-            for cookie in cookies
-        )
-    ]
     for cookie in cookies:
         if not isinstance(cookie, dict):
             continue
         name = str(cookie.get("name") or "")
+        domain = str(cookie.get("domain") or "")
+        if not is_ebay_first_party_cookie_domain(domain):
+            continue
         if not is_ebay_waf_cookie(name):
             continue
         expires = cookie.get("expires")
@@ -154,14 +193,21 @@ def ebay_storage_state_health(
             expired_sensors.append(name)
             continue
         live_sensors.append(name)
-    age_hours: float | None = None
-    try:
-        age_hours = max(0.0, (clock - path.stat().st_mtime) / 3600.0)
-    except OSError:
-        age_hours = None
-    # Need at least one live bot-manager stamp; `_abck` is the strongest signal
-    # but some fresh jars only carry `ak_bmsc` + `bm_*` briefly.
-    healthy = bool(live_sensors) and "_abck" not in missing_critical
+    live_names = {name.casefold() for name in live_sensors}
+    missing_critical = [
+        name
+        for name in EBAY_CRITICAL_SENSOR_COOKIE_NAMES
+        if name not in live_names
+    ]
+    stale = age_hours > EBAY_STORAGE_STATE_MAX_AGE_HOURS
+    healthy = not stale and not missing_critical
+    error = (
+        "stale"
+        if stale
+        else "missing_critical"
+        if missing_critical
+        else None
+    )
     return {
         "path": str(path),
         "healthy": healthy,
@@ -169,6 +215,7 @@ def ebay_storage_state_health(
         "expired_sensors": sorted(set(expired_sensors)),
         "missing_critical": missing_critical,
         "age_hours": age_hours,
+        "error": error,
     }
 
 
@@ -355,11 +402,21 @@ class BrowserManager:
                 )
                 return context
 
-            if (
-                ebay_state is not None
-                and ebay_storage_state_health(ebay_state)["healthy"]
-            ):
-                storage_state = ebay_context_storage_state(ebay_state)
+            storage_state: dict[str, Any] | None = None
+            if ebay_state is not None:
+                health = ebay_storage_state_health(ebay_state)
+                if health["healthy"]:
+                    try:
+                        storage_state = ebay_context_storage_state(ebay_state)
+                    except (
+                        AttributeError,
+                        OSError,
+                        TypeError,
+                        UnicodeError,
+                        ValueError,
+                    ):
+                        storage_state = None
+            if storage_state is not None:
                 context, owns_context, borrowed_browser = open_ebay_context(
                     self._playwright,
                     profile_dir=profile_path(ebay_profile_name()),

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from pathlib import Path
 
+import pytest
+
+from auction_etl.browser.ebay_owner import EbayOwnerError
 from auction_etl.services.collection_import import ParseResult, ParsedPurchase
 from auction_etl.services.purchase_ingest_ebay import (
     discover_ebay_order_detail_urls,
     ebay_purchase_chrome_args,
     ebay_url_needs_signin,
+    fetch_ebay_purchases_headed,
     filter_dismissed_ebay_purchases,
     ingest_ebay_purchase_pages,
     normalize_ebay_order_detail_url,
@@ -20,15 +23,129 @@ from auction_etl.services.purchase_ingest_ebay import (
 from auction_etl.services.purchase_ingest_state import PurchaseIngestState
 
 
-def test_headed_purchase_ingest_prefers_live_ebay_cdp() -> None:
-    source = Path(
-        "auction_etl/services/purchase_ingest_ebay.py"
-    ).read_text(encoding="utf-8")
+class _FakePurchasePage:
+    def __init__(self) -> None:
+        self.url = "https://www.ebay.com/mye/myebay/purchase"
+        self.close_calls = 0
 
-    assert "cdp_url = ebay_cdp_url()" in source
-    assert "connect_ebay_cdp_context(playwright, cdp_url)" in source
-    assert "borrowed_browser = browser" in source
-    assert "ebay_storage_state_health(state_file)" in source
+    def goto(self, url: str, **kwargs):
+        del kwargs
+        self.url = url
+        return None
+
+    def wait_for_timeout(self, ms: int) -> None:
+        del ms
+
+    def content(self) -> str:
+        return "<html></html>"
+
+    def close(self) -> None:
+        self.close_calls += 1
+
+
+class _FakePurchaseContext:
+    def __init__(self, page: _FakePurchasePage) -> None:
+        self.page = page
+        self.close_calls = 0
+
+    def new_page(self) -> _FakePurchasePage:
+        return self.page
+
+    def close(self) -> None:
+        self.close_calls += 1
+
+
+class _FakePurchaseBrowser:
+    def __init__(self) -> None:
+        self.close_calls = 0
+
+    def close(self) -> None:
+        self.close_calls += 1
+
+
+class _FakePlaywrightSession:
+    def __init__(self, playwright: object) -> None:
+        self.playwright = playwright
+
+    def __enter__(self) -> object:
+        return self.playwright
+
+    def __exit__(self, *args) -> None:
+        del args
+
+
+def test_headed_purchase_ingest_prefers_live_ebay_cdp(
+    monkeypatch,
+) -> None:
+    page = _FakePurchasePage()
+    context = _FakePurchaseContext(page)
+    browser = _FakePurchaseBrowser()
+    playwright = object()
+
+    monkeypatch.setattr(
+        "auction_etl.services.purchase_ingest_ebay.sync_playwright",
+        lambda: _FakePlaywrightSession(playwright),
+    )
+    monkeypatch.setattr(
+        "auction_etl.services.purchase_ingest_ebay.ebay_cdp_url",
+        lambda: "http://127.0.0.1:9223",
+    )
+
+    def connect(candidate, endpoint_url):
+        assert candidate is playwright
+        assert endpoint_url == "http://127.0.0.1:9223"
+        return browser, context
+
+    monkeypatch.setattr(
+        "auction_etl.services.purchase_ingest_ebay.connect_ebay_cdp_context",
+        connect,
+    )
+    monkeypatch.setattr(
+        "auction_etl.services.purchase_ingest_ebay.parse_purchase_pages",
+        lambda pages: ParseResult(source="ebay", purchases=(), note=""),
+    )
+
+    result = fetch_ebay_purchases_headed(
+        state=PurchaseIngestState(),
+        max_pages=1,
+        fetch_order_details=False,
+    )
+
+    assert result.pages_fetched == 1
+    assert page.close_calls == 1
+    assert context.close_calls == 0
+    assert browser.close_calls == 0
+
+
+def test_headed_purchase_ingest_normalizes_corrupt_jar(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    state_file = tmp_path / "corrupt.json"
+    state_file.write_text("{not-json", encoding="utf-8")
+    playwright = object()
+    monkeypatch.setattr(
+        "auction_etl.services.purchase_ingest_ebay.sync_playwright",
+        lambda: _FakePlaywrightSession(playwright),
+    )
+    monkeypatch.setattr(
+        "auction_etl.services.purchase_ingest_ebay.ebay_cdp_url",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        "auction_etl.services.purchase_ingest_ebay.storage_state_path",
+        lambda: state_file,
+    )
+
+    with pytest.raises(
+        EbayOwnerError,
+        match="eBay browser is unavailable: start ensure_ebay_owner.py",
+    ):
+        fetch_ebay_purchases_headed(
+            state=PurchaseIngestState(),
+            max_pages=1,
+            fetch_order_details=False,
+        )
 
 
 def test_filter_dismissed_ebay_orders() -> None:

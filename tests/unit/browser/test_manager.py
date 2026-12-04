@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -26,17 +27,145 @@ def test_manager_starts_empty():
     assert manager._contexts == {}
 
 
-def test_manager_prefers_live_ebay_cdp(monkeypatch, tmp_path):
+def _write_healthy_ebay_state(path: Path) -> None:
+    path.write_text(
+        json.dumps(
+            {
+                "cookies": [
+                    {
+                        "name": name,
+                        "value": "live",
+                        "domain": ".ebay.com",
+                        "path": "/",
+                        "expires": 9_999_999_999,
+                    }
+                    for name in ("_abck", "ak_bmsc", "bm_sz", "bm_sv")
+                ],
+                "origins": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_manager_prefers_live_ebay_cdp(monkeypatch, tmp_path: Path) -> None:
+    closed: list[str] = []
+    stopped: list[str] = []
+
+    class Context:
+        def close(self) -> None:
+            closed.append("context")
+
+    context = Context()
+
+    class Browser:
+        contexts = [context]
+
+    class Chromium:
+        def connect_over_cdp(self, endpoint_url: str) -> Browser:
+            assert endpoint_url == "http://127.0.0.1:9223"
+            return Browser()
+
+        def launch_persistent_context(self, **options):
+            raise AssertionError(f"unexpected fallback launch: {options}")
+
+    class Playwright:
+        chromium = Chromium()
+
+        def stop(self) -> None:
+            stopped.append("playwright")
+
     monkeypatch.setenv("AUCTION_EBAY_CDP_URL", "http://127.0.0.1:9223")
-    source = Path("auction_etl/browser/manager.py").read_text(encoding="utf-8")
-    assert "connect_ebay_cdp_context" in source
-    assert "AUCTION_BROWSER_EBAY cdp=true" in source
+    monkeypatch.setenv("AUCTION_BROWSER_PROFILE_ROOT", str(tmp_path / "profiles"))
+    manager = BrowserManager()
+    manager._playwright = Playwright()
+
+    result = manager.context("ebay-public")
+    manager.close()
+
+    assert result is context
+    assert closed == []
+    assert stopped == ["playwright"]
 
 
-def test_manager_rejects_stale_jar_without_cdp(tmp_path):
-    source = Path("auction_etl/browser/manager.py").read_text(encoding="utf-8")
-    assert "AUCTION_BROWSER_EBAY_STATE_STALE" in source
-    assert "raise RuntimeError" in source
+def test_manager_uses_healthy_jar_without_cdp(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "ebay-storage-state.json"
+    _write_healthy_ebay_state(path)
+    launched: list[dict[str, object]] = []
+    added: list[list[dict[str, object]]] = []
+
+    class Context:
+        def add_cookies(self, cookies) -> None:
+            added.append(cookies)
+
+    context = Context()
+
+    class Chromium:
+        def launch_persistent_context(self, **options):
+            launched.append(options)
+            return context
+
+    class Playwright:
+        chromium = Chromium()
+
+    monkeypatch.delenv("AUCTION_EBAY_CDP_URL", raising=False)
+    monkeypatch.setenv("AUCTION_BROWSER_PROFILE_ROOT", str(tmp_path / "profiles"))
+    monkeypatch.setattr(
+        "auction_etl.browser.manager.ebay_storage_state_path",
+        lambda: path,
+    )
+    manager = BrowserManager()
+    manager._playwright = Playwright()
+
+    result = manager.context("ebay-public")
+
+    assert result is context
+    assert len(launched) == 1
+    assert added and {cookie["name"] for cookie in added[0]} == {
+        "_abck",
+        "ak_bmsc",
+        "bm_sz",
+        "bm_sv",
+    }
+
+
+@pytest.mark.parametrize("jar_kind", ("stale", "corrupt"))
+def test_manager_rejects_unusable_jar_without_cdp(
+    monkeypatch,
+    tmp_path: Path,
+    jar_kind: str,
+) -> None:
+    path = tmp_path / "ebay-storage-state.json"
+    if jar_kind == "stale":
+        _write_healthy_ebay_state(path)
+        os.utime(path, (1, 1))
+    else:
+        path.write_text("{not-json", encoding="utf-8")
+
+    class Chromium:
+        def launch_persistent_context(self, **options):
+            raise AssertionError(f"unexpected fallback launch: {options}")
+
+    class Playwright:
+        chromium = Chromium()
+
+    monkeypatch.delenv("AUCTION_EBAY_CDP_URL", raising=False)
+    monkeypatch.setenv("AUCTION_BROWSER_PROFILE_ROOT", str(tmp_path / "profiles"))
+    monkeypatch.setattr(
+        "auction_etl.browser.manager.ebay_storage_state_path",
+        lambda: path,
+    )
+    manager = BrowserManager()
+    manager._playwright = Playwright()
+
+    with pytest.raises(
+        RuntimeError,
+        match="eBay browser is unavailable: start ensure_ebay_owner.py",
+    ):
+        manager.context("ebay-public")
 
 
 def test_ebay_cdp_url_reads_environment(monkeypatch):
@@ -229,6 +358,85 @@ def test_ebay_storage_state_health_flags_missing_abck(
     assert health["healthy"] is False
     assert "_abck" in health["missing_critical"]
     assert "ak_bmsc" in health["expired_sensors"]
+
+
+def test_ebay_storage_state_health_rejects_non_ebay_critical_cookies(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "ebay-storage-state.json"
+    _write_healthy_ebay_state(path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    for cookie in payload["cookies"]:
+        cookie["domain"] = ".example.com"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    health = ebay_storage_state_health(path)
+
+    assert health["healthy"] is False
+    assert health["live_sensors"] == []
+    assert health["missing_critical"] == [
+        "_abck",
+        "ak_bmsc",
+        "bm_sz",
+        "bm_sv",
+    ]
+
+
+def test_ebay_storage_state_health_requires_all_live_critical_cookies(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "ebay-storage-state.json"
+    _write_healthy_ebay_state(path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["cookies"][-1]["expires"] = 1
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    health = ebay_storage_state_health(path, now=1_000.0)
+
+    assert health["healthy"] is False
+    assert health["missing_critical"] == ["bm_sv"]
+    assert health["expired_sensors"] == ["bm_sv"]
+
+
+def test_ebay_storage_state_health_rejects_stale_or_corrupt_jar(
+    tmp_path: Path,
+) -> None:
+    stale = tmp_path / "stale.json"
+    _write_healthy_ebay_state(stale)
+    os.utime(stale, (1, 1))
+
+    stale_health = ebay_storage_state_health(stale, now=90_001.0)
+
+    assert stale_health["healthy"] is False
+    assert stale_health["age_hours"] == pytest.approx(25.0)
+    assert stale_health["error"] == "stale"
+
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{not-json", encoding="utf-8")
+
+    corrupt_health = ebay_storage_state_health(corrupt)
+
+    assert corrupt_health["healthy"] is False
+    assert corrupt_health["error"] == "invalid_json"
+
+
+def test_ebay_storage_state_health_normalizes_unreadable_jar(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "unreadable.json"
+    path.write_text("{}", encoding="utf-8")
+
+    def unreadable(*args, **kwargs):
+        del args, kwargs
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+
+    health = ebay_storage_state_health(path)
+
+    assert health["healthy"] is False
+    assert health["error"] == "unreadable"
 
 
 def test_ebay_context_storage_state_keeps_sensor_drops_expired(

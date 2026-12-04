@@ -571,7 +571,19 @@ def fetch_ebay_purchases_headed(
                     "eBay browser is unavailable: start ensure_ebay_owner.py "
                     "or refresh the live local eBay session."
                 )
-            storage = ebay_context_storage_state(state_file)
+            try:
+                storage = ebay_context_storage_state(state_file)
+            except (
+                AttributeError,
+                OSError,
+                TypeError,
+                UnicodeError,
+                ValueError,
+            ):
+                raise EbayOwnerError(
+                    "eBay browser is unavailable: start ensure_ebay_owner.py "
+                    "or refresh the live local eBay session."
+                ) from None
             browser = playwright.chromium.launch(
                 channel="chrome",
                 headless=False,
