@@ -132,7 +132,7 @@ def test_manager_uses_healthy_jar_without_cdp(
     }
 
 
-@pytest.mark.parametrize("jar_kind", ("stale", "corrupt"))
+@pytest.mark.parametrize("jar_kind", ("stale", "corrupt", "invalid_cookie"))
 def test_manager_rejects_unusable_jar_without_cdp(
     monkeypatch,
     tmp_path: Path,
@@ -142,6 +142,11 @@ def test_manager_rejects_unusable_jar_without_cdp(
     if jar_kind == "stale":
         _write_healthy_ebay_state(path)
         os.utime(path, (1, 1))
+    elif jar_kind == "invalid_cookie":
+        _write_healthy_ebay_state(path)
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["cookies"][0]["value"] = ""
+        path.write_text(json.dumps(payload), encoding="utf-8")
     else:
         path.write_text("{not-json", encoding="utf-8")
 
@@ -396,6 +401,32 @@ def test_ebay_storage_state_health_requires_all_live_critical_cookies(
     assert health["healthy"] is False
     assert health["missing_critical"] == ["bm_sv"]
     assert health["expired_sensors"] == ["bm_sv"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("value", ""),
+        ("path", ""),
+        ("path", "relative"),
+    ),
+)
+def test_ebay_storage_state_health_rejects_malformed_critical_cookie(
+    tmp_path: Path,
+    field: str,
+    value: str,
+) -> None:
+    path = tmp_path / "ebay-storage-state.json"
+    _write_healthy_ebay_state(path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["cookies"][0][field] = value
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    health = ebay_storage_state_health(path)
+
+    assert health["healthy"] is False
+    assert health["missing_critical"] == ["_abck"]
+    assert health["invalid_sensors"] == ["_abck"]
 
 
 def test_ebay_storage_state_health_rejects_stale_or_corrupt_jar(

@@ -141,6 +141,7 @@ def ebay_storage_state_health(
             "healthy": False,
             "live_sensors": [],
             "expired_sensors": [],
+            "invalid_sensors": [],
             "missing_critical": list(EBAY_CRITICAL_SENSOR_COOKIE_NAMES),
             "age_hours": None,
             "error": "unreadable",
@@ -154,6 +155,7 @@ def ebay_storage_state_health(
             "healthy": False,
             "live_sensors": [],
             "expired_sensors": [],
+            "invalid_sensors": [],
             "missing_critical": list(EBAY_CRITICAL_SENSOR_COOKIE_NAMES),
             "age_hours": age_hours,
             "error": "unreadable",
@@ -164,6 +166,7 @@ def ebay_storage_state_health(
             "healthy": False,
             "live_sensors": [],
             "expired_sensors": [],
+            "invalid_sensors": [],
             "missing_critical": list(EBAY_CRITICAL_SENSOR_COOKIE_NAMES),
             "age_hours": age_hours,
             "error": "invalid_json",
@@ -176,6 +179,7 @@ def ebay_storage_state_health(
         cookies = []
     live_sensors: list[str] = []
     expired_sensors: list[str] = []
+    invalid_sensors: list[str] = []
     for cookie in cookies:
         if not isinstance(cookie, dict):
             continue
@@ -184,6 +188,16 @@ def ebay_storage_state_health(
         if not is_ebay_first_party_cookie_domain(domain):
             continue
         if not is_ebay_waf_cookie(name):
+            continue
+        value = cookie.get("value")
+        cookie_path = cookie.get("path")
+        if (
+            not isinstance(value, str)
+            or not value
+            or not isinstance(cookie_path, str)
+            or not cookie_path.startswith("/")
+        ):
+            invalid_sensors.append(name)
             continue
         expires = cookie.get("expires")
         if (
@@ -200,19 +214,20 @@ def ebay_storage_state_health(
         if name not in live_names
     ]
     stale = age_hours > EBAY_STORAGE_STATE_MAX_AGE_HOURS
-    healthy = not stale and not missing_critical
-    error = (
-        "stale"
-        if stale
-        else "missing_critical"
-        if missing_critical
-        else None
-    )
+    healthy = not stale and not missing_critical and not invalid_sensors
+    error: str | None = None
+    if stale:
+        error = "stale"
+    elif invalid_sensors:
+        error = "invalid_cookie"
+    elif missing_critical:
+        error = "missing_critical"
     return {
         "path": str(path),
         "healthy": healthy,
         "live_sensors": sorted(set(live_sensors)),
         "expired_sensors": sorted(set(expired_sensors)),
+        "invalid_sensors": sorted(set(invalid_sensors)),
         "missing_critical": missing_critical,
         "age_hours": age_hours,
         "error": error,
