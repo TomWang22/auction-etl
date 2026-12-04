@@ -101,6 +101,12 @@ scripts/
 6. **Enrich** (optional detail crawl, Discogs, FX).
 7. **Never delete** a baseline identity without an explicit prune path.
 
+### Browser ownership recovery
+
+| Marketplace | Primary browser/session path | Failure signal | Recovery |
+| --- | --- | --- | --- |
+| **eBay** | Persistent headed Google Chrome CDP owner rooted at `profiles/chrome-cdp-facerecords`; `storage_state` is secondary. | Akamai challenge / sign-in / stale jar | Start `scripts/ensure_ebay_owner.py`; if blocked, rerun with `AUCTION_CHROME_VISIBLE=1` and clear the challenge in the owned profile. |
+
 ### Yahoo Auctions (`yahoo_auction`)
 
 - **Path:** public HTTPS closed search + item detail; parse `__NEXT_DATA__` (`parsers/yahoo_auction.py`).
@@ -126,11 +132,12 @@ scripts/
 
 ### eBay
 
-- **Owner:** long-lived headed Google Chrome + storage-state JSON (not anonymous Chromium).
+- **Owner:** persistent headed Google Chrome CDP owner rooted at `profiles/chrome-cdp-facerecords`; `storage_state` is secondary.
 - **Acquire:** tracked-artist completed/sold search (`LH_Sold=1`, `LH_Complete=1`, `_sop=13`).
 - **Import:** structured raw page → parse → warehouse.
 - **Formats:** Auction, Fixed, **OBO** (`FIXED_PRICE_OBO`). On OBO, the card often shows the *ask*; accepted hammer may be missing until Gripsweat fills it.
-- **Window:** headed is required. Prefer off-desktop placement so scrape does not steal the operator’s focus (`AUCTION_CHROME_VISIBLE=1` forces on-screen for debugging).
+- **Recovery:** reuse the owned profile. Start `scripts/ensure_ebay_owner.py`; if blocked, rerun with `AUCTION_CHROME_VISIBLE=1` and clear the challenge in that profile instead of repeatedly rotating jars.
+- **Window:** headed is required. Prefer off-desktop placement so scrape does not steal the operator’s focus (`AUCTION_CHROME_VISIBLE=1` forces on-screen for recovery).
 
 ### Gripsweat
 
@@ -246,7 +253,7 @@ When Yahoo JP, Buyee, eBay, or Gripsweat changes markup, symptoms are empty pars
 | **Yahoo Auctions** | `__NEXT_DATA__` shape / closed-search query params | Fixtures under `tests/fixtures/yahoo_auction/`; parsers only; novelty stop; verify with `verify_yahoo_jp_scrape.py` |
 | **Yahoo フリマ** | Search card JSON; detail 429 under burst | Search-only ingest; skip auction-overlap ids; treat sticky 429 as soft `rate_limited` |
 | **Buyee** | Watchlist card CSS / item detail DOM; WAF interstitial | Keep HTTPS selectors in `parsers/buyee.py` + crawl scripts; fail closed on challenge HTML; fall back to headed owner for those listing ids; store raw HTML so selectors can be re-tuned offline |
-| **eBay** | Sold-card structure, CAPTCHA, Akamai 403 on page 2+ | Headed Chrome + storage state; load ebay.com before search; keep page-1 results if later pages 403; parse from stored raw pages; never switch to true headless |
+| **eBay** | Sold-card structure, CAPTCHA, Akamai 403 on page 2+ | Reuse the persistent headed CDP owner; clear challenges in its owned profile; treat `storage_state` as secondary; keep page-1 results if later pages 403; never switch to true headless |
 | **Gripsweat** | Search result DOM / item URL shape | Probe scripts + `gripsweat_original_listing_id` URL parsers; compare against known eBay ids; re-run probe only after fixture HTML is updated |
 
 **Playbook when a site moves:**

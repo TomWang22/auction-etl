@@ -75,15 +75,28 @@ See also [`ENGINEERING.md`](ENGINEERING.md).
 - **Symptom:** Page 1 sold results OK; pagination dies.
 - **Fix:** Keep page-1 results; load `ebay.com` on the same tab before sold search; headed Chrome + storage state only.
 
-### eBay sold-search HTTP 403 while homepage works (2026-11-20)
+### eBay sold-search HTTP 403 while homepage works (2026-11-20 / 2026-11-22 / 2026-12-04)
 
-- **Symptom:** Refresh marks eBay unavailable / “programmatic access is blocked”. Log: `access_continue/access_stop status=403 listing_count=0` on `/sch/…&LH_Sold=1&LH_Complete=1`. Block screenshot often shows normal ebay.com homepage (“Hi Tom!”), not a CAPTCHA interstitial.
-- **Cause:** Akamai is rejecting the **completed/sold search URL** for the managed `ebay-public` + `~/.auction-etl/private/ebay-storage-state.json` jar. Homepage warmup can still succeed. Not a warehouse bug; Buyee/Gripsweat/Yahoo may continue.
-- **Fix:** Re-export a fresh headed storage state that can open a sold-search page, then retry Refresh:
-  1. Stop the local refresh worker (`logs/runtime/local-refresh-worker.pid`) so it is not fighting Chrome.
-  2. `AUCTION_CHROME_VISIBLE=1 .venv/bin/python scripts/export_ebay_storage_state.py` (or the headed owner/bootstrap path) and confirm a Teresa/Momoe sold-search URL loads with listings before export.
-  3. Restart Streamlit + local refresh worker; run Refresh again.
-  4. Do not “fix” with headless. If sold search still 403 immediately after a good export, wait / use a colder cadence — repeated refreshes burn the jar.
+- **Symptom:** Refresh marks eBay unavailable / “programmatic access is blocked”. Log: `access_continue/access_stop status=403 listing_count=0` on `/sch/…&LH_Sold=1&LH_Complete=1`. Block screenshot often shows the orange-jacket Error Page, not a CAPTCHA interstitial. Crawl may print `AUCTION_BROWSER_EBAY_STATE_STALE … missing_critical=_abck,…`.
+- **Cause (updated):** The persistent headed Google Chrome CDP owner is absent, stale, signed out, or blocked by Akamai. The storage-state jar is secondary and cannot repair a challenged owned profile.
+- **Fix:** Follow the owner-first recovery below. Do not homepage-warmup before sold search, repeatedly rotate jars, or enable headless.
+
+### eBay owner unavailable, stale, or challenged
+
+- **Cause:** The persistent headed Google Chrome CDP owner rooted at `profiles/chrome-cdp-facerecords` is absent, stale, signed out, or blocked by an Akamai challenge. The Playwright `storage_state` jar is secondary; repeatedly rotating it does not repair a challenged owned profile.
+- **Owner-first recovery:** Ensure or reuse the background owner:
+
+```bash
+.venv/bin/python scripts/ensure_ebay_owner.py \
+  --storage-state ~/.auction-etl/private/ebay-storage-state.json \
+  --background
+
+AUCTION_CHROME_VISIBLE=1 .venv/bin/python scripts/ensure_ebay_owner.py \
+  --storage-state ~/.auction-etl/private/ebay-storage-state.json \
+  --background
+```
+
+The first command must report `EBAY_OWNER=started` or `EBAY_OWNER=reused` and `EBAY_OWNER_CDP=true`. If acquisition still reports an access block or sign-in requirement, run the visible command, clear the challenge or sign in inside the owned Chrome profile, then rerun the background ensure command and refresh. Do not repeatedly rotate jars, homepage-warmup before sold search, enable headless, or start a second owner against the same profile.
 
 ### eBay / Buyee Chrome steals focus (“orange jacket” tabs)
 
