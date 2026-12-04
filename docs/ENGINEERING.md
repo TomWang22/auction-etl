@@ -105,7 +105,40 @@ scripts/
 
 | Marketplace | Primary browser/session path | Failure signal | Recovery |
 | --- | --- | --- | --- |
-| **eBay** | Persistent headed Google Chrome CDP owner rooted at `profiles/chrome-cdp-facerecords`; `storage_state` is secondary. | Akamai challenge / sign-in / stale jar | Start `scripts/ensure_ebay_owner.py`; if blocked, rerun with `AUCTION_CHROME_VISIBLE=1` and clear the challenge in the owned profile. |
+| **eBay** | Persistent headed Google Chrome CDP owner rooted at `profiles/chrome-cdp-facerecords`; `storage_state` is secondary. | Akamai challenge / sign-in / stale jar | Start `scripts/ensure_ebay_owner.py`; if blocked, gracefully shut down the off-desktop owner through its socket, wait for its PID to exit, then restart with `AUCTION_CHROME_VISIBLE=1` and clear the challenge in the same profile. |
+
+An already-running healthy owner is reused, so setting
+`AUCTION_CHROME_VISIBLE=1` alone cannot move it on-screen. Use this exact
+visible-recovery sequence:
+
+```bash
+.venv/bin/python - <<'PY'
+import os
+import time
+from pathlib import Path
+
+from auction_etl.browser.ebay_owner import health, request
+
+socket_path = Path.home() / ".auction-etl/runtime/ebay-owner/owner.sock"
+metadata = health(socket_path=socket_path, timeout_seconds=2.0)
+owner_pid = int(metadata["pid"])
+request("shutdown", socket_path=socket_path, timeout_seconds=5.0)
+
+deadline = time.monotonic() + 30.0
+while time.monotonic() < deadline:
+    try:
+        os.kill(owner_pid, 0)
+    except ProcessLookupError:
+        break
+    time.sleep(0.1)
+else:
+    raise SystemExit(f"eBay owner PID {owner_pid} did not exit.")
+PY
+
+AUCTION_CHROME_VISIBLE=1 .venv/bin/python scripts/ensure_ebay_owner.py \
+  --storage-state ~/.auction-etl/private/ebay-storage-state.json \
+  --background
+```
 
 ### Yahoo Auctions (`yahoo_auction`)
 
@@ -136,7 +169,7 @@ scripts/
 - **Acquire:** tracked-artist completed/sold search (`LH_Sold=1`, `LH_Complete=1`, `_sop=13`).
 - **Import:** structured raw page → parse → warehouse.
 - **Formats:** Auction, Fixed, **OBO** (`FIXED_PRICE_OBO`). On OBO, the card often shows the *ask*; accepted hammer may be missing until Gripsweat fills it.
-- **Recovery:** reuse the owned profile. Start `scripts/ensure_ebay_owner.py`; if blocked, rerun with `AUCTION_CHROME_VISIBLE=1` and clear the challenge in that profile instead of repeatedly rotating jars.
+- **Recovery:** reuse the owned profile. If blocked off-desktop, use the graceful socket shutdown, wait, and visible restart sequence above; then clear the challenge in that same profile instead of repeatedly rotating jars.
 - **Window:** headed is required. Prefer off-desktop placement so scrape does not steal the operator’s focus (`AUCTION_CHROME_VISIBLE=1` forces on-screen for recovery).
 
 ### Gripsweat

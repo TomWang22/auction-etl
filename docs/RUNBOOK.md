@@ -90,13 +90,48 @@ See also [`ENGINEERING.md`](ENGINEERING.md).
 .venv/bin/python scripts/ensure_ebay_owner.py \
   --storage-state ~/.auction-etl/private/ebay-storage-state.json \
   --background
+```
+
+The command above reports `EBAY_OWNER=started` or `EBAY_OWNER=reused` and
+`EBAY_OWNER_CDP=true`. If acquisition is blocked and this owner is
+off-desktop, do not merely set `AUCTION_CHROME_VISIBLE=1`: ensure would reuse
+the same process without repositioning Chrome. Gracefully shut it down through
+the existing owner protocol, wait for that PID to exit, and restart visibly:
+
+```bash
+.venv/bin/python - <<'PY'
+import os
+import time
+from pathlib import Path
+
+from auction_etl.browser.ebay_owner import health, request
+
+socket_path = Path.home() / ".auction-etl/runtime/ebay-owner/owner.sock"
+metadata = health(socket_path=socket_path, timeout_seconds=2.0)
+owner_pid = int(metadata["pid"])
+request("shutdown", socket_path=socket_path, timeout_seconds=5.0)
+
+deadline = time.monotonic() + 30.0
+while time.monotonic() < deadline:
+    try:
+        os.kill(owner_pid, 0)
+    except ProcessLookupError:
+        break
+    time.sleep(0.1)
+else:
+    raise SystemExit(f"eBay owner PID {owner_pid} did not exit.")
+PY
 
 AUCTION_CHROME_VISIBLE=1 .venv/bin/python scripts/ensure_ebay_owner.py \
   --storage-state ~/.auction-etl/private/ebay-storage-state.json \
   --background
 ```
 
-The first command must report `EBAY_OWNER=started` or `EBAY_OWNER=reused` and `EBAY_OWNER_CDP=true`. If acquisition still reports an access block or sign-in requirement, run the visible command, clear the challenge or sign in inside the owned Chrome profile, then rerun the background ensure command and refresh. Do not repeatedly rotate jars, homepage-warmup before sold search, enable headless, or start a second owner against the same profile.
+The visible restart must report `EBAY_OWNER=started` and
+`EBAY_OWNER_CDP=true`. Clear the challenge or sign in inside that owned Chrome
+profile, then rerun the background ensure command and refresh. Do not
+repeatedly rotate jars, homepage-warmup before sold search, enable headless, or
+start a second owner against the same profile.
 
 ### eBay / Buyee Chrome steals focus (“orange jacket” tabs)
 
