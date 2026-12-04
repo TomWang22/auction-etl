@@ -1,10 +1,14 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from auction_etl.browser.ebay_cdp import (
     DEFAULT_EBAY_PROFILE,
+    connect_ebay_cdp_context,
     ebay_cdp_url,
     ebay_profile_name,
+    open_ebay_context,
 )
 from auction_etl.browser.manager import (
     BrowserManager,
@@ -29,6 +33,132 @@ def test_ebay_cdp_url_reads_environment(monkeypatch):
 def test_ebay_profile_name_defaults_to_cdp_facerecords(monkeypatch):
     monkeypatch.delenv("AUCTION_EBAY_PROFILE", raising=False)
     assert ebay_profile_name() == DEFAULT_EBAY_PROFILE
+
+
+def test_connect_ebay_cdp_context_requires_exactly_one_context() -> None:
+    class Browser:
+        contexts: list[object] = []
+
+    class Chromium:
+        def connect_over_cdp(self, endpoint_url: str) -> Browser:
+            assert endpoint_url == "http://127.0.0.1:9223"
+            return Browser()
+
+    class Playwright:
+        chromium = Chromium()
+
+    with pytest.raises(
+        RuntimeError,
+        match="Expected exactly one browser context from eBay CDP; found 0.",
+    ):
+        connect_ebay_cdp_context(
+            Playwright(),
+            "http://127.0.0.1:9223",
+        )
+
+
+def test_open_ebay_context_prefers_cdp(monkeypatch, tmp_path: Path) -> None:
+    context = object()
+
+    class Browser:
+        contexts = [context]
+
+    browser = Browser()
+
+    class Chromium:
+        def connect_over_cdp(self, endpoint_url: str) -> Browser:
+            assert endpoint_url == "http://127.0.0.1:9223"
+            return browser
+
+        def launch_persistent_context(self, **options):
+            raise AssertionError(f"unexpected fallback launch: {options}")
+
+    class Playwright:
+        chromium = Chromium()
+
+    monkeypatch.setenv("AUCTION_EBAY_CDP_URL", "http://127.0.0.1:9223")
+
+    result = open_ebay_context(
+        Playwright(),
+        profile_dir=tmp_path,
+        headless=True,
+        launch_options={},
+        storage_state=None,
+    )
+
+    assert result == (context, False, browser)
+
+
+def test_open_ebay_context_launches_headed_persistent_fallback(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    launched: list[dict[str, object]] = []
+    added_cookies: list[list[dict[str, object]]] = []
+
+    class Context:
+        def add_cookies(self, cookies):
+            added_cookies.append(cookies)
+
+    context = Context()
+
+    class Chromium:
+        def launch_persistent_context(self, **options):
+            launched.append(options)
+            return context
+
+    class Playwright:
+        chromium = Chromium()
+
+    storage_state = {
+        "cookies": [{"name": "ebay", "value": "session"}],
+        "origins": [],
+    }
+    monkeypatch.delenv("AUCTION_EBAY_CDP_URL", raising=False)
+
+    result = open_ebay_context(
+        Playwright(),
+        profile_dir=tmp_path,
+        headless=False,
+        launch_options={"channel": "chrome"},
+        storage_state=storage_state,
+    )
+
+    assert launched == [
+        {
+            "channel": "chrome",
+            "user_data_dir": str(tmp_path),
+            "headless": False,
+        }
+    ]
+    assert added_cookies == [storage_state["cookies"]]
+    assert result == (context, True, None)
+
+
+def test_open_ebay_context_rejects_headless_fallback(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    class Chromium:
+        def launch_persistent_context(self, **options):
+            raise AssertionError(f"unexpected fallback launch: {options}")
+
+    class Playwright:
+        chromium = Chromium()
+
+    monkeypatch.delenv("AUCTION_EBAY_CDP_URL", raising=False)
+
+    with pytest.raises(
+        ValueError,
+        match="eBay persistent browser fallback must be headed",
+    ):
+        open_ebay_context(
+            Playwright(),
+            profile_dir=tmp_path,
+            headless=True,
+            launch_options={},
+            storage_state=None,
+        )
 
 
 def test_is_ebay_storage_profile() -> None:

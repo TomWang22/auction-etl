@@ -59,12 +59,18 @@ def open_ebay_context(
         browser, context = connect_ebay_cdp_context(playwright, endpoint_url)
         return context, False, browser
 
+    if headless:
+        raise ValueError("eBay persistent browser fallback must be headed.")
+
     options = dict(launch_options)
     options["user_data_dir"] = str(profile_dir)
-    options["headless"] = headless
-
-    if storage_state is not None:
-        options["storage_state"] = storage_state
+    options["headless"] = False
 
     context = playwright.chromium.launch_persistent_context(**options)
+
+    if storage_state is not None:
+        cookies = storage_state.get("cookies")
+        if isinstance(cookies, list) and cookies:
+            context.add_cookies(cookies)
+
     return context, True, None
