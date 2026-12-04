@@ -12,12 +12,15 @@ import time
 from pathlib import Path
 from typing import Any, Mapping
 
+from auction_etl.browser.ebay_cdp import ebay_profile_name
 from auction_etl.browser.ebay_owner import (
     OWNER_PROTOCOL_VERSION,
     EbayOwnerError,
     health,
+    owner_cdp_url,
     owner_socket_path,
 )
+from auction_etl.browser.profiles import profile_path
 from auction_etl.runtime_authority import (
     LOCAL_DATABASE_TARGET,
     cloud_runtime_detected,
@@ -74,6 +77,16 @@ def parse_arguments() -> argparse.Namespace:
         "--socket-path",
         type=Path,
         default=None,
+    )
+    parser.add_argument(
+        "--profile-dir",
+        type=Path,
+        default=profile_path(ebay_profile_name()),
+    )
+    parser.add_argument(
+        "--debug-port",
+        type=int,
+        default=9223,
     )
     parser.add_argument(
         "--timeout-seconds",
@@ -143,8 +156,12 @@ def print_health(
         + str(payload.get("pid", "<none>"))
     )
     print(
-        "EBAY_OWNER_STORAGE_STATE="
-        + str(payload.get("storage_state", "<none>"))
+        "EBAY_OWNER_PROFILE="
+        + str(payload.get("profile", "<none>"))
+    )
+    print(
+        "EBAY_OWNER_CDP_URL="
+        + str(payload.get("cdp_url", "<none>"))
     )
     print(
         "EBAY_OWNER_EXECUTABLE="
@@ -176,6 +193,8 @@ def _main_once() -> int:
         .expanduser()
         .resolve()
     )
+    profile_dir = arguments.profile_dir.expanduser().resolve()
+    cdp_url = owner_cdp_url(arguments.debug_port)
     socket_path = (
         owner_socket_path()
         if arguments.socket_path is None
@@ -187,6 +206,7 @@ def _main_once() -> int:
             f"eBay storage-state file is missing: {storage_state}"
         )
 
+    profile_dir.mkdir(parents=True, exist_ok=True)
     socket_path.parent.mkdir(parents=True, exist_ok=True)
 
     lock_path = socket_path.parent / "ensure.lock"
@@ -214,14 +234,23 @@ def _main_once() -> int:
                     "Running eBay owner is not headed."
                 )
 
-            existing_state = Path(
-                str(existing.get("storage_state", ""))
+            if existing.get("cdp") is not True:
+                raise RuntimeError("Running eBay owner is not using CDP.")
+
+            existing_profile = Path(
+                str(existing.get("profile", ""))
             ).expanduser().resolve()
 
-            if existing_state != storage_state:
+            if existing_profile != profile_dir:
                 raise RuntimeError(
-                    "Running eBay owner uses a different storage-state file: "
-                    f"{existing_state}"
+                    "Running eBay owner uses a different profile directory: "
+                    f"{existing_profile}"
+                )
+
+            if existing.get("cdp_url") != cdp_url:
+                raise RuntimeError(
+                    "Running eBay owner uses a different CDP endpoint: "
+                    f"{existing.get('cdp_url')}"
                 )
 
             print_health(existing, state="reused")
@@ -245,6 +274,10 @@ def _main_once() -> int:
 
         environment = owner_process_environment()
         environment["AUCTION_EBAY_OWNER_SOCKET"] = str(socket_path)
+        environment["AUCTION_EBAY_CDP_URL"] = (
+            f"http://127.0.0.1:{arguments.debug_port}"
+        )
+        environment["AUCTION_EBAY_PROFILE"] = ebay_profile_name()
         environment["AUCTION_LOCAL_EBAY_STATE_FILE"] = str(storage_state)
 
         with log_path.open("ab", buffering=0) as log_handle:
@@ -252,8 +285,10 @@ def _main_once() -> int:
                 [
                     sys.executable,
                     str(OWNER_SCRIPT),
-                    "--storage-state",
-                    str(storage_state),
+                    "--profile-dir",
+                    str(profile_dir),
+                    "--debug-port",
+                    str(arguments.debug_port),
                     "--socket-path",
                     str(socket_path),
                 ],
@@ -285,13 +320,23 @@ def _main_once() -> int:
                         "Started eBay owner is not headed."
                     )
 
-                existing_state = Path(
-                    str(payload.get("storage_state", ""))
+                if payload.get("cdp") is not True:
+                    raise RuntimeError(
+                        "Started eBay owner is not using CDP."
+                    )
+
+                existing_profile = Path(
+                    str(payload.get("profile", ""))
                 ).expanduser().resolve()
 
-                if existing_state != storage_state:
+                if existing_profile != profile_dir:
                     raise RuntimeError(
-                        "Started eBay owner reported the wrong storage-state."
+                        "Started eBay owner reported the wrong profile."
+                    )
+
+                if payload.get("cdp_url") != cdp_url:
+                    raise RuntimeError(
+                        "Started eBay owner reported the wrong CDP endpoint."
                     )
 
                 print_health(payload, state="started")

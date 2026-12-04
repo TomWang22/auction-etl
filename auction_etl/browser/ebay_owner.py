@@ -10,10 +10,20 @@ from typing import Any, Mapping
 
 OWNER_PROTOCOL_VERSION = 1
 DEFAULT_TIMEOUT_SECONDS = 180.0
+DEFAULT_DEBUG_PORT = 9223
 
 
 class EbayOwnerError(RuntimeError):
     """Raised when the local eBay owner cannot complete a request."""
+
+
+def owner_cdp_url(debug_port: int = DEFAULT_DEBUG_PORT) -> str:
+    """Return the loopback CDP endpoint exposed by the browser owner."""
+
+    if not 1 <= debug_port <= 65_535:
+        raise ValueError("eBay owner debug port must be between 1 and 65535.")
+
+    return f"http://127.0.0.1:{debug_port}"
 
 
 def owner_runtime_dir() -> Path:

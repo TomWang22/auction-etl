@@ -17,18 +17,39 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from playwright.sync_api import Browser, Playwright, sync_playwright
+from playwright.sync_api import (
+    BrowserContext,
+    Error as PlaywrightError,
+    TimeoutError as PlaywrightTimeoutError,
+    sync_playwright,
+)
 
 from auction_etl.browser.defaults import (
     LOCAL_CHROME_IGNORE_DEFAULT_ARGS,
     chrome_launch_window_args,
 )
-from auction_etl.browser.ebay_owner import OWNER_PROTOCOL_VERSION
+from auction_etl.browser.ebay_cdp import ebay_profile_name
+from auction_etl.browser.ebay_owner import (
+    OWNER_PROTOCOL_VERSION,
+    owner_cdp_url,
+)
+from auction_etl.browser.profiles import profile_path
 from auction_etl.runtime_authority import (
     LOCAL_DATABASE_TARGET,
     cloud_runtime_detected,
 )
-from scripts.acquire_ebay_structured import acquire_page
+from scripts.acquire_ebay_structured import (
+    ITEM_LINK_SELECTOR,
+    AcquiredPage,
+    EbayAccessBlockedError,
+    EbayAcquisitionError,
+    EbayAuthenticationRequiredError,
+    ebay_access_control_reason,
+    is_access_block_status,
+    is_ebay_generic_error_page,
+    is_signin_url,
+    require_ebay_url,
+)
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -36,14 +57,19 @@ def parse_arguments() -> argparse.Namespace:
 
     parser = argparse.ArgumentParser(
         description=(
-            "Own one persistent headed eBay Chromium process and "
-            "create a fresh authenticated context per acquisition."
+            "Own one persistent headed eBay Chrome profile and "
+            "create a fresh page per acquisition."
         )
     )
     parser.add_argument(
-        "--storage-state",
+        "--profile-dir",
         type=Path,
-        required=True,
+        default=profile_path(ebay_profile_name()),
+    )
+    parser.add_argument(
+        "--debug-port",
+        type=int,
+        default=9223,
     )
     parser.add_argument(
         "--socket-path",
@@ -53,35 +79,187 @@ def parse_arguments() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def acquire_page_in_context(
+    *,
+    context: BrowserContext,
+    url: str,
+    timeout_seconds: float,
+    settle_seconds: float,
+) -> AcquiredPage:
+    """Acquire one eBay page inside the owner's persistent context."""
+
+    requested_url = require_ebay_url(url)
+
+    if timeout_seconds <= 0:
+        raise EbayAcquisitionError("Timeout must be greater than zero.")
+
+    if settle_seconds < 0:
+        raise EbayAcquisitionError("Settle time must not be negative.")
+
+    timeout_ms = int(timeout_seconds * 1000)
+    settle_ms = int(settle_seconds * 1000)
+    page = context.new_page()
+
+    try:
+        response = page.goto(
+            requested_url,
+            wait_until="domcontentloaded",
+            timeout=timeout_ms,
+        )
+        http_status = response.status if response is not None else None
+
+        if is_access_block_status(http_status):
+            raise EbayAccessBlockedError(
+                "eBay rejected the acquisition request "
+                f"with HTTP {http_status}."
+            )
+
+        page_title = page.title()
+
+        try:
+            page_body = page.locator("body").inner_text(
+                timeout=min(timeout_ms, 5_000)
+            )
+        except PlaywrightError:
+            page_body = ""
+
+        access_control_reason = ebay_access_control_reason(
+            page,
+            title=page_title,
+            body=page_body,
+        )
+
+        if access_control_reason is not None:
+            raise EbayAccessBlockedError(
+                "eBay access control challenge detected before "
+                "result extraction: "
+                + access_control_reason
+                + "."
+            )
+
+        if is_signin_url(page.url):
+            raise EbayAuthenticationRequiredError(
+                "eBay redirected the acquisition session to sign-in."
+            )
+
+        if is_ebay_generic_error_page(title=page_title, body=page_body):
+            raise EbayAcquisitionError(
+                "eBay returned its generic Error Page for the "
+                "configured search URL."
+            )
+
+        try:
+            page.locator(ITEM_LINK_SELECTOR).first.wait_for(
+                state="attached",
+                timeout=timeout_ms,
+            )
+        except PlaywrightTimeoutError as error:
+            raise EbayAcquisitionError(
+                "Timed out waiting for an eBay item link."
+            ) from error
+
+        if settle_ms:
+            page.wait_for_timeout(settle_ms)
+
+        final_url = page.url
+        final_title = page.title()
+
+        try:
+            final_body = page.locator("body").inner_text(
+                timeout=min(timeout_ms, 5_000)
+            )
+        except PlaywrightError:
+            final_body = ""
+
+        final_access_control_reason = ebay_access_control_reason(
+            page,
+            title=final_title,
+            body=final_body,
+        )
+
+        if final_access_control_reason is not None:
+            raise EbayAccessBlockedError(
+                "eBay access control challenge detected after "
+                "page settlement: "
+                + final_access_control_reason
+                + "."
+            )
+
+        if is_signin_url(final_url):
+            raise EbayAuthenticationRequiredError(
+                "eBay redirected the acquisition session to sign-in."
+            )
+
+        if is_ebay_generic_error_page(
+            title=final_title,
+            body=final_body,
+        ):
+            raise EbayAcquisitionError(
+                "eBay returned its generic Error Page after page settlement."
+            )
+
+        item_link_count = page.locator(ITEM_LINK_SELECTOR).count()
+
+        return AcquiredPage(
+            requested_url=requested_url,
+            final_url=final_url,
+            http_status=http_status,
+            item_link_count=item_link_count,
+            html=page.content(),
+        )
+    except (
+        EbayAcquisitionError,
+        EbayAccessBlockedError,
+        EbayAuthenticationRequiredError,
+    ):
+        raise
+    except PlaywrightError as error:
+        raise EbayAcquisitionError(
+            f"Playwright acquisition failed: {error}"
+        ) from error
+    finally:
+        page.close()
+
+
 class EbayOwner:
-    """Keep one headed Chromium and mint a fresh context per acquire."""
+    """Keep one persistent headed Chrome context and mint pages per acquire."""
 
     def __init__(
         self,
         *,
-        playwright: Playwright,
-        browser: Browser,
-        storage_state: Path,
+        context: BrowserContext,
+        profile_dir: Path,
+        cdp_url: str,
         executable: Path,
         stop_event: threading.Event,
     ) -> None:
-        self._playwright = playwright
-        self._browser = browser
-        self._storage_state = storage_state.expanduser().resolve()
+        self._context = context
+        self._profile_dir = profile_dir
+        self._cdp_url = cdp_url
         self._executable = executable
         self._stop_event = stop_event
 
     def _assert_browser_alive(self) -> None:
-        """Require a live Chromium before reusing the owner."""
+        """Require a live persistent context before reusing the owner."""
 
         try:
-            if not self._browser.is_connected():
-                raise RuntimeError(
-                    "eBay owner Chromium is not connected."
-                )
+            self._context.pages
         except Exception:
             self._stop_event.set()
             raise
+
+    def _health_payload(self) -> dict[str, object]:
+        """Return stable metadata for the persistent CDP owner."""
+
+        return {
+            "protocol_version": OWNER_PROTOCOL_VERSION,
+            "pid": os.getpid(),
+            "profile": str(self._profile_dir),
+            "cdp_url": self._cdp_url,
+            "executable": str(self._executable),
+            "headless": False,
+            "cdp": True,
+        }
 
     def handle(
         self,
@@ -108,16 +286,7 @@ class EbayOwner:
         if command == "health":
             self._assert_browser_alive()
 
-            return {
-                "ok": True,
-                "protocol_version": OWNER_PROTOCOL_VERSION,
-                "pid": os.getpid(),
-                "storage_state": str(self._storage_state),
-                "executable": str(self._executable),
-                "headless": False,
-                "cdp": False,
-                "browser_reuse": True,
-            }
+            return {"ok": True, **self._health_payload()}
 
         if command == "shutdown":
             self._stop_event.set()
@@ -146,25 +315,11 @@ class EbayOwner:
         url = str(payload.get("url", "")).strip()
         timeout_seconds = float(payload.get("timeout_seconds", 30.0))
         settle_seconds = float(payload.get("settle_seconds", 2.0))
-        requested_state = str(payload.get("storage_state", "")).strip()
-
-        if requested_state:
-            requested_path = Path(requested_state).expanduser().resolve()
-
-            if requested_path != self._storage_state:
-                raise RuntimeError(
-                    "Owner job requested a different eBay storage-state file: "
-                    f"{requested_path}"
-                )
-
-        acquired = acquire_page(
+        acquired = acquire_page_in_context(
+            context=self._context,
             url=url,
-            profile_dir=None,
-            storage_state=self._storage_state,
-            headless=False,
             timeout_seconds=timeout_seconds,
             settle_seconds=settle_seconds,
-            browser=self._browser,
         )
 
         return {
@@ -242,14 +397,12 @@ def main() -> int:
         )
 
     arguments = parse_arguments()
-    storage_state = arguments.storage_state.expanduser().resolve()
+    profile_dir = arguments.profile_dir.expanduser().resolve()
+    debug_port = arguments.debug_port
+    cdp_url = owner_cdp_url(debug_port)
     socket_path = arguments.socket_path.expanduser().resolve()
 
-    if not storage_state.is_file():
-        raise RuntimeError(
-            f"eBay storage-state file is missing: {storage_state}"
-        )
-
+    profile_dir.mkdir(parents=True, exist_ok=True)
     socket_path.parent.mkdir(parents=True, exist_ok=True)
 
     if socket_path.exists():
@@ -273,10 +426,14 @@ def main() -> int:
             playwright.chromium.executable_path
         ).resolve()
 
-        browser = playwright.chromium.launch(
+        context = playwright.chromium.launch_persistent_context(
+            user_data_dir=str(profile_dir),
             channel="chrome",
             headless=False,
-            args=list(chrome_launch_window_args()),
+            args=[
+                *chrome_launch_window_args(),
+                f"--remote-debugging-port={debug_port}",
+            ],
             ignore_default_args=list(
                 LOCAL_CHROME_IGNORE_DEFAULT_ARGS
             ),
@@ -284,9 +441,9 @@ def main() -> int:
 
         try:
             owner = EbayOwner(
-                playwright=playwright,
-                browser=browser,
-                storage_state=storage_state,
+                context=context,
+                profile_dir=profile_dir,
+                cdp_url=cdp_url,
                 executable=executable,
                 stop_event=stop_event,
             )
@@ -297,23 +454,21 @@ def main() -> int:
 
                 print("EBAY_OWNER_READY=true", flush=True)
                 print(f"EBAY_OWNER_PID={os.getpid()}", flush=True)
-                print(
-                    f"EBAY_OWNER_STORAGE_STATE={storage_state}",
-                    flush=True,
-                )
+                print(f"EBAY_OWNER_PROFILE={profile_dir}", flush=True)
+                print(f"EBAY_OWNER_CDP_URL={cdp_url}", flush=True)
                 print(f"EBAY_OWNER_SOCKET={socket_path}", flush=True)
                 print(
                     f"EBAY_OWNER_EXECUTABLE={executable}",
                     flush=True,
                 )
                 print("EBAY_OWNER_HEADLESS=false", flush=True)
-                print("EBAY_OWNER_CDP=false", flush=True)
+                print("EBAY_OWNER_CDP=true", flush=True)
 
                 while not stop_event.is_set():
                     server.handle_request()
         finally:
             try:
-                browser.close()
+                context.close()
             except Exception:
                 pass
 
