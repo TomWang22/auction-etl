@@ -73,7 +73,7 @@ See also [`ENGINEERING.md`](ENGINEERING.md).
 ### eBay later pages HTTP 403 / Akamai
 
 - **Symptom:** Page 1 sold results OK; pagination dies.
-- **Fix:** Keep page-1 results; load `ebay.com` on the same tab before sold search; headed Chrome + storage state only.
+- **Fix:** Keep page-1 results; reuse the persistent headed CDP owner rooted at `profiles/chrome-cdp-facerecords`; do **not** homepage-warmup before sold search. `storage_state` is secondary fallback state, not the primary recovery path.
 
 ### eBay sold-search HTTP 403 while homepage works (2026-11-20 / 2026-11-22 / 2026-12-04)
 
@@ -246,7 +246,7 @@ Successful marketplace refresh and new My collection shelf copies also trigger a
 On **My collection → Bring in purchases**:
 
 1. Prefer **Import Buyee packages (headed)** (Buyee profile / CDP). It reads Package Information / Delivery, downloads `https://buyee.jp/mybaggages/pdfoutput/{K…}?lang=default` for shipped packages, and queues purchases for confirm.
-2. **Import eBay purchases (headed)** uses the eBay storage-state jar and `/mye/myebay/purchase`.
+2. **Import eBay purchases (headed)** uses the live persistent CDP owner rooted at `profiles/chrome-cdp-facerecords` for `/mye/myebay/purchase`; the storage-state jar is secondary fallback state.
 3. Multi-item Buyee packages stay multiple shelf matches (existing bill rules).
 4. **Leave out** / **Leave out all pending** remove unrelated rows without writing the shelf.
 5. **Dismiss package** / **Dismiss eBay order** skip those ids on later headed runs (`~/.auction-etl/runtime/purchase-ingest/`).

@@ -336,7 +336,7 @@ User-facing name is **My Collection**. Code may say “shelf” (`collection_she
 
 1. **Preferred:** headed import on My collection  
    - **Buyee packages** — Package Information / Delivery discovers package keys, then automatically fetches each `https://buyee.jp/mybaggages/pdfoutput/{K…}?lang=default` PDF (scrape-style). Multi-item packages stay N copies.  
-   - **eBay purchases** — `/mye/myebay/purchase` via storage-state jar.  
+   - **eBay purchases** — `/mye/myebay/purchase` via the live persistent CDP owner rooted at `profiles/chrome-cdp-facerecords`; the storage-state jar is secondary fallback state.
 2. **Fallback:** drop Buyee invoice PDF / eBay order HTML / Record City text / screenshots.
 3. **Manual add stays first-class** — Facebook / private / off-platform buys that never appear in Buyee·eBay·Record City history are entered by hand; automation must not replace that path.
 4. `collection_import` parses purchases (Buyee PDF charges, Record City bulk lines + shared shipping split, eBay order details).
