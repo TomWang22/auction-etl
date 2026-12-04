@@ -95,21 +95,19 @@ def test_local_chrome_strips_playwright_no_sandbox() -> None:
     assert "_CLOUD_CHROMIUM_ARGS" in runtime
 
 
-def test_ebay_local_crawl_uses_storage_state_not_cdp() -> None:
-    """eBay 403s CDP Chrome; local artist crawls must reuse the owner storage-state."""
+def test_ebay_cdp_helper_contract_exists() -> None:
+    """Expose the shared eBay CDP transport without wiring its callers yet."""
     root = Path(__file__).resolve().parents[1]
-    manager = (root / "auction_etl" / "browser" / "manager.py").read_text(
-        encoding="utf-8"
-    )
-    runner = (root / "scripts" / "run_latest_auction_refresh.py").read_text(
+    helper = (root / "auction_etl" / "browser" / "ebay_cdp.py").read_text(
         encoding="utf-8"
     )
 
-    assert "AUCTION_LOCAL_EBAY_STATE_FILE" in manager
-    assert "storage_state" in manager
-    assert "AUCTION_EBAY_CDP_URL" not in manager
-    assert "ensure_hidden_chrome.py" not in runner
-    assert "AUCTION_LOCAL_EBAY_STATE_FILE" in runner
+    assert 'CDP_URL_ENV = "AUCTION_EBAY_CDP_URL"' in helper
+    assert 'DEFAULT_EBAY_PROFILE = "chrome-cdp-facerecords"' in helper
+    assert "def ebay_cdp_url()" in helper
+    assert "def ebay_profile_name()" in helper
+    assert "def connect_ebay_cdp_context(" in helper
+    assert "def open_ebay_context(" in helper
 
 
 @pytest.mark.parametrize(

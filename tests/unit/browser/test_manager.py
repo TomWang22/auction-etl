@@ -1,6 +1,11 @@
 import json
 from pathlib import Path
 
+from auction_etl.browser.ebay_cdp import (
+    DEFAULT_EBAY_PROFILE,
+    ebay_cdp_url,
+    ebay_profile_name,
+)
 from auction_etl.browser.manager import (
     BrowserManager,
     ebay_context_storage_state,
@@ -14,6 +19,16 @@ def test_manager_starts_empty():
     manager = BrowserManager()
 
     assert manager._contexts == {}
+
+
+def test_ebay_cdp_url_reads_environment(monkeypatch):
+    monkeypatch.setenv("AUCTION_EBAY_CDP_URL", "http://127.0.0.1:9223")
+    assert ebay_cdp_url() == "http://127.0.0.1:9223"
+
+
+def test_ebay_profile_name_defaults_to_cdp_facerecords(monkeypatch):
+    monkeypatch.delenv("AUCTION_EBAY_PROFILE", raising=False)
+    assert ebay_profile_name() == DEFAULT_EBAY_PROFILE
 
 
 def test_is_ebay_storage_profile() -> None:
