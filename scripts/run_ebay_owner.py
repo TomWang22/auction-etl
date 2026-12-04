@@ -9,6 +9,7 @@ import signal
 import socketserver
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -31,6 +32,7 @@ from auction_etl.browser.defaults import (
 from auction_etl.browser.ebay_cdp import ebay_profile_name
 from auction_etl.browser.ebay_owner import (
     OWNER_PROTOCOL_VERSION,
+    cdp_endpoint_is_ready,
     owner_cdp_url,
 )
 from auction_etl.browser.profiles import profile_path
@@ -77,6 +79,28 @@ def parse_arguments() -> argparse.Namespace:
         required=True,
     )
     return parser.parse_args()
+
+
+def wait_for_cdp_endpoint(
+    endpoint_url: str,
+    *,
+    timeout_seconds: float = 10.0,
+) -> None:
+    """Wait until Chrome publishes its loopback DevTools metadata."""
+
+    deadline = time.monotonic() + timeout_seconds
+
+    while True:
+        if cdp_endpoint_is_ready(endpoint_url):
+            return
+
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                "eBay owner Chrome did not publish a reachable "
+                f"CDP endpoint at {endpoint_url}."
+            )
+
+        time.sleep(0.1)
 
 
 def acquire_page_in_context(
@@ -247,6 +271,13 @@ class EbayOwner:
         except Exception:
             self._stop_event.set()
             raise
+
+        if not cdp_endpoint_is_ready(self._cdp_url):
+            self._stop_event.set()
+            raise RuntimeError(
+                "eBay owner CDP endpoint is unavailable: "
+                f"{self._cdp_url}"
+            )
 
     def _health_payload(self) -> dict[str, object]:
         """Return stable metadata for the persistent CDP owner."""
@@ -440,6 +471,7 @@ def main() -> int:
         )
 
         try:
+            wait_for_cdp_endpoint(cdp_url)
             owner = EbayOwner(
                 context=context,
                 profile_dir=profile_dir,

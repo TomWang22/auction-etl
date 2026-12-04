@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import os
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
 from auction_etl.browser.ebay_owner import (
     OWNER_PROTOCOL_VERSION,
+    cdp_endpoint_is_ready,
     forwarded_environment,
     owner_cdp_url,
 )
-from scripts import run_ebay_owner
+from scripts import ensure_ebay_owner, run_ebay_owner
 from scripts.ensure_ebay_owner import owner_process_environment
 
 
@@ -87,6 +91,11 @@ def test_owner_health_and_acquire_use_persistent_context(
         "acquire_page_in_context",
         fake_acquire_page_in_context,
     )
+    monkeypatch.setattr(
+        run_ebay_owner,
+        "cdp_endpoint_is_ready",
+        lambda _url: True,
+    )
     owner = run_ebay_owner.EbayOwner(
         context=context,
         profile_dir=tmp_path,
@@ -125,11 +134,182 @@ def test_owner_health_and_acquire_use_persistent_context(
     assert response["item_link_count"] == 4
 
 
+def test_owner_health_rejects_an_unreachable_cdp_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    class Context:
+        pages: list[object] = []
+
+    monkeypatch.setattr(
+        run_ebay_owner,
+        "cdp_endpoint_is_ready",
+        lambda _url: False,
+    )
+    stop_event = threading.Event()
+    owner = run_ebay_owner.EbayOwner(
+        context=Context(),
+        profile_dir=tmp_path,
+        cdp_url="http://127.0.0.1:9223",
+        executable=Path("/Applications/Google Chrome"),
+        stop_event=stop_event,
+    )
+
+    with pytest.raises(RuntimeError, match="CDP endpoint is unavailable"):
+        owner.handle(
+            {
+                "protocol_version": OWNER_PROTOCOL_VERSION,
+                "command": "health",
+            }
+        )
+
+    assert stop_event.is_set()
+
+
 def test_owner_cdp_url_uses_loopback_and_validates_port() -> None:
     assert owner_cdp_url() == "http://127.0.0.1:9223"
+    assert cdp_endpoint_is_ready("https://example.com:9223") is False
 
     with pytest.raises(ValueError, match="between 1 and 65535"):
         owner_cdp_url(0)
+
+
+def test_cdp_readiness_probe_requires_devtools_version_response() -> None:
+    requested_paths: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requested_paths.append(self.path)
+            body = json.dumps(
+                {
+                    "Browser": "Chrome/131",
+                    "webSocketDebuggerUrl": (
+                        "ws://127.0.0.1/devtools/browser/example"
+                    ),
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _format: str, *args: object) -> None:
+            del args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+
+    try:
+        host, port = server.server_address
+        assert cdp_endpoint_is_ready(f"http://{host}:{port}") is True
+        assert requested_paths == ["/json/version"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_ensure_reuses_healthy_cdp_owner_without_storage_state(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    profile_dir = tmp_path / "profile"
+    socket_path = tmp_path / "owner.sock"
+    cdp_url = owner_cdp_url()
+    payload = {
+        "protocol_version": OWNER_PROTOCOL_VERSION,
+        "pid": 123,
+        "profile": str(profile_dir.resolve()),
+        "cdp_url": cdp_url,
+        "executable": "/Applications/Google Chrome",
+        "headless": False,
+        "cdp": True,
+    }
+
+    monkeypatch.setattr(
+        ensure_ebay_owner,
+        "parse_arguments",
+        lambda: argparse.Namespace(
+            storage_state=tmp_path / "missing-state.json",
+            socket_path=socket_path,
+            profile_dir=profile_dir,
+            debug_port=9223,
+            timeout_seconds=1.0,
+            background=True,
+        ),
+    )
+    monkeypatch.setattr(
+        ensure_ebay_owner,
+        "cloud_runtime_detected",
+        lambda: False,
+    )
+    monkeypatch.setattr(
+        ensure_ebay_owner,
+        "owner_health",
+        lambda _path: payload,
+    )
+    monkeypatch.setattr(
+        ensure_ebay_owner,
+        "cdp_endpoint_is_ready",
+        lambda _url: True,
+    )
+    monkeypatch.setattr(
+        ensure_ebay_owner.subprocess,
+        "Popen",
+        lambda *args, **kwargs: pytest.fail(
+            f"healthy owner unexpectedly relaunched: {args}, {kwargs}"
+        ),
+    )
+
+    assert ensure_ebay_owner._main_once() == 0
+
+
+def test_ensure_rejects_owner_with_unreachable_cdp(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    profile_dir = tmp_path / "profile"
+    cdp_url = owner_cdp_url()
+    payload = {
+        "protocol_version": OWNER_PROTOCOL_VERSION,
+        "profile": str(profile_dir.resolve()),
+        "cdp_url": cdp_url,
+        "headless": False,
+        "cdp": True,
+    }
+
+    monkeypatch.setattr(
+        ensure_ebay_owner,
+        "parse_arguments",
+        lambda: argparse.Namespace(
+            storage_state=None,
+            socket_path=tmp_path / "owner.sock",
+            profile_dir=profile_dir,
+            debug_port=9223,
+            timeout_seconds=1.0,
+            background=True,
+        ),
+    )
+    monkeypatch.setattr(
+        ensure_ebay_owner,
+        "cloud_runtime_detected",
+        lambda: False,
+    )
+    monkeypatch.setattr(
+        ensure_ebay_owner,
+        "owner_health",
+        lambda _path: payload,
+    )
+    monkeypatch.setattr(
+        ensure_ebay_owner,
+        "cdp_endpoint_is_ready",
+        lambda _url: False,
+    )
+
+    with pytest.raises(RuntimeError, match="CDP endpoint is unavailable"):
+        ensure_ebay_owner._main_once()
 
 
 def test_owner_protocol_is_high_level_only() -> None:

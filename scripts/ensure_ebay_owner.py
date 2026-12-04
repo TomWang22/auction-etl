@@ -16,6 +16,7 @@ from auction_etl.browser.ebay_cdp import ebay_profile_name
 from auction_etl.browser.ebay_owner import (
     OWNER_PROTOCOL_VERSION,
     EbayOwnerError,
+    cdp_endpoint_is_ready,
     health,
     owner_cdp_url,
     owner_socket_path,
@@ -70,8 +71,11 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--storage-state",
         type=Path,
-        required=True,
-        help="Authenticated Playwright storage-state JSON file.",
+        default=None,
+        help=(
+            "Optional authenticated Playwright storage-state JSON file "
+            "for compatibility fallback/export paths."
+        ),
     )
     parser.add_argument(
         "--socket-path",
@@ -192,6 +196,8 @@ def _main_once() -> int:
         arguments.storage_state
         .expanduser()
         .resolve()
+        if arguments.storage_state is not None
+        else None
     )
     profile_dir = arguments.profile_dir.expanduser().resolve()
     cdp_url = owner_cdp_url(arguments.debug_port)
@@ -200,11 +206,6 @@ def _main_once() -> int:
         if arguments.socket_path is None
         else arguments.socket_path.expanduser().resolve()
     )
-
-    if not storage_state.is_file():
-        raise RuntimeError(
-            f"eBay storage-state file is missing: {storage_state}"
-        )
 
     profile_dir.mkdir(parents=True, exist_ok=True)
     socket_path.parent.mkdir(parents=True, exist_ok=True)
@@ -253,6 +254,12 @@ def _main_once() -> int:
                     f"{existing.get('cdp_url')}"
                 )
 
+            if not cdp_endpoint_is_ready(cdp_url):
+                raise RuntimeError(
+                    "Running eBay owner CDP endpoint is unavailable: "
+                    f"{cdp_url}"
+                )
+
             print_health(existing, state="reused")
             print(f"EBAY_OWNER_SOCKET={socket_path}")
             print("VISIBLE_BROWSER_LAUNCHED=true")
@@ -278,7 +285,9 @@ def _main_once() -> int:
             f"http://127.0.0.1:{arguments.debug_port}"
         )
         environment["AUCTION_EBAY_PROFILE"] = ebay_profile_name()
-        environment["AUCTION_LOCAL_EBAY_STATE_FILE"] = str(storage_state)
+
+        if storage_state is not None and storage_state.is_file():
+            environment["AUCTION_LOCAL_EBAY_STATE_FILE"] = str(storage_state)
 
         with log_path.open("ab", buffering=0) as log_handle:
             process = subprocess.Popen(
@@ -337,6 +346,12 @@ def _main_once() -> int:
                 if payload.get("cdp_url") != cdp_url:
                     raise RuntimeError(
                         "Started eBay owner reported the wrong CDP endpoint."
+                    )
+
+                if not cdp_endpoint_is_ready(cdp_url):
+                    raise RuntimeError(
+                        "Started eBay owner CDP endpoint is unavailable: "
+                        f"{cdp_url}"
                     )
 
                 print_health(payload, state="started")

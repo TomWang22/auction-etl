@@ -7,6 +7,8 @@ import os
 import socket
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import urlparse
+from urllib.request import urlopen
 
 OWNER_PROTOCOL_VERSION = 1
 DEFAULT_TIMEOUT_SECONDS = 180.0
@@ -24,6 +26,47 @@ def owner_cdp_url(debug_port: int = DEFAULT_DEBUG_PORT) -> str:
         raise ValueError("eBay owner debug port must be between 1 and 65535.")
 
     return f"http://127.0.0.1:{debug_port}"
+
+
+def cdp_endpoint_is_ready(
+    endpoint_url: str,
+    *,
+    timeout_seconds: float = 0.5,
+) -> bool:
+    """Return whether a loopback endpoint serves Chrome DevTools metadata."""
+
+    parsed = urlparse(endpoint_url)
+
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
+        or parsed.username is not None
+        or parsed.password is not None
+        or timeout_seconds <= 0
+    ):
+        return False
+
+    version_url = endpoint_url.rstrip("/") + "/json/version"
+
+    try:
+        with urlopen(version_url, timeout=timeout_seconds) as response:
+            if response.status != 200:
+                return False
+
+            payload = json.load(response)
+    except (
+        json.JSONDecodeError,
+        OSError,
+        TimeoutError,
+        ValueError,
+    ):
+        return False
+
+    return (
+        isinstance(payload, dict)
+        and isinstance(payload.get("webSocketDebuggerUrl"), str)
+        and bool(payload["webSocketDebuggerUrl"].strip())
+    )
 
 
 def owner_runtime_dir() -> Path:
