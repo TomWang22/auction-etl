@@ -28,8 +28,7 @@ from auction_etl.browser.buyee_cdp import (
 from auction_etl.browser.ebay_cdp import (
     connect_ebay_cdp_context,
     ebay_cdp_url,
-    ebay_profile_name,
-    open_ebay_context,
+    open_ebay_jar_context,
 )
 
 
@@ -374,97 +373,116 @@ class BrowserManager:
 
             return context
 
-        kwargs = {
-            "user_data_dir": str(profile_path(profile)),
-            "headless": HEADLESS,
-            "channel": "chrome",
-            "viewport": VIEWPORT,
-            "locale": LOCALE,
-            "timezone_id": TIMEZONE,
-            "color_scheme": COLOR_SCHEME,
+        launch_options: dict[str, Any] = {
+            "channel": CHANNEL if CHANNEL is not None else "chrome",
             "args": list(VISIBLE_CHROME_ARGS),
             "ignore_default_args": list(
                 LOCAL_CHROME_IGNORE_DEFAULT_ARGS
             ),
         }
+        context_options: dict[str, Any] = {
+            "viewport": VIEWPORT,
+            "locale": LOCALE,
+            "timezone_id": TIMEZONE,
+            "color_scheme": COLOR_SCHEME,
+        }
 
         if USER_AGENT is not None:
-            kwargs["user_agent"] = USER_AGENT
-
-        if CHANNEL is not None:
-            kwargs["channel"] = CHANNEL
-
-        ebay_cdp = ebay_cdp_url()
-        ebay_state = ebay_storage_state_path()
+            context_options["user_agent"] = USER_AGENT
 
         if (
             profile != buyee_profile_name()
             and is_ebay_storage_profile(profile)
         ):
-            if ebay_cdp is not None:
-                cdp_browser, context = connect_ebay_cdp_context(
-                    self._playwright,
-                    ebay_cdp,
-                )
-                self._cdp_browsers[profile] = cdp_browser
-                self._borrowed_profiles.add(profile)
-                self._contexts[profile] = context
-                print(
-                    "AUCTION_BROWSER_EBAY cdp=true "
-                    "storage_state=false "
-                    f"profile={profile}",
-                    flush=True,
-                )
-                return context
-
-            storage_state: dict[str, Any] | None = None
-            if ebay_state is not None:
-                health = ebay_storage_state_health(ebay_state)
-                if health["healthy"]:
-                    try:
-                        storage_state = ebay_context_storage_state(ebay_state)
-                    except (
-                        AttributeError,
-                        OSError,
-                        TypeError,
-                        UnicodeError,
-                        ValueError,
-                    ):
-                        storage_state = None
-            if storage_state is not None:
-                context, owns_context, borrowed_browser = open_ebay_context(
-                    self._playwright,
-                    profile_dir=profile_path(ebay_profile_name()),
-                    headless=HEADLESS,
-                    launch_options=kwargs,
-                    storage_state=storage_state,
-                )
-                if borrowed_browser is not None:
-                    self._cdp_browsers[profile] = borrowed_browser
-                if not owns_context:
-                    self._borrowed_profiles.add(profile)
-                self._contexts[profile] = context
-                print(
-                    "AUCTION_BROWSER_EBAY cdp=false "
-                    "storage_state=true "
-                    "channel=chrome "
-                    f"profile={profile}",
-                    flush=True,
-                )
-                return context
-
-            raise RuntimeError(
-                "eBay browser is unavailable: start ensure_ebay_owner.py or "
-                "refresh the live local eBay session."
+            return self._ebay_context(
+                profile,
+                launch_options=launch_options,
+                context_options=context_options,
             )
 
         context = self._playwright.chromium.launch_persistent_context(
-            **kwargs
+            user_data_dir=str(profile_path(profile)),
+            headless=HEADLESS,
+            **launch_options,
+            **context_options,
         )
 
         self._contexts[profile] = context
 
         return context
+
+    def _ebay_context(
+        self,
+        profile: str,
+        *,
+        launch_options: dict[str, Any],
+        context_options: dict[str, Any],
+    ) -> BrowserContext:
+        """Borrow the live eBay owner over CDP, else an ephemeral jar context."""
+
+        assert self._playwright is not None
+
+        ebay_cdp = ebay_cdp_url()
+        if ebay_cdp is not None:
+            cdp_browser, context = connect_ebay_cdp_context(
+                self._playwright,
+                ebay_cdp,
+            )
+            self._cdp_browsers[profile] = cdp_browser
+            self._borrowed_profiles.add(profile)
+            self._contexts[profile] = context
+            print(
+                "AUCTION_BROWSER_EBAY cdp=true "
+                "storage_state=false "
+                f"profile={profile}",
+                flush=True,
+            )
+            return context
+
+        ebay_state = ebay_storage_state_path()
+        storage_state: dict[str, Any] | None = None
+        if ebay_state is not None:
+            health = ebay_storage_state_health(ebay_state)
+            if health["healthy"]:
+                try:
+                    storage_state = ebay_context_storage_state(ebay_state)
+                except (
+                    AttributeError,
+                    OSError,
+                    TypeError,
+                    UnicodeError,
+                    ValueError,
+                ):
+                    storage_state = None
+        if storage_state is not None:
+            reusable = self._owned_browsers[0] if self._owned_browsers else None
+            context, jar_browser = open_ebay_jar_context(
+                self._playwright,
+                headless=HEADLESS,
+                launch_options=launch_options,
+                context_options=context_options,
+                storage_state=storage_state,
+                browser=reusable,
+            )
+            if jar_browser is not reusable:
+                if reusable is not None:
+                    self._owned_browsers.remove(reusable)
+                self._owned_browsers.append(jar_browser)
+            self._contexts[profile] = context
+            print(
+                "AUCTION_BROWSER_EBAY cdp=false "
+                "storage_state=true "
+                "persistent_profile=false "
+                "channel=chrome "
+                f"profile={profile}",
+                flush=True,
+            )
+            return context
+
+        raise RuntimeError(
+            "eBay browser is unavailable: start ensure_ebay_owner.py or "
+            "refresh the live local eBay session."
+        )
 
     def replace_context(self, profile: str) -> BrowserContext:
         """Drop a cached context and reconnect without killing owner Chrome.

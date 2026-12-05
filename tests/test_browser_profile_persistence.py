@@ -67,7 +67,9 @@ def test_ebay_local_crawl_uses_installed_chrome_matching_storage_state() -> None
     assert "ebay_storage_state_health(ebay_state)" in ebay_block
     assert "storage_state" in ebay_block
     assert "ebay_context_storage_state(" in ebay_block
-    assert "open_ebay_context(" in ebay_block
+    assert "open_ebay_jar_context(" in ebay_block
+    assert "launch_persistent_context" not in ebay_block
+    assert "profile_path(" not in ebay_block
     assert "LOCAL_CHROME_IGNORE_DEFAULT_ARGS" in source
     assert "https://www.ebay.com/" in source
     assert "reuse_browser=1" in source
@@ -108,7 +110,10 @@ def test_ebay_cdp_helper_contract_exists() -> None:
     assert "def ebay_cdp_url()" in helper
     assert "def ebay_profile_name()" in helper
     assert "def connect_ebay_cdp_context(" in helper
-    assert "def open_ebay_context(" in helper
+    assert "def open_ebay_jar_context(" in helper
+    assert "def owner_health_cdp_url(" in helper
+    assert "launch_persistent_context" not in helper
+    assert "add_cookies" not in helper
 
 
 @pytest.mark.parametrize(

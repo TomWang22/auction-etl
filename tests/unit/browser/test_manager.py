@@ -1,5 +1,10 @@
 import json
 import os
+import shutil
+import socketserver
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -9,8 +14,9 @@ from auction_etl.browser.ebay_cdp import (
     connect_ebay_cdp_context,
     ebay_cdp_url,
     ebay_profile_name,
-    open_ebay_context,
+    open_ebay_jar_context,
 )
+from auction_etl.browser.ebay_owner import OWNER_PROTOCOL_VERSION
 from auction_etl.browser.manager import (
     BrowserManager,
     ebay_context_storage_state,
@@ -19,6 +25,73 @@ from auction_etl.browser.manager import (
     is_ebay_storage_profile,
     is_ebay_waf_cookie,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_live_ebay_owner(monkeypatch, tmp_path: Path) -> None:
+    """Never discover the operator's real eBay owner from unit tests."""
+
+    monkeypatch.delenv("AUCTION_EBAY_CDP_URL", raising=False)
+    monkeypatch.setenv(
+        "AUCTION_EBAY_OWNER_SOCKET",
+        str(tmp_path / "absent-owner.sock"),
+    )
+
+
+class _FakeOwner:
+    """Loopback DevTools endpoint plus a Unix-socket owner health server."""
+
+    def __init__(self, *, health_overrides: dict[str, object] | None = None):
+        outer = self
+
+        class DevTools(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                body = json.dumps(
+                    {"webSocketDebuggerUrl": "ws://127.0.0.1/devtools/browser/x"}
+                ).encode("utf-8")
+                self.send_response(200 if self.path == "/json/version" else 404)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args) -> None:
+                del args
+
+        class Health(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                self.rfile.readline()
+                payload = {
+                    "ok": True,
+                    "protocol_version": OWNER_PROTOCOL_VERSION,
+                    "cdp_url": outer.cdp_url,
+                    "cdp": True,
+                    "headless": False,
+                    **(health_overrides or {}),
+                }
+                self.wfile.write((json.dumps(payload) + "\n").encode("utf-8"))
+
+        self._http = HTTPServer(("127.0.0.1", 0), DevTools)
+        self.cdp_url = f"http://127.0.0.1:{self._http.server_address[1]}"
+        # AF_UNIX paths must stay short on macOS; pytest tmp_path is too long.
+        self._socket_dir = tempfile.mkdtemp(prefix="ebo-")
+        self.socket_path = Path(self._socket_dir) / "owner.sock"
+        self._unix = socketserver.UnixStreamServer(str(self.socket_path), Health)
+        self._threads = [
+            threading.Thread(target=server.serve_forever, daemon=True)
+            for server in (self._http, self._unix)
+        ]
+
+    def __enter__(self) -> "_FakeOwner":
+        for thread in self._threads:
+            thread.start()
+        return self
+
+    def __exit__(self, *args) -> None:
+        del args
+        for server in (self._http, self._unix):
+            server.shutdown()
+            server.server_close()
+        shutil.rmtree(self._socket_dir, ignore_errors=True)
 
 
 def test_manager_starts_empty():
@@ -88,30 +161,128 @@ def test_manager_prefers_live_ebay_cdp(monkeypatch, tmp_path: Path) -> None:
     assert stopped == ["playwright"]
 
 
-def test_manager_uses_healthy_jar_without_cdp(
+def test_manager_uses_live_owner_cdp_without_exported_env(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """Refresh children never inherit AUCTION_EBAY_CDP_URL; ask the owner."""
+
+    context = object()
+    connected: list[str] = []
+
+    class Browser:
+        contexts = [context]
+
+    class Chromium:
+        def connect_over_cdp(self, endpoint_url: str) -> Browser:
+            connected.append(endpoint_url)
+            return Browser()
+
+        def launch(self, **options):
+            raise AssertionError(f"unexpected jar fallback: {options}")
+
+        def launch_persistent_context(self, **options):
+            raise AssertionError(f"unexpected profile launch: {options}")
+
+    class Playwright:
+        chromium = Chromium()
+
+        def stop(self) -> None:
+            pass
+
+    path = tmp_path / "ebay-storage-state.json"
+    _write_healthy_ebay_state(path)
+    monkeypatch.setattr(
+        "auction_etl.browser.manager.ebay_storage_state_path",
+        lambda: path,
+    )
+
+    with _FakeOwner() as owner:
+        monkeypatch.setenv("AUCTION_EBAY_OWNER_SOCKET", str(owner.socket_path))
+        assert "AUCTION_EBAY_CDP_URL" not in os.environ
+        manager = BrowserManager()
+        manager._playwright = Playwright()
+
+        result = manager.context("ebay-public")
+        manager.close()
+
+    assert result is context
+    assert connected == [owner.cdp_url]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    (
+        {"headless": True},
+        {"cdp": False},
+        {"protocol_version": OWNER_PROTOCOL_VERSION + 1},
+        {"cdp_url": "http://127.0.0.1:1"},
+    ),
+)
+def test_ebay_cdp_url_ignores_unusable_owner(
+    monkeypatch,
+    overrides: dict[str, object],
+) -> None:
+    with _FakeOwner(health_overrides=overrides) as owner:
+        monkeypatch.setenv("AUCTION_EBAY_OWNER_SOCKET", str(owner.socket_path))
+        assert ebay_cdp_url() is None
+
+
+def test_ebay_cdp_url_without_owner_or_env_is_none() -> None:
+    assert ebay_cdp_url() is None
+
+
+def test_ebay_cdp_url_env_wins_over_owner(monkeypatch) -> None:
+    with _FakeOwner() as owner:
+        monkeypatch.setenv("AUCTION_EBAY_OWNER_SOCKET", str(owner.socket_path))
+        monkeypatch.setenv("AUCTION_EBAY_CDP_URL", "http://127.0.0.1:9223")
+        assert ebay_cdp_url() == "http://127.0.0.1:9223"
+
+
+class _JarBrowser:
+    def __init__(self) -> None:
+        self.contexts_opened: list[dict[str, object]] = []
+        self.closed = False
+
+    def is_connected(self) -> bool:
+        return not self.closed
+
+    def new_context(self, **options):
+        self.contexts_opened.append(options)
+
+        class Context:
+            def close(self) -> None:
+                pass
+
+        return Context()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_manager_jar_fallback_never_touches_persistent_profile(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "ebay-storage-state.json"
     _write_healthy_ebay_state(path)
     launched: list[dict[str, object]] = []
-    added: list[list[dict[str, object]]] = []
-
-    class Context:
-        def add_cookies(self, cookies) -> None:
-            added.append(cookies)
-
-    context = Context()
+    browser = _JarBrowser()
 
     class Chromium:
-        def launch_persistent_context(self, **options):
+        def launch(self, **options):
             launched.append(options)
-            return context
+            return browser
+
+        def launch_persistent_context(self, **options):
+            raise AssertionError(f"jar must not load the profile: {options}")
 
     class Playwright:
         chromium = Chromium()
 
-    monkeypatch.delenv("AUCTION_EBAY_CDP_URL", raising=False)
+        def stop(self) -> None:
+            pass
+
     monkeypatch.setenv("AUCTION_BROWSER_PROFILE_ROOT", str(tmp_path / "profiles"))
     monkeypatch.setattr(
         "auction_etl.browser.manager.ebay_storage_state_path",
@@ -120,16 +291,25 @@ def test_manager_uses_healthy_jar_without_cdp(
     manager = BrowserManager()
     manager._playwright = Playwright()
 
-    result = manager.context("ebay-public")
+    first = manager.context("ebay-public")
+    rebuilt = manager.replace_context("ebay-public")
+    manager.close()
 
-    assert result is context
+    assert first is not rebuilt
     assert len(launched) == 1
-    assert added and {cookie["name"] for cookie in added[0]} == {
-        "_abck",
-        "ak_bmsc",
-        "bm_sz",
-        "bm_sv",
-    }
+    assert launched[0]["headless"] is False
+    assert launched[0]["channel"] == "chrome"
+    assert "user_data_dir" not in launched[0]
+    assert len(browser.contexts_opened) == 2
+    for options in browser.contexts_opened:
+        assert {cookie["name"] for cookie in options["storage_state"]["cookies"]} == {
+            "_abck",
+            "ak_bmsc",
+            "bm_sz",
+            "bm_sv",
+        }
+    assert browser.closed is True
+    assert not (tmp_path / "profiles" / DEFAULT_EBAY_PROFILE).exists()
 
 
 @pytest.mark.parametrize("jar_kind", ("stale", "corrupt", "invalid_cookie"))
@@ -151,13 +331,15 @@ def test_manager_rejects_unusable_jar_without_cdp(
         path.write_text("{not-json", encoding="utf-8")
 
     class Chromium:
+        def launch(self, **options):
+            raise AssertionError(f"unexpected fallback launch: {options}")
+
         def launch_persistent_context(self, **options):
             raise AssertionError(f"unexpected fallback launch: {options}")
 
     class Playwright:
         chromium = Chromium()
 
-    monkeypatch.delenv("AUCTION_EBAY_CDP_URL", raising=False)
     monkeypatch.setenv("AUCTION_BROWSER_PROFILE_ROOT", str(tmp_path / "profiles"))
     monkeypatch.setattr(
         "auction_etl.browser.manager.ebay_storage_state_path",
@@ -205,55 +387,17 @@ def test_connect_ebay_cdp_context_requires_exactly_one_context() -> None:
         )
 
 
-def test_open_ebay_context_prefers_cdp(monkeypatch, tmp_path: Path) -> None:
-    context = object()
-
-    class Browser:
-        contexts = [context]
-
-    browser = Browser()
+def test_open_ebay_jar_context_launches_ephemeral_headed_browser() -> None:
+    launched: list[dict[str, object]] = []
+    browser = _JarBrowser()
 
     class Chromium:
-        def connect_over_cdp(self, endpoint_url: str) -> Browser:
-            assert endpoint_url == "http://127.0.0.1:9223"
+        def launch(self, **options):
+            launched.append(options)
             return browser
 
         def launch_persistent_context(self, **options):
-            raise AssertionError(f"unexpected fallback launch: {options}")
-
-    class Playwright:
-        chromium = Chromium()
-
-    monkeypatch.setenv("AUCTION_EBAY_CDP_URL", "http://127.0.0.1:9223")
-
-    result = open_ebay_context(
-        Playwright(),
-        profile_dir=tmp_path,
-        headless=True,
-        launch_options={},
-        storage_state=None,
-    )
-
-    assert result == (context, False, browser)
-
-
-def test_open_ebay_context_launches_headed_persistent_fallback(
-    monkeypatch,
-    tmp_path: Path,
-) -> None:
-    launched: list[dict[str, object]] = []
-    added_cookies: list[list[dict[str, object]]] = []
-
-    class Context:
-        def add_cookies(self, cookies):
-            added_cookies.append(cookies)
-
-    context = Context()
-
-    class Chromium:
-        def launch_persistent_context(self, **options):
-            launched.append(options)
-            return context
+            raise AssertionError(f"jar must not load the profile: {options}")
 
     class Playwright:
         chromium = Chromium()
@@ -262,50 +406,64 @@ def test_open_ebay_context_launches_headed_persistent_fallback(
         "cookies": [{"name": "ebay", "value": "session"}],
         "origins": [],
     }
-    monkeypatch.delenv("AUCTION_EBAY_CDP_URL", raising=False)
 
-    result = open_ebay_context(
+    context, result_browser = open_ebay_jar_context(
         Playwright(),
-        profile_dir=tmp_path,
         headless=False,
         launch_options={"channel": "chrome"},
+        context_options={"locale": "en-US"},
         storage_state=storage_state,
     )
 
-    assert launched == [
-        {
-            "channel": "chrome",
-            "user_data_dir": str(tmp_path),
-            "headless": False,
-        }
+    assert launched == [{"channel": "chrome", "headless": False}]
+    assert browser.contexts_opened == [
+        {"locale": "en-US", "storage_state": storage_state}
     ]
-    assert added_cookies == [storage_state["cookies"]]
-    assert result == (context, True, None)
+    assert result_browser is browser
+    assert context is not None
 
 
-def test_open_ebay_context_rejects_headless_fallback(
-    monkeypatch,
-    tmp_path: Path,
-) -> None:
+def test_open_ebay_jar_context_reuses_connected_browser() -> None:
+    browser = _JarBrowser()
+
     class Chromium:
-        def launch_persistent_context(self, **options):
+        def launch(self, **options):
+            raise AssertionError(f"unexpected relaunch: {options}")
+
+    class Playwright:
+        chromium = Chromium()
+
+    _, result_browser = open_ebay_jar_context(
+        Playwright(),
+        headless=False,
+        launch_options={},
+        context_options={},
+        storage_state={"cookies": [], "origins": []},
+        browser=browser,
+    )
+
+    assert result_browser is browser
+    assert len(browser.contexts_opened) == 1
+
+
+def test_open_ebay_jar_context_rejects_headless() -> None:
+    class Chromium:
+        def launch(self, **options):
             raise AssertionError(f"unexpected fallback launch: {options}")
 
     class Playwright:
         chromium = Chromium()
 
-    monkeypatch.delenv("AUCTION_EBAY_CDP_URL", raising=False)
-
     with pytest.raises(
         ValueError,
-        match="eBay persistent browser fallback must be headed",
+        match="eBay jar fallback must be headed",
     ):
-        open_ebay_context(
+        open_ebay_jar_context(
             Playwright(),
-            profile_dir=tmp_path,
             headless=True,
             launch_options={},
-            storage_state=None,
+            context_options={},
+            storage_state={"cookies": [], "origins": []},
         )
 
 

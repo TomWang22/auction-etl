@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from typing import Any
 
 from playwright.sync_api import Browser, BrowserContext, Playwright
+
+from auction_etl.browser.ebay_owner import (
+    OWNER_PROTOCOL_VERSION,
+    EbayOwnerError,
+    cdp_endpoint_is_ready,
+    health,
+)
 
 
 CDP_URL_ENV = "AUCTION_EBAY_CDP_URL"
@@ -14,11 +20,37 @@ EBAY_PROFILE_ENV = "AUCTION_EBAY_PROFILE"
 DEFAULT_EBAY_PROFILE = "chrome-cdp-facerecords"
 
 
+def owner_health_cdp_url() -> str | None:
+    """Return the healthy headed owner's loopback CDP endpoint, if any."""
+
+    try:
+        payload = health()
+    except EbayOwnerError:
+        return None
+
+    endpoint = payload.get("cdp_url")
+    if (
+        payload.get("protocol_version") != OWNER_PROTOCOL_VERSION
+        or payload.get("cdp") is not True
+        or payload.get("headless") is not False
+        or not isinstance(endpoint, str)
+        or not cdp_endpoint_is_ready(endpoint)
+    ):
+        return None
+    return endpoint
+
+
 def ebay_cdp_url() -> str | None:
-    """Return the configured local eBay CDP endpoint."""
+    """Return the explicit eBay CDP endpoint, else the live owner's.
+
+    Refresh and crawl children never inherit ``AUCTION_EBAY_CDP_URL``; asking
+    the owner keeps them on its live profile instead of the jar fallback.
+    """
 
     value = os.environ.get(CDP_URL_ENV, "").strip()
-    return value or None
+    if value:
+        return value
+    return owner_health_cdp_url()
 
 
 def ebay_profile_name() -> str:
@@ -44,33 +76,32 @@ def connect_ebay_cdp_context(
     return browser, contexts[0]
 
 
-def open_ebay_context(
+def open_ebay_jar_context(
     playwright: Playwright,
     *,
-    profile_dir: Path,
     headless: bool,
     launch_options: dict[str, Any],
-    storage_state: dict[str, Any] | None,
-) -> tuple[BrowserContext, bool, Browser | None]:
-    """Open eBay via CDP when configured, otherwise launch locally."""
+    context_options: dict[str, Any],
+    storage_state: dict[str, Any],
+    browser: Browser | None = None,
+) -> tuple[BrowserContext, Browser]:
+    """Open an ephemeral headed context seeded from the eBay jar.
 
-    endpoint_url = ebay_cdp_url()
-    if endpoint_url is not None:
-        browser, context = connect_ebay_cdp_context(playwright, endpoint_url)
-        return context, False, browser
+    Never launch the owner's persistent profile here: that profile is the
+    source of truth, the owner may hold its lock, and jar cookies must not
+    overwrite its fresher session.
+    """
 
     if headless:
-        raise ValueError("eBay persistent browser fallback must be headed.")
+        raise ValueError("eBay jar fallback must be headed.")
 
-    options = dict(launch_options)
-    options["user_data_dir"] = str(profile_dir)
-    options["headless"] = False
+    if browser is None or not browser.is_connected():
+        options = dict(launch_options)
+        options["headless"] = False
+        browser = playwright.chromium.launch(**options)
 
-    context = playwright.chromium.launch_persistent_context(**options)
-
-    if storage_state is not None:
-        cookies = storage_state.get("cookies")
-        if isinstance(cookies, list) and cookies:
-            context.add_cookies(cookies)
-
-    return context, True, None
+    context = browser.new_context(
+        **context_options,
+        storage_state=storage_state,
+    )
+    return context, browser
