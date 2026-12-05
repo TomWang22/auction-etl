@@ -7,6 +7,8 @@ import re
 import time
 from dataclasses import dataclass, replace
 from html import unescape
+from pathlib import Path
+from typing import Any
 from urllib.parse import urljoin, urlparse, urlunparse
 
 from playwright.sync_api import sync_playwright
@@ -21,6 +23,7 @@ from auction_etl.browser.manager import (
     DEFAULT_EBAY_STORAGE_STATE,
     ebay_context_storage_state,
     ebay_storage_state_health,
+    is_ebay_waf_cookie,
 )
 from auction_etl.services.collection_import import (
     ParseResult,
@@ -37,6 +40,8 @@ EBAY_PURCHASE_HISTORY_URL = "https://www.ebay.com/mye/myebay/purchase"
 DEFAULT_EBAY_PURCHASE_MAX_PAGES = 50
 DEFAULT_EBAY_ORDER_DETAIL_CAP = 500
 DEFAULT_EBAY_SIGNIN_WAIT_SECONDS = 600
+_SIGNIN_WINDOW_LEFT = 80
+_SIGNIN_WINDOW_TOP = 80
 
 _PASSWORD_FALLBACK_TEXTS = (
     "Use password instead",
@@ -183,6 +188,117 @@ def ebay_purchase_chrome_args(
     cleaned.append("--disable-features=" + ",".join(feature_parts))
     cleaned.append("--window-position=80,80")
     return cleaned
+
+
+def ebay_purchase_fallback_storage_state(
+    state_file: Path,
+) -> dict[str, Any] | None:
+    """Jar cookies for the interactive fallback, or None to sign in fresh.
+
+    Purchase import exists so the operator can sign in, so a missing, stale,
+    or sensor-less jar warns and opens Chrome instead of failing. Stale
+    Akamai sensors are dropped; eBay re-mints them on the first page.
+    """
+
+    if not state_file.is_file():
+        print(
+            f"EBAY_PURCHASE_JAR_WARNING reason=missing path={state_file} "
+            "Sign in in the Chrome window; the jar is saved afterwards.",
+            flush=True,
+        )
+        return None
+    health = ebay_storage_state_health(state_file)
+    try:
+        storage = ebay_context_storage_state(state_file)
+    except (
+        AttributeError,
+        OSError,
+        TypeError,
+        UnicodeError,
+        ValueError,
+    ):
+        print(
+            f"EBAY_PURCHASE_JAR_WARNING reason=unreadable path={state_file} "
+            "Sign in in the Chrome window; the jar is saved afterwards.",
+            flush=True,
+        )
+        return None
+    if health["healthy"]:
+        return storage
+    cookies = storage.get("cookies")
+    session_cookies = [
+        cookie
+        for cookie in (cookies if isinstance(cookies, list) else [])
+        if isinstance(cookie, dict)
+        and not is_ebay_waf_cookie(str(cookie.get("name") or ""))
+    ]
+    print(
+        f"EBAY_PURCHASE_JAR_WARNING reason={health.get('error') or 'unhealthy'} "
+        f"path={state_file} session_cookies={len(session_cookies)} "
+        "Opening Chrome for sign-in recovery.",
+        flush=True,
+    )
+    return {**storage, "cookies": session_cookies, "origins": []}
+
+
+def reveal_ebay_owner_window(context, page) -> dict[str, Any]:
+    """Move the owner's off-desktop Chrome window on-screen for sign-in.
+
+    Returns the window id and prior bounds for restore_ebay_owner_window.
+    """
+
+    session = context.new_cdp_session(page)
+    try:
+        window = session.send("Browser.getWindowForTarget")
+        window_id = window["windowId"]
+        previous = dict(window.get("bounds") or {})
+        if previous.get("windowState", "normal") != "normal":
+            session.send(
+                "Browser.setWindowBounds",
+                {"windowId": window_id, "bounds": {"windowState": "normal"}},
+            )
+        session.send(
+            "Browser.setWindowBounds",
+            {
+                "windowId": window_id,
+                "bounds": {"left": _SIGNIN_WINDOW_LEFT, "top": _SIGNIN_WINDOW_TOP},
+            },
+        )
+    finally:
+        session.detach()
+    page.bring_to_front()
+    print(
+        "EBAY_SIGNIN_WINDOW owner=revealed "
+        f"left={_SIGNIN_WINDOW_LEFT} top={_SIGNIN_WINDOW_TOP}",
+        flush=True,
+    )
+    return {"windowId": window_id, "bounds": previous}
+
+
+def restore_ebay_owner_window(context, page, revealed: dict[str, Any]) -> None:
+    """Park the owner window back where it was before sign-in."""
+
+    previous = revealed.get("bounds") or {}
+    state = previous.get("windowState", "normal")
+    bounds = (
+        {
+            key: previous[key]
+            for key in ("left", "top", "width", "height")
+            if key in previous
+        }
+        if state == "normal"
+        else {"windowState": state}
+    )
+    if not bounds:
+        return
+    session = context.new_cdp_session(page)
+    try:
+        session.send(
+            "Browser.setWindowBounds",
+            {"windowId": revealed["windowId"], "bounds": bounds},
+        )
+    finally:
+        session.detach()
 
 
 def wait_for_ebay_purchase_sign_in(
@@ -540,7 +656,7 @@ def fetch_ebay_purchases_headed(
     max_order_details: int = DEFAULT_EBAY_ORDER_DETAIL_CAP,
     signin_wait_seconds: int = DEFAULT_EBAY_SIGNIN_WAIT_SECONDS,
 ) -> EbayPurchaseIngestResult:
-    """Open the live eBay browser or healthy fallback and read purchases."""
+    """Open the live eBay owner (or an interactive jar fallback) and read purchases."""
 
     try:
         state_file = storage_state_path()
@@ -560,30 +676,7 @@ def fetch_ebay_purchases_headed(
             browser, context = connect_ebay_cdp_context(playwright, cdp_url)
             borrowed_browser = browser
         else:
-            if not state_file.is_file():
-                raise EbayOwnerError(
-                    "eBay storage-state jar missing at "
-                    f"{state_file}. Export it with "
-                    "scripts/export_ebay_storage_state.py first."
-                )
-            if not ebay_storage_state_health(state_file)["healthy"]:
-                raise EbayOwnerError(
-                    "eBay browser is unavailable: start ensure_ebay_owner.py "
-                    "or refresh the live local eBay session."
-                )
-            try:
-                storage = ebay_context_storage_state(state_file)
-            except (
-                AttributeError,
-                OSError,
-                TypeError,
-                UnicodeError,
-                ValueError,
-            ):
-                raise EbayOwnerError(
-                    "eBay browser is unavailable: start ensure_ebay_owner.py "
-                    "or refresh the live local eBay session."
-                ) from None
+            storage = ebay_purchase_fallback_storage_state(state_file)
             browser = playwright.chromium.launch(
                 channel="chrome",
                 headless=False,
@@ -597,11 +690,34 @@ def fetch_ebay_purchases_headed(
             page.goto(purchase_url, wait_until="domcontentloaded", timeout=120_000)
             page.wait_for_timeout(2_500)
             if ebay_url_needs_signin(page.url):
-                wait_for_ebay_purchase_sign_in(
-                    page,
-                    purchase_url=purchase_url,
-                    timeout_seconds=signin_wait_seconds,
-                )
+                revealed: dict[str, Any] | None = None
+                if borrowed_browser is not None:
+                    try:
+                        revealed = reveal_ebay_owner_window(context, page)
+                    except Exception as error:
+                        raise EbayOwnerError(
+                            "eBay needs sign-in but the owner Chrome window "
+                            "could not be brought on-screen. Restart it "
+                            "visibly with AUCTION_CHROME_VISIBLE=1 "
+                            ".venv/bin/python scripts/ensure_ebay_owner.py "
+                            "(after stopping the running owner), then run "
+                            "Import eBay again."
+                        ) from error
+                try:
+                    wait_for_ebay_purchase_sign_in(
+                        page,
+                        purchase_url=purchase_url,
+                        timeout_seconds=signin_wait_seconds,
+                    )
+                finally:
+                    if revealed is not None:
+                        try:
+                            restore_ebay_owner_window(context, page, revealed)
+                        except Exception:
+                            logger.warning(
+                                "Could not park the eBay owner window",
+                                exc_info=True,
+                            )
                 # Persist a fresh jar so the next run skips the wait.
                 try:
                     context.storage_state(path=str(state_file))

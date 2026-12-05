@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 from decimal import Decimal
 
 import pytest
@@ -122,16 +124,64 @@ def test_headed_purchase_ingest_prefers_live_ebay_cdp(
     assert browser.close_calls == 0
 
 
-def test_headed_purchase_ingest_normalizes_corrupt_jar(
-    monkeypatch,
-    tmp_path,
-) -> None:
-    state_file = tmp_path / "corrupt.json"
-    state_file.write_text("{not-json", encoding="utf-8")
-    playwright = object()
+class _FakeJarBrowser(_FakePurchaseBrowser):
+    def __init__(self, context: _FakePurchaseContext) -> None:
+        super().__init__()
+        self.context = context
+        self.storage_states: list[object] = []
+
+    def new_context(self, *, storage_state=None) -> _FakePurchaseContext:
+        self.storage_states.append(storage_state)
+        return self.context
+
+
+class _FakeJarChromium:
+    def __init__(self, browser: _FakeJarBrowser) -> None:
+        self.browser = browser
+        self.launches: list[dict[str, object]] = []
+
+    def launch(self, **options) -> _FakeJarBrowser:
+        self.launches.append(options)
+        return self.browser
+
+
+class _FakeJarPlaywright:
+    def __init__(self, chromium: _FakeJarChromium) -> None:
+        self.chromium = chromium
+
+
+def _write_jar(path, *, sensors: bool) -> None:
+    names = ["nonsession", "ebay"]
+    if sensors:
+        names += ["_abck", "ak_bmsc", "bm_sz", "bm_sv"]
+    path.write_text(
+        json.dumps(
+            {
+                "cookies": [
+                    {
+                        "name": name,
+                        "value": "v",
+                        "domain": ".ebay.com",
+                        "path": "/",
+                        "expires": 9_999_999_999,
+                    }
+                    for name in names
+                ],
+                "origins": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _run_jar_fallback(monkeypatch, state_file):
+    page = _FakePurchasePage()
+    context = _FakePurchaseContext(page)
+    browser = _FakeJarBrowser(context)
+    chromium = _FakeJarChromium(browser)
     monkeypatch.setattr(
         "auction_etl.services.purchase_ingest_ebay.sync_playwright",
-        lambda: _FakePlaywrightSession(playwright),
+        lambda: _FakePlaywrightSession(_FakeJarPlaywright(chromium)),
     )
     monkeypatch.setattr(
         "auction_etl.services.purchase_ingest_ebay.ebay_cdp_url",
@@ -141,16 +191,218 @@ def test_headed_purchase_ingest_normalizes_corrupt_jar(
         "auction_etl.services.purchase_ingest_ebay.storage_state_path",
         lambda: state_file,
     )
+    monkeypatch.setattr(
+        "auction_etl.services.purchase_ingest_ebay.parse_purchase_pages",
+        lambda pages: ParseResult(source="ebay", purchases=(), note=""),
+    )
+    result = fetch_ebay_purchases_headed(
+        state=PurchaseIngestState(),
+        max_pages=1,
+        fetch_order_details=False,
+    )
+    return result, chromium, browser, context
 
-    with pytest.raises(
-        EbayOwnerError,
-        match="eBay browser is unavailable: start ensure_ebay_owner.py",
-    ):
-        fetch_ebay_purchases_headed(
-            state=PurchaseIngestState(),
-            max_pages=1,
-            fetch_order_details=False,
-        )
+
+@pytest.mark.parametrize("jar_kind", ("missing", "corrupt"))
+def test_headed_purchase_ingest_opens_chrome_without_usable_jar(
+    monkeypatch,
+    tmp_path,
+    capsys,
+    jar_kind: str,
+) -> None:
+    state_file = tmp_path / "ebay-storage-state.json"
+    if jar_kind == "corrupt":
+        state_file.write_text("{not-json", encoding="utf-8")
+
+    result, chromium, browser, context = _run_jar_fallback(
+        monkeypatch,
+        state_file,
+    )
+
+    assert result.pages_fetched == 1
+    assert len(chromium.launches) == 1
+    assert chromium.launches[0]["headless"] is False
+    assert "--window-position=80,80" in chromium.launches[0]["args"]
+    assert browser.storage_states == [None]
+    assert context.close_calls == 1
+    assert browser.close_calls == 1
+    assert "EBAY_PURCHASE_JAR_WARNING" in capsys.readouterr().out
+
+
+def test_headed_purchase_ingest_keeps_session_cookies_from_stale_jar(
+    monkeypatch,
+    tmp_path,
+    capsys,
+) -> None:
+    state_file = tmp_path / "ebay-storage-state.json"
+    _write_jar(state_file, sensors=True)
+    os.utime(state_file, (1, 1))
+
+    _, _, browser, _ = _run_jar_fallback(monkeypatch, state_file)
+
+    (storage,) = browser.storage_states
+    assert {cookie["name"] for cookie in storage["cookies"]} == {
+        "nonsession",
+        "ebay",
+    }
+    assert "reason=stale" in capsys.readouterr().out
+
+
+def test_headed_purchase_ingest_uses_healthy_jar_as_is(
+    monkeypatch,
+    tmp_path,
+    capsys,
+) -> None:
+    state_file = tmp_path / "ebay-storage-state.json"
+    _write_jar(state_file, sensors=True)
+
+    _, _, browser, _ = _run_jar_fallback(monkeypatch, state_file)
+
+    (storage,) = browser.storage_states
+    assert "_abck" in {cookie["name"] for cookie in storage["cookies"]}
+    assert "EBAY_PURCHASE_JAR_WARNING" not in capsys.readouterr().out
+
+
+class _FakeCdpSession:
+    def __init__(self, calls: list[tuple[str, object]], *, fail: bool) -> None:
+        self._calls = calls
+        self._fail = fail
+
+    def send(self, method: str, params=None):
+        self._calls.append((method, params))
+        if self._fail:
+            raise RuntimeError("Browser domain unavailable")
+        if method == "Browser.getWindowForTarget":
+            return {
+                "windowId": 7,
+                "bounds": {
+                    "left": -2400,
+                    "top": -200,
+                    "width": 1200,
+                    "height": 900,
+                    "windowState": "normal",
+                },
+            }
+        return {}
+
+    def detach(self) -> None:
+        self._calls.append(("detach", None))
+
+
+class _FakeSignInOwnerPage(_FakePurchasePage):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fronted = 0
+
+    def goto(self, url: str, **kwargs):
+        del kwargs
+        self.url = "https://signin.ebay.com/ws/eBayISAPI.dll?SignIn"
+        return None
+
+    def bring_to_front(self) -> None:
+        self.fronted += 1
+
+
+class _FakeOwnerContext(_FakePurchaseContext):
+    def __init__(self, page, *, fail: bool = False) -> None:
+        super().__init__(page)
+        self.cdp_calls: list[tuple[str, object]] = []
+        self._fail = fail
+
+    def new_cdp_session(self, page) -> _FakeCdpSession:
+        assert page is self.page
+        return _FakeCdpSession(self.cdp_calls, fail=self._fail)
+
+    def storage_state(self, *, path: str) -> None:
+        del path
+
+
+def _run_cdp_signin(monkeypatch, tmp_path, context):
+    waits: list[list[str]] = []
+
+    def fake_wait(page, **kwargs):
+        del kwargs
+        waits.append([method for method, _ in context.cdp_calls])
+        page.url = "https://www.ebay.com/mye/myebay/purchase"
+        return True
+
+    monkeypatch.setattr(
+        "auction_etl.services.purchase_ingest_ebay.sync_playwright",
+        lambda: _FakePlaywrightSession(object()),
+    )
+    monkeypatch.setattr(
+        "auction_etl.services.purchase_ingest_ebay.ebay_cdp_url",
+        lambda: "http://127.0.0.1:9223",
+    )
+    monkeypatch.setattr(
+        "auction_etl.services.purchase_ingest_ebay.connect_ebay_cdp_context",
+        lambda playwright, endpoint_url: (_FakePurchaseBrowser(), context),
+    )
+    monkeypatch.setattr(
+        "auction_etl.services.purchase_ingest_ebay.storage_state_path",
+        lambda: tmp_path / "ebay-storage-state.json",
+    )
+    monkeypatch.setattr(
+        "auction_etl.services.purchase_ingest_ebay.wait_for_ebay_purchase_sign_in",
+        fake_wait,
+    )
+    monkeypatch.setattr(
+        "auction_etl.services.purchase_ingest_ebay.parse_purchase_pages",
+        lambda pages: ParseResult(source="ebay", purchases=(), note=""),
+    )
+    return waits, fetch_ebay_purchases_headed(
+        state=PurchaseIngestState(),
+        max_pages=1,
+        fetch_order_details=False,
+    )
+
+
+def test_cdp_purchase_signin_reveals_then_parks_owner_window(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    page = _FakeSignInOwnerPage()
+    context = _FakeOwnerContext(page)
+
+    waits, result = _run_cdp_signin(monkeypatch, tmp_path, context)
+
+    assert result.pages_fetched == 1
+    assert page.fronted == 1
+    assert waits == [
+        ["Browser.getWindowForTarget", "Browser.setWindowBounds", "detach"]
+    ]
+    bounds_calls = [
+        params
+        for method, params in context.cdp_calls
+        if method == "Browser.setWindowBounds"
+    ]
+    assert bounds_calls == [
+        {"windowId": 7, "bounds": {"left": 80, "top": 80}},
+        {
+            "windowId": 7,
+            "bounds": {
+                "left": -2400,
+                "top": -200,
+                "width": 1200,
+                "height": 900,
+            },
+        },
+    ]
+    assert context.close_calls == 0
+
+
+def test_cdp_purchase_signin_fails_fast_when_owner_window_hidden(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    page = _FakeSignInOwnerPage()
+    context = _FakeOwnerContext(page, fail=True)
+
+    with pytest.raises(EbayOwnerError, match="AUCTION_CHROME_VISIBLE=1"):
+        _run_cdp_signin(monkeypatch, tmp_path, context)
+
+    assert page.close_calls == 1
+    assert context.close_calls == 0
 
 
 def test_filter_dismissed_ebay_orders() -> None:
