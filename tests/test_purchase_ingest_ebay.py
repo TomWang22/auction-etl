@@ -7,7 +7,12 @@ from decimal import Decimal
 import pytest
 
 from auction_etl.browser.ebay_owner import EbayOwnerError
-from auction_etl.services.collection_import import ParseResult, ParsedPurchase
+from auction_etl.services.collection_import import (
+    ParseResult,
+    ParsedPurchase,
+    ebay_title_is_promo,
+    ebay_title_needs_history_fallback,
+)
 from auction_etl.services.purchase_ingest_ebay import (
     discover_ebay_order_detail_urls,
     ebay_purchase_chrome_args,
@@ -266,6 +271,22 @@ def test_ingest_ebay_purchase_pages_uses_parser(monkeypatch) -> None:
     assert "Shipping 2 USD" in (result.parsed.purchases[0].billing_note or "")
     assert "pages=1" in result.note
     assert "details=1" in result.note
+
+
+def test_ebay_title_helpers_flag_promo_and_garbled_titles() -> None:
+    promo = (
+        "Teresa Teng 邓丽君 Black Vinyl LP Record "
+        "10亿个掌声 Exclusive Limited Edition 12in Gift"
+    )
+    real = "Teresa Teng 鄧麗君 Polydor LP"
+
+    assert ebay_title_is_promo(promo) is True
+    assert ebay_title_is_promo(real) is False
+    assert ebay_title_is_promo(None) is False
+    assert ebay_title_needs_history_fallback(promo) is True
+    assert ebay_title_needs_history_fallback("") is True
+    assert ebay_title_needs_history_fallback("Ωж שׁ abc") is True
+    assert ebay_title_needs_history_fallback(real) is False
 
 
 def test_discover_ebay_order_detail_urls_from_history_markup() -> None:

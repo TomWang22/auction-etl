@@ -2565,6 +2565,70 @@ def _ebay_order_history_rows(plain: str) -> list[ParsedPurchase]:
     return rows
 
 
+# Sticky "More like this" / recommendation promo title.
+_EBAY_PROMO_TITLE = re.compile(
+    r"10亿个掌声|"
+    r"Exclusive Limited Edition\s+12in\s*Gift|"
+    r"Black Vinyl LP Record\s+10亿",
+    re.IGNORECASE,
+)
+
+
+def ebay_title_is_promo(title: str | None) -> bool:
+    """True for the sticky Black Vinyl 12in Gift recommendation title."""
+
+    return bool(_EBAY_PROMO_TITLE.search(str(title or "")))
+
+
+_EBAY_TITLE_WEIRD_SCRIPT = re.compile(
+    r"[\u0370-\u03FF\u0400-\u04FF\u0590-\u05FF\u0600-\u06FF"
+    r"\u0900-\u097F\u0E00-\u0E7F\uAC00-\uD7AF]"
+)
+
+
+def _ebay_title_script_buckets(text: str) -> set[str]:
+    buckets: set[str] = set()
+    for char in text:
+        code = ord(char)
+        if 0x0041 <= code <= 0x005A or 0x0061 <= code <= 0x007A:
+            buckets.add("latin")
+        elif 0x3040 <= code <= 0x30FF:
+            buckets.add("kana")
+        elif 0x4E00 <= code <= 0x9FFF:
+            buckets.add("cjk")
+        elif 0x0370 <= code <= 0x03FF:
+            buckets.add("greek")
+        elif 0x0400 <= code <= 0x04FF:
+            buckets.add("cyrillic")
+        elif 0x0590 <= code <= 0x05FF:
+            buckets.add("hebrew")
+        elif 0x0600 <= code <= 0x06FF:
+            buckets.add("arabic")
+        elif 0x0900 <= code <= 0x097F:
+            buckets.add("devanagari")
+        elif 0x0E00 <= code <= 0x0E7F:
+            buckets.add("thai")
+        elif 0xAC00 <= code <= 0xD7AF:
+            buckets.add("hangul")
+    return buckets
+
+
+def ebay_title_needs_history_fallback(title: str | None) -> bool:
+    """True when a detail-page title is promo, empty, OCR junk, or mojibake."""
+
+    text = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not text or ebay_title_is_promo(text) or listing_title_is_ocr_junk(text):
+        return True
+    weird = len(_EBAY_TITLE_WEIRD_SCRIPT.findall(text))
+    if weird >= 2 and len(text) < 48:
+        return True
+    # Short titles that mix many scripts are garble, not real listings.
+    if len(text) < 24 and len(_ebay_title_script_buckets(text)) >= 3:
+        return True
+    return False
+
+
+
 def _ebay_order_date(chunk: str) -> date | None:
     """The card's Order date / Time placed. Not Delivered on or Return window."""
 
