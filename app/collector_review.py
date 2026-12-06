@@ -2209,6 +2209,24 @@ def _remaining_unchecked_after_save(saved_identity: str) -> set[str]:
     return remaining
 
 
+def _discogs_defer_key(identity: str) -> str:
+    return f"_discogs_defer_until_interact:{clean_text(identity)}"
+
+
+def defer_discogs_until_interact(identity: str) -> None:
+    key = clean_text(identity)
+    if key:
+        st.session_state[_discogs_defer_key(key)] = True
+
+
+def discogs_deferred(identity: str) -> bool:
+    return bool(st.session_state.get(_discogs_defer_key(identity)))
+
+
+def clear_discogs_defer(identity: str) -> None:
+    st.session_state.pop(_discogs_defer_key(identity), None)
+
+
 def _advance_to_neighbor(
     identity: str,
     *,
@@ -2226,6 +2244,12 @@ def _advance_to_neighbor(
     _set_listing_identity(
         neighbor,
         synchronize_jump=True,
+    )
+    defer_discogs_until_interact(neighbor)
+    log_review_save_timing(
+        "discogs_autostart",
+        identity=neighbor,
+        deferred=True,
     )
     st.session_state["_focus_saved_listing_page"] = True
     _increment_table_selection_revision()
@@ -5666,6 +5690,20 @@ def render_identity_shortlist(
                     "Discogs did not finish this search. The sale is still here — search again."
                 )
             if st.button("Search this listing again", key=f"discogs-retry:{identity}"):
+                clear_discogs_defer(identity)
+                st.session_state.pop(search_key, None)
+                _clear_discogs_job(identity)
+                st.rerun()
+            return
+        if discogs_deferred(identity):
+            st.caption(
+                "Discogs search is waiting until you ask for this listing."
+            )
+            if st.button(
+                "Search this listing",
+                key=f"discogs-search-deferred:{identity}",
+            ):
+                clear_discogs_defer(identity)
                 st.session_state.pop(search_key, None)
                 _clear_discogs_job(identity)
                 st.rerun()
@@ -5693,6 +5731,7 @@ def render_identity_shortlist(
         else:
             st.caption("This listing has not been searched on Discogs yet.")
         if st.button("Search this listing", key=f"discogs-search:{identity}"):
+            clear_discogs_defer(identity)
             st.session_state.pop(search_key, None)
             _clear_discogs_job(identity)
             st.rerun()
@@ -5701,6 +5740,7 @@ def render_identity_shortlist(
     st.markdown("**Discogs candidates** — LP, EP / 7\", and CD are separate options. Match the listing photo.")
     if not agrees:
         if st.button("Search this listing", key=f"discogs-search-open:{identity}"):
+            clear_discogs_defer(identity)
             st.session_state[force_key] = True
             st.session_state.pop(f"_discogs_live:{identity}", None)
             _clear_discogs_job(identity)
@@ -5714,6 +5754,7 @@ def render_identity_shortlist(
             "None of the stored candidates is the album named in this title."
         )
         if st.button("Search this listing", key=f"discogs-search-filtered:{identity}"):
+            clear_discogs_defer(identity)
             st.session_state[force_key] = True
             st.session_state.pop(f"_discogs_live:{identity}", None)
             _clear_discogs_job(identity)

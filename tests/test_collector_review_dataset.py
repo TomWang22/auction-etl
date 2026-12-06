@@ -1709,6 +1709,33 @@ def test_gripsweat_loader_skips_warehouse_item_ids() -> None:
     assert "item_id in warehouse_ids" in source
 
 
+def test_post_save_hop_sets_discogs_defer_flag() -> None:
+    source = REVIEW.read_text(encoding="utf-8")
+    advance = source.split("def _advance_to_neighbor", 1)[1].split("\ndef ", 1)[0]
+    assert "defer_discogs_until_interact" in advance
+
+
+def test_shortlist_skips_ensure_job_while_deferred() -> None:
+    source = REVIEW.read_text(encoding="utf-8")
+    body = source.split("def render_identity_shortlist", 1)[1].split(
+        "\ndef ",
+        1,
+    )[0]
+    assert "discogs_deferred" in body
+    assert "_ensure_discogs_job" in body
+    auto = body.split("if not shortlist and st.session_state.get(search_key)", 1)[1]
+    assert auto.index("discogs_deferred") < auto.index("_ensure_discogs_job")
+
+
+def test_search_buttons_clear_discogs_defer() -> None:
+    source = REVIEW.read_text(encoding="utf-8")
+    body = source.split("def render_identity_shortlist", 1)[1].split(
+        "\ndef ",
+        1,
+    )[0]
+    assert body.count("clear_discogs_defer") >= 1
+
+
 def test_unchecked_review_identities_skips_checkmark_rows() -> None:
     from app.collector_review_support import (
         listing_identity,
