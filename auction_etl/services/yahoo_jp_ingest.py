@@ -165,6 +165,9 @@ def fetch_html(url: str, *, timeout: float = 45.0) -> str:
         raise YahooFetchError(f"HTTP {exc.code} for {url}") from exc
     except urllib.error.URLError as exc:
         raise YahooFetchError(f"URL error for {url}: {exc}") from exc
+    except TimeoutError as exc:
+        # ssl/socket timeouts are not always wrapped as URLError.
+        raise YahooFetchError(f"Timeout for {url}: {exc}") from exc
 
 
 def _parse_time(value: Any) -> datetime | None:
