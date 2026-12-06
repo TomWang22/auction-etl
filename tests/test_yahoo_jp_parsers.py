@@ -127,3 +127,37 @@ def test_auction_detail_tax_inclusive_vs_plain() -> None:
     assert taxed["final_price_jpy"] == 90910
     assert taxed["tax_amount_jpy"] == 9090
     assert taxed["price_includes_tax"] is True
+
+
+def test_auction_detail_exposes_unmasked_seller_name() -> None:
+    plain = parse_item_detail_html(
+        (AUCTION_FIXTURES / "detail_tax0.html").read_text(encoding="utf-8")
+    )
+    taxed = parse_item_detail_html(
+        (AUCTION_FIXTURES / "detail_tax1.html").read_text(encoding="utf-8")
+    )
+    assert plain is not None
+    assert taxed is not None
+    assert plain["seller_name"] == "songaira0824"
+    assert plain["seller_id"] == "5w2gpBLvJpxLfA1c42d3tDj8h9RrH"
+    assert taxed["seller_name"] == "オリエンタルムーン"
+    assert taxed["seller_id"] == "8w4a91uG6dekhsdHobjfKZTutwZQ6"
+
+
+def test_closedsearch_keeps_seller_id_and_ignores_masked_display_name() -> None:
+    from auction_etl.parsers.yahoo_auction import usable_yahoo_seller_name
+
+    html = (AUCTION_FIXTURES / "closedsearch_teresa_p1.html").read_text(
+        encoding="utf-8"
+    )
+    parsed = parse_closedsearch_html(html)
+    row = next(
+        item
+        for item in parsed["items"]
+        if item["listing_id"] == "p1252469501"
+    )
+    assert row["seller_id"] == "5w2gpBLvJpxLfA1c42d3tDj8h9RrH"
+    assert usable_yahoo_seller_name("********") is None
+    assert usable_yahoo_seller_name("con********") is None
+    assert usable_yahoo_seller_name("Face Records") == "Face Records"
+    assert usable_yahoo_seller_name("AHNaCdFP9B44ZqTxJhBV1LNoZfHux") is None

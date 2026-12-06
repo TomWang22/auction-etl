@@ -15,6 +15,26 @@ _NEXT_DATA_RE = re.compile(
 _AUCTION_ITEM_URL = "https://auctions.yahoo.co.jp/jp/auction/{auction_id}"
 _TAX_DIVISOR = Decimal("1.1")
 _TAX_RATE = Decimal("0.10")
+_OPAQUE_SELLER_ID_RE = re.compile(r"^[A-Za-z0-9]{16,}$")
+_MASKED_SELLER_RE = re.compile(r"^\*+$")
+
+
+def is_opaque_yahoo_seller_id(value: Any) -> bool:
+    """True when the token looks like Yahoo's auc user id, not a shop name."""
+    text = str(value or "").strip()
+    return bool(text) and _OPAQUE_SELLER_ID_RE.fullmatch(text) is not None
+
+
+def usable_yahoo_seller_name(value: Any) -> str | None:
+    """Return a display name when Yahoo did not mask or emit an opaque id."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if "*" in text or _MASKED_SELLER_RE.fullmatch(text):
+        return None
+    if is_opaque_yahoo_seller_id(text):
+        return None
+    return text
 
 
 def extract_next_data(html: str) -> dict[str, Any] | None:
@@ -158,6 +178,8 @@ def parse_closedsearch_card(item: dict[str, Any]) -> dict[str, Any] | None:
         return None
 
     seller = item.get("seller") if isinstance(item.get("seller"), dict) else {}
+    seller_id = str(seller.get("userId") or "").strip() or None
+    seller_name = usable_yahoo_seller_name(seller.get("displayName"))
 
     return {
         "marketplace": "yahoo_auction",
@@ -167,7 +189,8 @@ def parse_closedsearch_card(item: dict[str, Any]) -> dict[str, Any] | None:
         "closing_at": item.get("endTime"),
         "start_at": item.get("startTime"),
         "image_url": item.get("imageUrl"),
-        "seller_id": seller.get("userId"),
+        "seller_id": seller_id,
+        "seller_name": seller_name,
         "condition": item.get("itemCondition"),
         "is_fixed_price": bool(item.get("isFixedPrice")),
         "auction_url": _AUCTION_ITEM_URL.format(auction_id=auction_id),
@@ -251,6 +274,12 @@ def parse_item_detail_html(html: str) -> dict[str, Any] | None:
         includes = False
         rate = None
 
+    seller = detail.get("seller") if isinstance(detail.get("seller"), dict) else {}
+    seller_id = (
+        str(seller.get("aucUserId") or seller.get("userId") or "").strip() or None
+    )
+    seller_name = usable_yahoo_seller_name(seller.get("displayName"))
+
     return {
         "marketplace": "yahoo_auction",
         "listing_id": auction_id,
@@ -262,5 +291,7 @@ def parse_item_detail_html(html: str) -> dict[str, Any] | None:
         "tax_amount_jpy": tax_amount,
         "tax_rate": rate,
         "price_includes_tax": includes,
+        "seller_id": seller_id,
+        "seller_name": seller_name,
         "auction_url": _AUCTION_ITEM_URL.format(auction_id=auction_id),
     }

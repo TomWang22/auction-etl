@@ -12,7 +12,11 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
-from auction_etl.parsers.yahoo_auction import parse_closedsearch_html
+from auction_etl.parsers.yahoo_auction import (
+    parse_closedsearch_html,
+    parse_item_detail_html,
+    usable_yahoo_seller_name,
+)
 from auction_etl.parsers.yahoo_fleamarket import parse_sold_search_html
 from auction_etl.services.refresh_lookback import auction_ending_cutoff
 from auction_etl.services.artist_tracking import (
@@ -73,7 +77,17 @@ UPSERT = text(
     ON CONFLICT (marketplace, listing_id)
     DO UPDATE SET
         auction_url = EXCLUDED.auction_url,
-        seller = COALESCE(EXCLUDED.seller, warehouse.auction.seller),
+        seller = CASE
+          WHEN warehouse.auction.seller IS NOT NULL
+           AND BTRIM(warehouse.auction.seller) <> ''
+           AND EXCLUDED.seller ~ '^[A-Za-z0-9]{16,}$'
+           AND warehouse.auction.seller !~ '^[A-Za-z0-9]{16,}$'
+          THEN warehouse.auction.seller
+          ELSE COALESCE(
+            NULLIF(BTRIM(EXCLUDED.seller), ''),
+            warehouse.auction.seller
+          )
+        END,
         title = EXCLUDED.title,
         bid_count = COALESCE(EXCLUDED.bid_count, warehouse.auction.bid_count),
         start_price = COALESCE(EXCLUDED.start_price, warehouse.auction.start_price),
@@ -176,11 +190,14 @@ def row_params(item: dict[str, Any]) -> dict[str, Any]:
 
     closing = _parse_time(item.get("closing_at"))
     opening = _parse_time(item.get("start_at") or item.get("open_at"))
+    seller = usable_yahoo_seller_name(item.get("seller_name")) or (
+        str(item.get("seller_id") or "").strip() or None
+    )
     return {
         "marketplace": item["marketplace"],
         "listing_id": item["listing_id"],
         "auction_url": item.get("auction_url"),
-        "seller": item.get("seller_id"),
+        "seller": seller,
         "title": item.get("title"),
         "bid_count": item.get("bid_count"),
         "start_price": _money(item.get("start_price_jpy")),
@@ -206,6 +223,182 @@ def upsert_items(engine: Engine, items: list[dict[str, Any]]) -> int:
         for item in items:
             connection.execute(UPSERT, row_params(item))
     return len(items)
+
+
+BACKFILL_YAHOO_SELLERS_FROM_BUYEE_SQL = text(
+    """
+    UPDATE warehouse.auction AS yahoo
+    SET seller = BTRIM(buyee.seller)
+    FROM warehouse.auction AS buyee
+    WHERE yahoo.marketplace IN ('yahoo_auction', 'yahoo_fleamarket')
+      AND buyee.marketplace = 'buyee'
+      AND yahoo.listing_id = buyee.listing_id
+      AND yahoo.seller ~ '^[A-Za-z0-9]{16,}$'
+      AND BTRIM(COALESCE(buyee.seller, '')) <> ''
+      AND buyee.seller !~ '^[A-Za-z0-9]{16,}$'
+      AND position('*' in buyee.seller) = 0
+    """
+)
+
+
+def backfill_yahoo_sellers_from_buyee(engine: Engine) -> int:
+    """Replace opaque Yahoo seller ids with human Buyee seller names on overlap."""
+
+    with engine.begin() as connection:
+        result = connection.execute(BACKFILL_YAHOO_SELLERS_FROM_BUYEE_SQL)
+        return int(result.rowcount or 0)
+
+
+CLEAR_MASKED_YAHOO_SELLERS_SQL = text(
+    """
+    UPDATE warehouse.auction
+    SET seller = NULL
+    WHERE marketplace IN ('yahoo_auction', 'yahoo_fleamarket')
+      AND seller IS NOT NULL
+      AND position('*' in seller) > 0
+    """
+)
+
+UPDATE_YAHOO_SELLER_NAME_SQL = text(
+    """
+    UPDATE warehouse.auction
+    SET seller = :seller_name
+    WHERE marketplace = 'yahoo_auction'
+      AND listing_id = :listing_id
+      AND (
+        seller IS NULL
+        OR BTRIM(seller) = ''
+        OR seller ~ '^[A-Za-z0-9]{16,}$'
+        OR position('*' in seller) > 0
+      )
+    """
+)
+
+OPAQUE_YAHOO_AUCTION_SAMPLE_SQL = text(
+    """
+    SELECT DISTINCT ON (seller)
+        listing_id,
+        seller,
+        auction_url
+    FROM warehouse.auction
+    WHERE marketplace = 'yahoo_auction'
+      AND seller ~ '^[A-Za-z0-9]{16,}$'
+      AND listing_id IS NOT NULL
+      AND btrim(listing_id) <> ''
+    ORDER BY seller, ended_at DESC NULLS LAST
+    LIMIT :limit
+    """
+)
+
+PROPAGATE_YAHOO_SELLER_BY_ID_SQL = text(
+    """
+    UPDATE warehouse.auction AS target
+    SET seller = source.seller
+    FROM warehouse.auction AS source
+    WHERE target.marketplace = 'yahoo_auction'
+      AND source.marketplace = 'yahoo_auction'
+      AND target.listing_id <> source.listing_id
+      AND target.seller = :opaque_id
+      AND source.listing_id = :listing_id
+      AND source.seller !~ '^[A-Za-z0-9]{16,}$'
+      AND position('*' in source.seller) = 0
+      AND BTRIM(COALESCE(source.seller, '')) <> ''
+    """
+)
+
+
+def clear_masked_yahoo_sellers(engine: Engine) -> int:
+    """Drop seller values that still contain Yahoo/Buyee mask stars."""
+
+    with engine.begin() as connection:
+        result = connection.execute(CLEAR_MASKED_YAHOO_SELLERS_SQL)
+        return int(result.rowcount or 0)
+
+
+def apply_yahoo_auction_seller_name(
+    engine: Engine,
+    *,
+    listing_id: str,
+    seller_name: str,
+    opaque_id: str | None = None,
+) -> int:
+    """Write one recovered display name onto a listing and matching opaque ids."""
+
+    name = usable_yahoo_seller_name(seller_name)
+    if not name:
+        return 0
+    lid = str(listing_id or "").strip()
+    if not lid:
+        return 0
+    changed = 0
+    with engine.begin() as connection:
+        result = connection.execute(
+            UPDATE_YAHOO_SELLER_NAME_SQL,
+            {"listing_id": lid, "seller_name": name},
+        )
+        changed += int(result.rowcount or 0)
+        if opaque_id:
+            propagated = connection.execute(
+                PROPAGATE_YAHOO_SELLER_BY_ID_SQL,
+                {"listing_id": lid, "opaque_id": str(opaque_id).strip()},
+            )
+            changed += int(propagated.rowcount or 0)
+    return changed
+
+
+def enrich_opaque_yahoo_auction_sellers(
+    engine: Engine,
+    *,
+    limit: int = 40,
+    pause_s: float = 0.35,
+) -> dict[str, Any]:
+    """Fetch one detail page per opaque seller id and recover displayName."""
+
+    with engine.connect() as connection:
+        rows = connection.execute(
+            OPAQUE_YAHOO_AUCTION_SAMPLE_SQL,
+            {"limit": max(1, int(limit))},
+        ).mappings().all()
+
+    recovered = 0
+    fetched = 0
+    failed = 0
+    for row in rows:
+        listing_id = str(row["listing_id"] or "").strip()
+        opaque_id = str(row["seller"] or "").strip() or None
+        url = str(row["auction_url"] or "").strip() or (
+            f"https://auctions.yahoo.co.jp/jp/auction/{listing_id}"
+            if listing_id
+            else ""
+        )
+        if not listing_id or not url:
+            continue
+        try:
+            html = fetch_html(url)
+        except YahooFetchError:
+            failed += 1
+            continue
+        fetched += 1
+        detail = parse_item_detail_html(html)
+        name = usable_yahoo_seller_name(
+            (detail or {}).get("seller_name")
+        )
+        detail_id = str((detail or {}).get("seller_id") or "").strip() or opaque_id
+        if name:
+            recovered += apply_yahoo_auction_seller_name(
+                engine,
+                listing_id=listing_id,
+                seller_name=name,
+                opaque_id=detail_id,
+            )
+        if pause_s > 0:
+            time.sleep(pause_s)
+    return {
+        "sampled": len(rows),
+        "fetched": fetched,
+        "failed": failed,
+        "names_applied": recovered,
+    }
 
 
 def load_known_listings(
@@ -569,12 +762,16 @@ def ingest_yahoo_jp_for_queries(
             )
             if results[-1].get("rate_limited"):
                 break
+    cleared_masked = clear_masked_yahoo_sellers(engine)
+    seller_backfill = backfill_yahoo_sellers_from_buyee(engine)
     return {
         "queries": len(queries),
         "steps": results,
         "upserted": sum(int(step.get("upserted") or 0) for step in results),
         "new_count": sum(int(step.get("new_count") or 0) for step in results),
         "rate_limited": any(bool(step.get("rate_limited")) for step in results),
+        "seller_names_cleared_masked": cleared_masked,
+        "seller_names_backfilled": seller_backfill,
     }
 
 
@@ -676,6 +873,8 @@ def refresh_yahoo_marketplace_for_account(
             break
 
     state = "rate_limited" if rate_limited else "done"
+    cleared_masked = clear_masked_yahoo_sellers(engine)
+    seller_backfill = backfill_yahoo_sellers_from_buyee(engine)
     return {
         "marketplace": marketplace,
         "state": state,
@@ -699,4 +898,6 @@ def refresh_yahoo_marketplace_for_account(
             int(step.get("discovery_pages") or 0) for step in steps
         ),
         "rate_limited": rate_limited,
+        "seller_names_cleared_masked": cleared_masked,
+        "seller_names_backfilled": seller_backfill,
     }

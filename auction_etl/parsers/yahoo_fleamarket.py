@@ -6,6 +6,8 @@ import json
 import re
 from typing import Any
 
+from auction_etl.parsers.yahoo_auction import usable_yahoo_seller_name
+
 _NEXT_DATA_RE = re.compile(
     r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>',
     re.DOTALL,
@@ -53,6 +55,10 @@ def parse_sold_card(item: dict[str, Any]) -> dict[str, Any] | None:
         return None
 
     seller = item.get("seller") if isinstance(item.get("seller"), dict) else {}
+    seller_id = str(item.get("sellerId") or seller.get("id") or "").strip() or None
+    seller_name = usable_yahoo_seller_name(
+        item.get("storeName") or seller.get("storeName") or seller.get("displayName")
+    )
 
     sold = int(price)
     return {
@@ -71,7 +77,8 @@ def parse_sold_card(item: dict[str, Any]) -> dict[str, Any] | None:
         "closing_at": item.get("endTime"),
         "open_at": item.get("openTime"),
         "image_url": item.get("thumbnailImageUrl"),
-        "seller_id": item.get("sellerId") or seller.get("id"),
+        "seller_id": seller_id,
+        "seller_name": seller_name,
         "condition": item.get("condition"),
         "item_status": status,
         "auction_url": _ITEM_URL.format(item_id=item_id),
