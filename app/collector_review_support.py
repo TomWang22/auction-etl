@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import importlib
 import math
+import os
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -1046,6 +1047,26 @@ def _short_review_title(text: str, *, limit: int = 48) -> str:
     if len(text) <= limit:
         return text
     return f"{text[: max(0, limit - 1)]}…"
+
+
+def review_save_timing_enabled() -> bool:
+    """Opt-in RCA timing for Save → hop → Discogs (AUCTION_REVIEW_SAVE_TIMING=1)."""
+    return os.environ.get("AUCTION_REVIEW_SAVE_TIMING", "").strip() in {
+        "1",
+        "true",
+        "TRUE",
+        "yes",
+    }
+
+
+def log_review_save_timing(event: str, **fields: Any) -> None:
+    """Print one REVIEW_SAVE_TIMING line when timing is enabled."""
+    if not review_save_timing_enabled():
+        return
+    parts = [f"REVIEW_SAVE_TIMING event={event}"]
+    for key, value in fields.items():
+        parts.append(f"{key}={value}")
+    print(" ".join(parts), flush=True)
 
 
 def collector_save_subject(

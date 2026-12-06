@@ -47,6 +47,8 @@ import auction_etl.services.discogs_cover as _discogs_cover
 import auction_etl.reporting.main_review_integration as _main_review_integration
 import auction_etl.services.discogs_fill as _discogs_fill
 
+import app.navigation as _app_navigation
+
 reload_modules_if_changed(
     (
         _tracked_scope,
@@ -56,12 +58,14 @@ reload_modules_if_changed(
         _discogs_cover,
         _main_review_integration,
         _discogs_fill,
+        _app_navigation,
     ),
     cache_key="_auction_etl_review_reload",
 )
 
 from auction_etl.services.tracked_listing_scope import (
     enabled_tracked_artist_names,
+    filter_rows_to_tracked_artists,
     listing_belongs_to_tracked_artists,
 )
 
@@ -163,6 +167,7 @@ from app.collector_review_support import (
     chart_point_identity,
     marketplace_source_label,
     collector_save_subject,
+    log_review_save_timing,
     no_bid_auction_rows,
     omit_no_bid_auctions,
     pressing_menu_year,
@@ -234,7 +239,7 @@ from auction_etl.services.discogs_fill import (
     research_listing_identity,
 )
 from auction_etl.services.discogs_identity import map_release_payload
-from app.navigation import render_navigation
+render_navigation = _app_navigation.render_navigation
 
 
 def title_classification(
@@ -817,30 +822,8 @@ def load_records(account_id: str) -> pd.DataFrame:
         official_usd_index,
     )
 
-    # Item-page and Yahoo description reports. Cached with this function.
-    seller_reports = pd.read_sql(
-        text(
-            """
-            SELECT
-                marketplace,
-                listing_id,
-                description AS seller_report_text,
-                updated_at AS seller_report_updated_at
-            FROM warehouse.auction_detail
-            WHERE description IS NOT NULL
-              AND btrim(description) <> ''
-            """
-        ),
-        get_engine(),
-    )
-    if not seller_reports.empty and not combined.empty:
-        combined = combined.merge(
-            seller_reports,
-            on=["marketplace", "listing_id"],
-            how="left",
-        )
-    # Drop non-tracked rows before the heavy Python passes so pressing /
-    # prepare / media classification only touch the kept pile.
+    # Drop non-tracked rows before seller-report merge and the heavy Python
+    # passes so prepare / media classification only touch the kept pile.
     tracked_names = enabled_tracked_artist_names(
         get_engine(),
         account_id=account_id,
@@ -851,19 +834,59 @@ def load_records(account_id: str) -> pd.DataFrame:
             combined,
             ("effective_artist", "artist"),
         )
-        keep = [
-            listing_belongs_to_tracked_artists(
-                title=title,
-                artist=artist,
-                tracked_names=tracked_names,
-            )
-            for title, artist in zip(
-                title_series,
-                artist_series,
-                strict=True,
-            )
-        ]
+        keep = filter_rows_to_tracked_artists(
+            title_series.tolist(),
+            artist_series.tolist(),
+            tracked_names=tracked_names,
+        )
         combined = combined.loc[keep].reset_index(drop=True)
+
+    # Seller reports only for rows that survived the tracked filter.
+    if not combined.empty and {"marketplace", "listing_id"} <= set(
+        combined.columns
+    ):
+        marketplaces = sorted(
+            {
+                str(value).strip()
+                for value in combined["marketplace"].tolist()
+                if value is not None and str(value).strip()
+            }
+        )
+        listing_ids = sorted(
+            {
+                str(value).strip()
+                for value in combined["listing_id"].tolist()
+                if value is not None and str(value).strip()
+            }
+        )
+        if marketplaces and listing_ids:
+            seller_reports = pd.read_sql(
+                text(
+                    """
+                    SELECT
+                        marketplace,
+                        listing_id,
+                        description AS seller_report_text,
+                        updated_at AS seller_report_updated_at
+                    FROM warehouse.auction_detail
+                    WHERE description IS NOT NULL
+                      AND btrim(description) <> ''
+                      AND marketplace = ANY(:marketplaces)
+                      AND listing_id = ANY(:listing_ids)
+                    """
+                ),
+                get_engine(),
+                params={
+                    "marketplaces": marketplaces,
+                    "listing_ids": listing_ids,
+                },
+            )
+            if not seller_reports.empty:
+                combined = combined.merge(
+                    seller_reports,
+                    on=["marketplace", "listing_id"],
+                    how="left",
+                )
     records = prepare_records(
         apply_pressing_copy_facts(
             combined,

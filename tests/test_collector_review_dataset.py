@@ -1703,3 +1703,21 @@ def test_gripsweat_loader_skips_warehouse_item_ids() -> None:
     source = INTEGRATION.read_text(encoding="utf-8")
     assert "gripsweat_item_id" in source
     assert "item_id in warehouse_ids" in source
+
+
+def test_review_save_timing_logs_only_when_enabled(monkeypatch, capsys) -> None:
+    from app.collector_review_support import log_review_save_timing
+
+    monkeypatch.delenv("AUCTION_REVIEW_SAVE_TIMING", raising=False)
+    log_review_save_timing("save_db_ms", ms=12)
+    assert "REVIEW_SAVE_TIMING" not in capsys.readouterr().out
+
+    monkeypatch.setenv("AUCTION_REVIEW_SAVE_TIMING", "1")
+    log_review_save_timing("save_db_ms", ms=12, identity="yahoo:1")
+    out = capsys.readouterr().out
+    assert "REVIEW_SAVE_TIMING" in out
+    assert "save_db_ms" in out
+    assert "ms=12" in out
+
+    source = REVIEW.read_text(encoding="utf-8")
+    assert "log_review_save_timing" in source
