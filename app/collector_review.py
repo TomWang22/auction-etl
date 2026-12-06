@@ -5408,7 +5408,7 @@ def _ensure_discogs_job(
 
 @st.fragment(run_every="1s")
 def _poll_discogs_search(identity: str) -> None:
-    """Paint the search line, then refresh the page when Discogs returns."""
+    """Paint the search line; refresh the shortlist when Discogs returns."""
     state = _discogs_job_state(identity) or "running"
     if state == "running":
         st.caption("Searching Discogs for this sale…")
@@ -5421,13 +5421,18 @@ def _poll_discogs_search(identity: str) -> None:
     search_key = f"_discogs_live:{identity}"
     if state == "done":
         st.session_state[search_key] = "done"
-        invalidate_review_records()
+        log_review_save_timing(
+            "discogs_done",
+            identity=identity,
+            invalidated=False,
+        )
     elif state == "rate_limit":
         st.session_state[search_key] = "rate_limit"
     else:
         st.session_state[search_key] = "failed"
     _clear_discogs_job(identity)
-    st.rerun(scope="app")
+    # Do not clear load_records — same contract as Use this / save patches.
+    st.rerun(scope="fragment")
 
 
 _BOX_SET_MEDIA = {"CD_BOX_SET", "LP_BOX_SET", "CASSETTE_BOX_SET"}

@@ -1709,6 +1709,13 @@ def test_gripsweat_loader_skips_warehouse_item_ids() -> None:
     assert "item_id in warehouse_ids" in source
 
 
+def test_discogs_poll_done_does_not_invalidate_review_records() -> None:
+    source = REVIEW.read_text(encoding="utf-8")
+    body = source.split("def _poll_discogs_search", 1)[1].split("\ndef ", 1)[0]
+    assert "invalidate_review_records()" not in body
+    assert 'st.rerun(scope="fragment")' in body
+
+
 def test_post_save_hop_sets_discogs_defer_flag() -> None:
     source = REVIEW.read_text(encoding="utf-8")
     advance = source.split("def _advance_to_neighbor", 1)[1].split("\ndef ", 1)[0]
