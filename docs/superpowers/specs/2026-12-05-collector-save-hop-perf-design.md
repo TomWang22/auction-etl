@@ -223,3 +223,23 @@ poll done
 - PCA-3A/3B both required (user A+B); Layer 2 full rewrite explicitly deferred.
 - Hop “fully filled notes optional” is satisfied by “every save + non-✓ remaining,” not a new completeness gate.
 - Conflict check: live refresh may still invalidate — documented as intentional and separate from Discogs.
+
+## RCA close-out (2026-12-05 implementation)
+
+Code + regression evidence (AST/unit):
+
+- `_poll_discogs_search` no longer calls `invalidate_review_records()`; uses `st.rerun(scope="fragment")` and logs `discogs_done invalidated=False` when timing is on.
+- `_advance_to_neighbor` sets Discogs defer and logs `discogs_autostart deferred=True`.
+- Save path logs `save_db_ms` and `post_save_rerun` with remaining non-✓ count.
+- Seller clause covered by `tests/test_collector_save_subject.py`.
+- Non-✓ hop + defer + no-invalidate covered by `tests/test_collector_review_dataset.py`.
+
+Live Streamlit timing sample: capture with `AUCTION_REVIEW_SAVE_TIMING=1` on next Save in Review (see RUNBOOK). Expected lines after this PCA:
+
+```
+REVIEW_SAVE_TIMING event=save_db_ms ms=<small> identity=...
+REVIEW_SAVE_TIMING event=post_save_rerun identity=... moved=below|above remaining=<n>
+REVIEW_SAVE_TIMING event=discogs_autostart identity=<neighbor> deferred=True
+```
+
+No `discogs_done invalidated=True`. Operator Search may later emit `discogs_done invalidated=False`.

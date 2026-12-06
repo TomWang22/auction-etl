@@ -84,6 +84,7 @@ See also [`ENGINEERING.md`](ENGINEERING.md).
 ### eBay owner unavailable, stale, or challenged
 
 - **Cause:** The persistent headed Google Chrome CDP owner rooted at `profiles/chrome-cdp-facerecords` is absent, stale, signed out, or blocked by an Akamai challenge. The Playwright `storage_state` jar is secondary; repeatedly rotating it does not repair a challenged owned profile.
+- **Daily refresh:** `run_latest_auction_refresh.py` now runs `scripts/ensure_ebay_owner.py` before the tracked-artist crawl (same pattern as Buyee). A blank `about:blank` Chrome window after ensure is expected until crawl attaches. Refresh no longer shuts the eBay/Buyee owners down at the end — killing them forced a cold Playwright relaunch and re-blocked sold search.
 - **Owner-first recovery:** Ensure or reuse the background owner:
 
 ```bash
@@ -138,6 +139,13 @@ start a second owner against the same profile.
 - **Symptom:** During refresh, Chrome jumps to the front; sold cards / jackets flash; UI feels unusable.
 - **Cause:** Owners launch headed Chrome at `--window-position=80,80` (on-desktop). True headless is blocked by the sites.
 - **Fix:** Default off-desktop window placement; set `AUCTION_CHROME_VISIBLE=1` only when you need to watch the scrape. Never “fix” with `headless=True`.
+
+### eBay purchase Import stuck on passkey (2026-11-22)
+
+- **Symptom:** Headed **Import eBay** opens Chrome on `signin.ebay.com` with **Sign in with a passkey**; passkey never completes; import times out or the page closes.
+- **Cause:** Playwright’s Chrome does not share the collector’s passkey vault. An older wait loop also **re-navigated** to purchase history every few seconds, which cancelled passkey/password mid-entry. Default off-desktop window placement can hide the form.
+- **Fix (code):** Purchase ingest reuses the live persistent eBay CDP owner first. Its headed fallback launches on-screen (`--window-position=80,80`), disables WebAuthn, **does not reload** during the sign-in wait, and nudges **Need help → Use password instead**. Wait is up to ~10 minutes. After a successful fallback sign-in, the secondary storage-state jar is refreshed at `~/.auction-etl/private/ebay-storage-state.json`.
+- **Operator:** Prefer **password**, not passkey, in that Chrome window. If it still fails, sign in with password once, confirm `/mye/myebay/purchase` loads, then run **Import eBay** again.
 
 ### Refresh lock / another refresh already running
 
@@ -204,6 +212,9 @@ start a second owner against the same profile.
 | 3 | AgGrid remount every interaction | Stable key until data write |
 | 4 | Nested / reflexive `st.rerun()` | One rerun per intentional save |
 | 5 | Headed Chrome on primary desktop during scrape | Off-desktop Chrome; refresh outside UI process |
+| 6 | Post-save Discogs auto-search + `load_records` wipe | Defer Discogs until Search; Discogs done must not `invalidate_review_records` |
+
+- Post-save latency RCA: set `AUCTION_REVIEW_SAVE_TIMING=1` before starting Streamlit to print `REVIEW_SAVE_TIMING` lines (`save_db_ms`, `post_save_rerun`, `discogs_autostart`, `discogs_done`) on Save/Discogs.
 
 ---
 
@@ -241,15 +252,46 @@ If the Colima profile or `auction-etl-db-1` volume is gone, `./scripts/start-loc
 
 Successful marketplace refresh and new My collection shelf copies also trigger a best-effort backup (debounced); only the newest backup folder is kept.
 
-### My collection — headed Buyee packages
+### My collection — headed purchase fold-in (Design D)
 
-On **My collection → Bring in purchases**:
+On **My collection → Bring in purchases**, fold sources in this order (each **Sync purchases** after import, or one Sync at the end):
 
-1. Prefer **Import Buyee packages (headed)** (Buyee profile / CDP). It reads Package Information / Delivery, downloads `https://buyee.jp/mybaggages/pdfoutput/{K…}?lang=default` for shipped packages, and queues purchases for confirm.
-2. **Import eBay purchases (headed)** uses the live persistent CDP owner rooted at `profiles/chrome-cdp-facerecords` for `/mye/myebay/purchase`; the storage-state jar is secondary fallback state.
-3. Multi-item Buyee packages stay multiple shelf matches (existing bill rules).
-4. **Leave out** / **Leave out all pending** remove unrelated rows without writing the shelf.
-5. **Dismiss package** / **Dismiss eBay order** skip those ids on later headed runs (`~/.auction-etl/runtime/purchase-ingest/`).
-6. File/PDF drop remains the fallback.
+1. **Import eBay** (headed) — live persistent CDP owner → `/mye/myebay/purchase`; the storage-state jar is secondary fallback state. If eBay asks to sign in, use **password** (not passkey); see *eBay purchase Import stuck on passkey* above.
+2. **Import Buyee** (headed, CDP profile) — Delivery pages `?page=N`, package PDFs `https://buyee.jp/mybaggages/pdfoutput/{K…}?lang=default`.
+3. **Record City JP** — paste/OCR the three bulk invoices (typed/PDF); not image-matched to Discogs.
+4. **Sync purchases** — auto-shelves clear matches; leftovers stay in the confirm queue.
+5. **Leave out** / **Leave out all pending** — drop unrelated/junk rows (eBay UI chrome like “Listing is easy…”, “View seller’s other items”) without writing the shelf.
+6. **Dismiss package** / **Dismiss eBay order** — skip those ids on later headed runs (`~/.auction-etl/runtime/purchase-ingest/`).
+7. File/PDF drop remains the fallback.
+
+**Shelf count sanity:** one fold-in is **not** three full re-uploads. Count **eBay + Buyee + Record City** only for purchase-history fold-in. **Gripsweat “purchased” rows are not Gripsweat checkouts** — they are usually the same eBay listing tracked via the Gripsweat scrape (same day/title as an eBay order). eBay history can also shelve **both** an item id and an order-shaped id for one checkout (order total vs item price); dedupe before trusting the raw 100+ eBay row count. Export checklists live under `output/purchase-tallies/` (`UNIQUE-PURCHASES.json`, `*.tsv`). Regenerate with `.venv/bin/python scripts/export_purchase_tallies.py` — rows include **item + shipping + tax + fees** (My collection bill schema) and **USD** conversions. If the confirm queue shows eBay chrome titles (“Listing is easy…”), **Leave out** — do not Add. After Discogs **Fill same catalogs & titles**, leftovers (promo/ties, junk catalogs like `CBS/SONY`) stay for operator pick.
+
+### eBay purchase fold-in chrome / wrong titles & sellers (2026-11-22)
+
+Why the first eBay from-0 import looked broken (gift titles, empty/`protections` sellers, “Cancel editing note …”, inflated counts):
+
+- **Cancel editing note:** Order-detail SPA puts a UI affordance in front of the real listing title. Strip that prefix before shelving/tallies.
+- **“Black Vinyl … 12in Gift” phantoms:** History + detail pages embed a sticky **More like this** / recommendation promo (`10亿个掌声` / `12in Gift`). Old `_order_title` picked the longest CJK line, so dozens of real orders inherited that promo title. **Fix:** prefer Sold-by card title; drop promo titles; when merging history gaps, do not add a history twin for an order already covered by details.
+- **Seller `protections` / `99.4` / `with` / empty:** `_SELLER` matched app chrome (“Seller protections…”) and recommendation feedback lines (“Seller 99.4% positive”, “Seller with 100% positive feedback”) instead of **Sold by** / `Sold by\\nusername`. **Fix:** only trust Sold-by usernames; reject feedback/% chrome.
+- **Carousel inflation:** Order-detail HTML includes dozens of similar-item `/itm/` links. Parsing the whole page treated recommendations as extra purchases (200+ rows, mostly junk). **Fix:** trim detail pages at “Compare with similar items” / “Seller N% positive” before parse; prefer the order-detail parser for `Time placed` / `Item info` pages.
+- **Mojibake detail titles:** Some detail titles arrive as mixed-script garble; keep detail amounts/sellers but fall back to the history card title when the detail title looks corrupted.
+- **Operator:** Wipe eBay owned/bills for the account, re-run headed **Import eBay** (password path if jar expired), **Sync purchases**, then `scripts/export_purchase_tallies.py`. Expect gift/cancel/empty-seller counts of **0** in the export verdict.
+
+### Purchase tallies omit shipping/tax (use landed cost)
+
+- **Symptom:** `UNIQUE-PURCHASES.json` only showed `paid_amount` (item/hammer), so totals understated vs My collection.
+- **Fix:** Export joins `collection_bill_line` / `collection_bill` and writes `item_amount`, `shipping_amount`, `tax_amount`, `fee_amount`, `purchase_total`, plus `*_usd` (printed bill USD rate when present, else Frankfurter/ECB). `paid_amount` remains the item hammer for compatibility.
+
+### “line sum … does not match grand total” on eBay confirm queue
+
+- **Symptom:** Yellow warning `line sum 572.73 USD does not match grand total 51.81 USD` above a pile of junk titles (“Listing is easy…”, “Step completed…”, toys, order ids) while adding eBay purchases.
+- **Cause:** `lot_tally` is a **Buyee** package sanity check (sum of hammers + fees + intl + customs vs printed grand). The confirm UI ran it on **all** pending rows and compared that sum to the first eBay `package_total` it saw. Unrelated leftovers (carousel chrome / non-music) inflated the line sum. Buyee wording (“customs”, “10% consumption tax”) also showed on eBay by mistake.
+- **Fix:** Run lot captions/`lot_tally` only for Buyee, grouped by order. Treat “Listing is easy…”, “Step completed…”, bare order ids, OCR-garble titles, and obvious toys as left-out. **Leave out** any remaining junk; do not Add.
+
+### My collection shelf columns skewed (Tax under Intl, Landed under Fees)
+
+- **Symptom:** Cover/Artist/Record look fine, but money headers no longer match cells — eBay tax (~6.25%) sits under **Intl**, landed under **Fees**, paid-on under **Landed**. Cover thumbnails must stay.
+- **Cause:** `buyee_package_display_lines(..., package_shipping=, package_tax=)` ran for every marketplace. eBay order `shipping_total` / `tax_total` were labeled **International** / **Customs**, which opened Domestic/Intl columns on an eBay shelf and shifted Tax/Fees/Landed.
+- **Fix:** Only Buyee rows build Domestic/Intl/fee split lines. eBay/Discogs show Item / Shipping / Tax / Fees(—) / Landed. Fees stay Buyee-only (plan/service/clearance). Tax stays sales tax on eBay/Discogs or Buyee customs / 10% tax-inclusive hammer when present.
 
 Never point Vercel/Railway at `127.0.0.1:5544`.
