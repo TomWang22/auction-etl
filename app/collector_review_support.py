@@ -1081,12 +1081,21 @@ def collector_save_subject(
     album_title: Any = None,
     listing_id: Any = None,
     job_lot: bool = False,
+    seller: Any = None,
 ) -> str:
     """Human label for save toasts: platform + album + catalog/matrix or lot.
 
     Listing ids confuse operators. Prefer ``Buyee, 17 cassette lot`` or
     ``eBay, Teresa Teng - 女記者, 27AH 1112`` (album + matrix/catalog).
+    When known, append `` · sold by {seller}``.
     """
+
+    def _with_seller(label: str) -> str:
+        who = clean_text(seller)
+        if not who:
+            return label
+        return f"{label} · sold by {who}"
+
     source = marketplace_source_label(marketplace)
     media = clean_text(media_type)
     mix = {
@@ -1115,10 +1124,10 @@ def collector_save_subject(
             detail = " + ".join(bits) + " lot" if bits else "mixed lot"
             if total and not bits:
                 detail = f"{total}-piece mixed lot"
-            return f"{source}, {detail}"
+            return _with_seller(f"{source}, {detail}")
         if total:
-            return f"{source}, {total}-piece mixed lot"
-        return f"{source}, mixed lot"
+            return _with_seller(f"{source}, {total}-piece mixed lot")
+        return _with_seller(f"{source}, mixed lot")
     if lot:
         count = safe_int(disc_count) or 0
         kind = lot_format_name(media) or "piece"
@@ -1127,7 +1136,7 @@ def collector_save_subject(
         elif kind == "Magazine":
             unit = "magazine"
         elif kind == "Mixed":
-            return (
+            return _with_seller(
                 f"{source}, {count}-piece mixed lot"
                 if count
                 else f"{source}, mixed lot"
@@ -1137,8 +1146,8 @@ def collector_save_subject(
         else:
             unit = kind.lower() or "piece"
         if count:
-            return f"{source}, {count} {unit} lot"
-        return f"{source}, {unit} lot"
+            return _with_seller(f"{source}, {count} {unit} lot")
+        return _with_seller(f"{source}, {unit} lot")
     matrix_text = clean_text(matrix)
     catalog_text = clean_text(catalog)
     identity = matrix_text or catalog_text
@@ -1146,15 +1155,19 @@ def collector_save_subject(
     # when a matched album name is available (listing text is often Latin-heavy).
     album = clean_text(album_title) or clean_text(title)
     if identity and album:
-        return f"{source} ({_short_review_title(album)}), {identity}"
+        return _with_seller(
+            f"{source} ({_short_review_title(album)}), {identity}"
+        )
     if identity:
-        return f"{source}, {identity}"
+        return _with_seller(f"{source}, {identity}")
     if album:
-        return f"{source} ({_short_review_title(album, limit=64)})"
+        return _with_seller(
+            f"{source} ({_short_review_title(album, limit=64)})"
+        )
     listing = clean_text(listing_id)
     if listing:
-        return f"{source}, {listing}"
-    return source
+        return _with_seller(f"{source}, {listing}")
+    return _with_seller(source)
 
 
 def drop_overlapping_gripsweat_rows(

@@ -7299,6 +7299,7 @@ def _render_listing_editor_body(
         album_title=pressing_title,
         listing_id=listing_id,
         job_lot=lot_mode,
+        seller=selected.get("seller"),
     )
     remember_review_save_patch(
         identity,

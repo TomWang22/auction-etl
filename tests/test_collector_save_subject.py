@@ -77,6 +77,30 @@ def test_final_toast_is_platform_pressing_title_matrix() -> None:
     )
 
 
+def test_save_subject_includes_seller_when_present() -> None:
+    assert (
+        collector_save_subject(
+            marketplace="yahoo",
+            matrix="MR2267",
+            seller="face_records",
+            listing_id="x",
+        )
+        == "Yahoo Auctions, MR2267 · sold by face_records"
+    )
+
+
+def test_save_subject_omits_seller_when_blank() -> None:
+    assert (
+        collector_save_subject(
+            marketplace="yahoo",
+            matrix="MR2267",
+            seller="  ",
+            listing_id="x",
+        )
+        == "Yahoo Auctions, MR2267"
+    )
+
+
 def test_prefer_review_title_picks_latin_when_available() -> None:
     assert (
         prefer_review_title(
