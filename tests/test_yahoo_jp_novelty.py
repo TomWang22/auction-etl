@@ -72,5 +72,7 @@ def test_yahoo_upsert_does_not_overwrite_human_seller_with_opaque_id() -> None:
     source = INGEST_SOURCE.read_text(encoding="utf-8")
     assert "backfill_yahoo_sellers_from_buyee" in source
     assert "enrich_opaque_yahoo_auction_sellers" in source
+    assert "enrich_all_opaque_yahoo_auction_sellers" in source
     assert "clear_masked_yahoo_sellers" in source
     assert "position('*' in buyee.seller) = 0" in source
+    assert "seller_names_enriched" in source

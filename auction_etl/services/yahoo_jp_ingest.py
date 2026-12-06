@@ -398,6 +398,76 @@ def enrich_opaque_yahoo_auction_sellers(
         "fetched": fetched,
         "failed": failed,
         "names_applied": recovered,
+        "opaque_sellers_remaining": _count_opaque_yahoo_auction_sellers(engine),
+    }
+
+
+def _count_opaque_yahoo_auction_sellers(engine: Engine) -> int:
+    with engine.connect() as connection:
+        return int(
+            connection.execute(
+                text(
+                    """
+                    SELECT count(DISTINCT seller)
+                    FROM warehouse.auction
+                    WHERE marketplace = 'yahoo_auction'
+                      AND seller ~ '^[A-Za-z0-9]{16,}$'
+                    """
+                )
+            ).scalar_one()
+            or 0
+        )
+
+
+def enrich_all_opaque_yahoo_auction_sellers(
+    engine: Engine,
+    *,
+    batch_size: int = 80,
+    pause_s: float = 0.25,
+    max_sellers: int | None = None,
+) -> dict[str, Any]:
+    """Keep fetching detail pages until opaque Yahoo auction sellers are drained.
+
+    Closed-search never exposes displayName (usually ``********``). Human names
+    only appear on item detail. Round-one recovery looked incomplete because it
+    only sampled a small ``limit`` of distinct opaque ids — not because Face
+    Records was special in the parser.
+    """
+
+    started = _count_opaque_yahoo_auction_sellers(engine)
+    budget = started if max_sellers is None else max(0, int(max_sellers))
+    batches: list[dict[str, Any]] = []
+    fetched = 0
+    failed = 0
+    names_applied = 0
+    while budget > 0:
+        chunk = min(max(1, int(batch_size)), budget)
+        stats = enrich_opaque_yahoo_auction_sellers(
+            engine,
+            limit=chunk,
+            pause_s=pause_s,
+        )
+        batches.append(stats)
+        fetched += int(stats.get("fetched") or 0)
+        failed += int(stats.get("failed") or 0)
+        names_applied += int(stats.get("names_applied") or 0)
+        sampled = int(stats.get("sampled") or 0)
+        budget -= sampled
+        if sampled == 0:
+            break
+        remaining = int(stats.get("opaque_sellers_remaining") or 0)
+        if remaining <= 0:
+            break
+        # Avoid spinning when fetches fail and sellers stay opaque.
+        if int(stats.get("fetched") or 0) == 0:
+            break
+    return {
+        "opaque_sellers_started": started,
+        "opaque_sellers_remaining": _count_opaque_yahoo_auction_sellers(engine),
+        "batches": len(batches),
+        "fetched": fetched,
+        "failed": failed,
+        "names_applied": names_applied,
     }
 
 
@@ -764,6 +834,12 @@ def ingest_yahoo_jp_for_queries(
                 break
     cleared_masked = clear_masked_yahoo_sellers(engine)
     seller_backfill = backfill_yahoo_sellers_from_buyee(engine)
+    # Closed-search only stores opaque ids; recover names from detail pages.
+    seller_enrich = enrich_opaque_yahoo_auction_sellers(
+        engine,
+        limit=120,
+        pause_s=0.25,
+    )
     return {
         "queries": len(queries),
         "steps": results,
@@ -772,6 +848,7 @@ def ingest_yahoo_jp_for_queries(
         "rate_limited": any(bool(step.get("rate_limited")) for step in results),
         "seller_names_cleared_masked": cleared_masked,
         "seller_names_backfilled": seller_backfill,
+        "seller_names_enriched": seller_enrich,
     }
 
 
@@ -875,6 +952,15 @@ def refresh_yahoo_marketplace_for_account(
     state = "rate_limited" if rate_limited else "done"
     cleared_masked = clear_masked_yahoo_sellers(engine)
     seller_backfill = backfill_yahoo_sellers_from_buyee(engine)
+    seller_enrich = (
+        enrich_opaque_yahoo_auction_sellers(
+            engine,
+            limit=120,
+            pause_s=0.25,
+        )
+        if marketplace == "yahoo_auction"
+        else {"sampled": 0, "fetched": 0, "failed": 0, "names_applied": 0}
+    )
     return {
         "marketplace": marketplace,
         "state": state,
@@ -900,4 +986,5 @@ def refresh_yahoo_marketplace_for_account(
         "rate_limited": rate_limited,
         "seller_names_cleared_masked": cleared_masked,
         "seller_names_backfilled": seller_backfill,
+        "seller_names_enriched": seller_enrich,
     }
