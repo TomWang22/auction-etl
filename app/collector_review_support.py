@@ -564,6 +564,32 @@ def next_open_listing(
     return None
 
 
+def unchecked_review_identities(
+    pile: list[str],
+    frame: pd.DataFrame,
+) -> set[str]:
+    """Pile identities whose Status glyph is not ✓."""
+    wanted = {str(item) for item in pile}
+    if not wanted or frame is None or frame.empty:
+        return set()
+    if "marketplace" not in frame.columns or "listing_id" not in frame.columns:
+        return set()
+    glyph_col = (
+        "recent_change_display"
+        if "recent_change_display" in frame.columns
+        else None
+    )
+    open_ids: set[str] = set()
+    for _, row in frame.iterrows():
+        identity = listing_identity(row.get("marketplace"), row.get("listing_id"))
+        if identity not in wanted:
+            continue
+        glyph = clean_text(row.get(glyph_col)) if glyph_col else ""
+        if glyph != "✓":
+            open_ids.add(identity)
+    return open_ids
+
+
 def listing_stays_open(
     selected: str | None,
     *,

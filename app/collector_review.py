@@ -160,6 +160,7 @@ from app.collector_review_support import (
     listing_stays_open,
     neighbor_listing_identity,
     next_open_listing,
+    unchecked_review_identities,
     listing_option_label,
     auction_outcome_chart,
     format_chart_bucket,
@@ -2191,6 +2192,21 @@ def _set_listing_identity(
         st.session_state[
             PENDING_JUMP_LISTING_KEY
         ] = identity
+
+
+def _remaining_unchecked_after_save(saved_identity: str) -> set[str]:
+    """Pile identities still lacking ✓ after the just-saved row is patched."""
+    pile = [
+        str(item)
+        for item in st.session_state.get("_review_pile_identities") or []
+    ]
+    frame = st.session_state.get("_review_pile_progress_frame")
+    if frame is None:
+        return {item for item in pile if item != saved_identity}
+    patched = apply_review_save_patches(frame)
+    remaining = unchecked_review_identities(pile, patched)
+    remaining.discard(str(saved_identity))
+    return remaining
 
 
 def _advance_to_neighbor(
@@ -7260,12 +7276,18 @@ def _render_listing_editor_body(
             ),
     }
 
+    save_started = time.monotonic()
     changed_rows = save_collector_record(
         str(account_context.account_id),
         str(account_context.user_id),
         marketplace,
         listing_id,
         payload,
+    )
+    log_review_save_timing(
+        "save_db_ms",
+        ms=int((time.monotonic() - save_started) * 1000),
+        identity=identity,
     )
 
     if changed_rows != 1:
@@ -7339,7 +7361,8 @@ def _render_listing_editor_body(
             clean_text(manual_media_type),
             clean_text(manual_media_type) or "its format",
         )
-        moved = _advance_to_neighbor(identity)
+        remaining = _remaining_unchecked_after_save(identity)
+        moved = _advance_to_neighbor(identity, remaining=remaining)
         if not moved:
             _request_clear_listing_identity()
         notice = (
@@ -7353,6 +7376,12 @@ def _render_listing_editor_body(
         else:
             notice += " This pile is clear."
         set_notification(notice)
+        log_review_save_timing(
+            "post_save_rerun",
+            identity=identity,
+            moved=moved or "none",
+            remaining=len(remaining),
+        )
         # App rerun applies the Status glyph patch and opens the neighbor row.
         st.rerun(scope="app")
         return
@@ -7363,7 +7392,8 @@ def _render_listing_editor_body(
     st.session_state.pop(f"_finish_condition:{identity}", None)
     st.session_state.pop(f"_keep_open:{identity}", None)
 
-    moved = _advance_to_neighbor(identity)
+    remaining = _remaining_unchecked_after_save(identity)
+    moved = _advance_to_neighbor(identity, remaining=remaining)
 
     notice = f"Saved {subject}."
     if moved == "below":
@@ -7373,6 +7403,12 @@ def _render_listing_editor_body(
     else:
         notice += " The selected editor was refreshed."
     set_notification(notice)
+    log_review_save_timing(
+        "post_save_rerun",
+        identity=identity,
+        moved=moved or "none",
+        remaining=len(remaining),
+    )
 
     st.rerun(scope="app")
 
@@ -8078,6 +8114,16 @@ if (
         st.session_state["_focus_saved_listing_page"] = True
         _increment_table_selection_revision()
 st.session_state["_review_pile_identities"] = visible_identities
+progress_cols = [
+    column
+    for column in ("marketplace", "listing_id", "recent_change_display")
+    if column in filtered_records.columns
+]
+st.session_state["_review_pile_progress_frame"] = (
+    filtered_records.loc[:, progress_cols].copy()
+    if len(progress_cols) == 3
+    else None
+)
 
 if st.session_state.pop("_focus_saved_listing_page", False):
     focus_identity = _current_listing_identity()

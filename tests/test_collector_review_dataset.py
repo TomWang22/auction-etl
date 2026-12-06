@@ -1595,7 +1595,8 @@ def test_mark_matched_does_not_require_discogs() -> None:
     assert "mark_listing_matched" in after_mark.split("st.rerun()", 1)[0]
     mark_done = after_mark.split("if marked != 1:", 1)[1].split("return", 1)[1]
     mark_done = mark_done.split("st.rerun()", 1)[0]
-    assert "_advance_to_neighbor(identity)" in mark_done
+    assert "_advance_to_neighbor(identity" in mark_done
+    assert "remaining=" in mark_done
     assert 'pop(f"_keep_open:{identity}"' in mark_done
     assert "discogs_release" not in body
     assert "Mark matched" in source
@@ -1647,10 +1648,13 @@ def test_a_finished_pile_row_opens_the_listing_below() -> None:
     assert 'st.rerun(scope="app")' in editor
     assert "_collector_editor_fragment" not in source
     assert "_discogs_fill:" in source
-    assert "_advance_to_neighbor(identity)" in source.split(
+    save_tail = source.split(
         "changed_rows = save_collector_record",
         1,
     )[1]
+    assert "_advance_to_neighbor(identity" in save_tail
+    assert "remaining=" in save_tail
+    assert "_remaining_unchecked_after_save" in save_tail
     assert "Opened the listing below." in source
 
 
@@ -1703,6 +1707,40 @@ def test_gripsweat_loader_skips_warehouse_item_ids() -> None:
     source = INTEGRATION.read_text(encoding="utf-8")
     assert "gripsweat_item_id" in source
     assert "item_id in warehouse_ids" in source
+
+
+def test_unchecked_review_identities_skips_checkmark_rows() -> None:
+    from app.collector_review_support import (
+        listing_identity,
+        unchecked_review_identities,
+    )
+
+    frame = pd.DataFrame(
+        {
+            "marketplace": ["yahoo", "ebay", "buyee"],
+            "listing_id": ["1", "2", "3"],
+            "recent_change_display": ["✓", "", "✎"],
+        }
+    )
+    pile = [
+        listing_identity("yahoo", "1"),
+        listing_identity("ebay", "2"),
+        listing_identity("buyee", "3"),
+    ]
+    assert unchecked_review_identities(pile, frame) == {
+        listing_identity("ebay", "2"),
+        listing_identity("buyee", "3"),
+    }
+
+
+def test_save_hop_prefers_unchecked_neighbor_below() -> None:
+    from app.collector_review_support import next_open_listing
+
+    pile = ["a:1", "b:2", "c:3"]
+    remaining = {"b:2", "c:3"}
+    assert next_open_listing(pile, "a:1", remaining) == "b:2"
+    assert next_open_listing(pile, "c:3", {"a:1"}) == "a:1"
+    assert next_open_listing(pile, "b:2", set()) is None
 
 
 def test_review_save_timing_logs_only_when_enabled(monkeypatch, capsys) -> None:
