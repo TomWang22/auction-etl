@@ -632,8 +632,15 @@ def _enrich_yahoo_seller_rows(
             continue
         try:
             html = fetch_html(url)
+        except YahooRateLimited:
+            failed += 1
+            # Back off when Yahoo throttles; keep draining later sellers.
+            time.sleep(max(pause_s, 2.0) * 3)
+            continue
         except YahooFetchError:
             failed += 1
+            if pause_s > 0:
+                time.sleep(pause_s)
             continue
         fetched += 1
         detail = parse_detail(html)
