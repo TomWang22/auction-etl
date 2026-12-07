@@ -736,16 +736,29 @@ def load_records(account_id: str) -> pd.DataFrame:
         )
 
     joined_columns = []
+    # Review view already carries seller stats / duration metrics / many
+    # auto fields. Cold-load only the account-scoped edit columns.
+    skip_collector_join = {
+        "id",
+        "account_id",
+        "marketplace",
+        "listing_id",
+        # Bulk-refresh hash. About half a megabyte, never shown.
+        "source_fingerprint",
+        "seller_total_sales",
+        "seller_first_sale_at",
+        "seller_last_sale_at",
+        "seller_average_gross_price",
+        "repeat_seller",
+        "auction_duration_days",
+        "start_to_finish_multiplier",
+        "bids_per_day",
+    }
 
     for column_name in collector_columns:
-        if column_name in {
-            "id",
-            "account_id",
-            "marketplace",
-            "listing_id",
-            # Bulk-refresh hash. About half a megabyte, never shown.
-            "source_fingerprint",
-        }:
+        if column_name in skip_collector_join:
+            continue
+        if column_name.startswith("auto_"):
             continue
 
         joined_columns.append(
