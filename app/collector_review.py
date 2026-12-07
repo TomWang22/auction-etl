@@ -66,6 +66,7 @@ reload_modules_if_changed(
 from auction_etl.services.tracked_listing_scope import (
     enabled_tracked_artist_names,
     filter_rows_to_tracked_artists,
+    tracked_artist_sql_presence_clause,
     listing_belongs_to_tracked_artists,
 )
 
@@ -761,6 +762,14 @@ def load_records(account_id: str) -> pd.DataFrame:
             joined_columns
         )
 
+    tracked_names = enabled_tracked_artist_names(
+        get_engine(),
+        account_id=account_id,
+    )
+    tracked_sql, tracked_params = tracked_artist_sql_presence_clause(
+        tracked_names,
+    )
+
     query = text(
         f"""
         SELECT
@@ -778,11 +787,13 @@ def load_records(account_id: str) -> pd.DataFrame:
               AND visible.marketplace = r.marketplace
               AND visible.listing_id = r.listing_id
         )
+          AND {tracked_sql}
         """
     )
 
     parameters = {
         "account_id": account_id,
+        **tracked_params,
     }
 
     with get_engine().connect() as connection:
@@ -823,12 +834,7 @@ def load_records(account_id: str) -> pd.DataFrame:
         official_usd_index,
     )
 
-    # Drop non-tracked rows before seller-report merge and the heavy Python
-    # passes so prepare / media classification only touch the kept pile.
-    tracked_names = enabled_tracked_artist_names(
-        get_engine(),
-        account_id=account_id,
-    )
+    # SQL already coarse-filtered; Python refine removes family-name false hits.
     if tracked_names and not combined.empty:
         title_series = coalesce_series(combined, ("title",))
         artist_series = coalesce_series(
@@ -8280,18 +8286,25 @@ def render_recent_updates(dataframe: pd.DataFrame) -> None:
     )
 
 
-tabs = st.tabs(
-    (
-        "Listings",
-        "Recent",
-        "History",
-        "Pressing groups",
-        "Data status",
-        "Insights",
-    )
+REVIEW_TAB_OPTIONS = (
+    "Listings",
+    "Recent",
+    "History",
+    "Pressing groups",
+    "Data status",
+    "Insights",
+)
+REVIEW_TAB_KEY = "_review_main_tab"
+# Eager st.tabs run every body on cold load. One section at a time.
+active_review_tab = st.radio(
+    "Review section",
+    REVIEW_TAB_OPTIONS,
+    horizontal=True,
+    key=REVIEW_TAB_KEY,
+    label_visibility="collapsed",
 )
 
-with tabs[0]:
+if active_review_tab == "Listings":
     st.header(
         "Search results"
     )
@@ -8387,13 +8400,13 @@ with tabs[0]:
             ACCOUNT_CONTEXT,
         )
 
-with tabs[1]:
+elif active_review_tab == "Recent":
     render_recent_updates(filtered_records)
 
-with tabs[2]:
+elif active_review_tab == "History":
     render_auction_history(history_records)
 
-with tabs[3]:
+elif active_review_tab == "Pressing groups":
     st.header(
         "Equivalent pressing comparison"
     )
@@ -8407,7 +8420,7 @@ with tabs[3]:
         history_records,
     )
 
-with tabs[4]:
+elif active_review_tab == "Data status":
     st.header(
         "Data status"
     )
@@ -8416,9 +8429,8 @@ with tabs[4]:
         records
     )
 
-
-# collector-analytics-editor:start
-with tabs[5]:
+elif active_review_tab == "Insights":
+    # collector-analytics-editor:start
     st.header(
         "Collection insights"
     )
@@ -8441,4 +8453,4 @@ with tabs[5]:
             "to system administrators until its Phase D account-owned "
             "write path is migrated."
         )
-# collector-analytics-editor:end
+    # collector-analytics-editor:end

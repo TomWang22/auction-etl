@@ -158,6 +158,26 @@ def test_closedsearch_keeps_seller_id_and_ignores_masked_display_name() -> None:
     )
     assert row["seller_id"] == "5w2gpBLvJpxLfA1c42d3tDj8h9RrH"
     assert usable_yahoo_seller_name("********") is None
-    assert usable_yahoo_seller_name("con********") is None
+    assert usable_yahoo_seller_name("con********") == "con********"
+    assert usable_yahoo_seller_name("pei******* さん") == "pei*******"
     assert usable_yahoo_seller_name("Face Records") == "Face Records"
     assert usable_yahoo_seller_name("AHNaCdFP9B44ZqTxJhBV1LNoZfHux") is None
+    assert usable_yahoo_seller_name("p9783445") is None
+
+
+def test_fleamarket_detail_exposes_seller_nickname() -> None:
+    from auction_etl.parsers.yahoo_fleamarket import parse_item_detail_html as parse_flea
+
+    html = """
+    <html><body><script id="__NEXT_DATA__" type="application/json">
+    {"props":{"initialState":{"itemsState":{"items":{"item":{
+      "id":"z721477260","price":800,"status":"SOLD",
+      "seller":{"id":"p9783445","nickname":"ぱんだ"}
+    }}}}}}
+    </script></body></html>
+    """
+    parsed = parse_flea(html)
+    assert parsed is not None
+    assert parsed["listing_id"] == "z721477260"
+    assert parsed["seller_id"] == "p9783445"
+    assert parsed["seller_name"] == "ぱんだ"

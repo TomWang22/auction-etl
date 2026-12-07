@@ -68,18 +68,17 @@ def test_row_params_prefers_seller_name_over_opaque_id() -> None:
 def test_yahoo_upsert_does_not_overwrite_human_seller_with_opaque_id() -> None:
     sql = str(UPSERT)
     assert "EXCLUDED.seller ~ '^[A-Za-z0-9]{16,}$'" in sql
+    assert "EXCLUDED.seller ~ '^p[0-9]+$'" in sql
     assert "warehouse.auction.seller !~ '^[A-Za-z0-9]{16,}$'" in sql
     source = INGEST_SOURCE.read_text(encoding="utf-8")
     assert "backfill_yahoo_sellers_from_buyee" in source
     assert "enrich_opaque_yahoo_auction_sellers" in source
     assert "enrich_all_opaque_yahoo_auction_sellers" in source
+    assert "enrich_all_opaque_yahoo_fleamarket_sellers" in source
     assert "clear_masked_yahoo_sellers" in source
-    assert "position('*' in buyee.seller) = 0" in source
     assert "seller_names_enriched" in source
     assert "except TimeoutError" in source
-    assert "exclude_sellers" in source
     assert "attempted_sellers" in source
-    assert "_opaque_yahoo_auction_seller_rows" in source
     assert "_enrich_yahoo_seller_rows" in source
-    assert "_opaque_yahoo_auction_seller_rows" in source
-    assert "_enrich_yahoo_seller_rows" in source
+    assert "_opaque_yahoo_seller_rows" in source
+    assert "enrich_opaque_yahoo_sellers" in source

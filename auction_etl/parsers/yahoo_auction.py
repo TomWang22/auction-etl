@@ -16,21 +16,32 @@ _AUCTION_ITEM_URL = "https://auctions.yahoo.co.jp/jp/auction/{auction_id}"
 _TAX_DIVISOR = Decimal("1.1")
 _TAX_RATE = Decimal("0.10")
 _OPAQUE_SELLER_ID_RE = re.compile(r"^[A-Za-z0-9]{16,}$")
+_FLEA_SELLER_ID_RE = re.compile(r"^p\d+$", re.IGNORECASE)
 _MASKED_SELLER_RE = re.compile(r"^\*+$")
+_SELLER_SAN_SUFFIX_RE = re.compile(r"\s*さん\s*$")
 
 
 def is_opaque_yahoo_seller_id(value: Any) -> bool:
-    """True when the token looks like Yahoo's auc user id, not a shop name."""
+    """True when the token looks like Yahoo's auc/flea account id, not a name."""
     text = str(value or "").strip()
-    return bool(text) and _OPAQUE_SELLER_ID_RE.fullmatch(text) is not None
+    if not text:
+        return False
+    if _FLEA_SELLER_ID_RE.fullmatch(text):
+        return True
+    return _OPAQUE_SELLER_ID_RE.fullmatch(text) is not None
 
 
 def usable_yahoo_seller_name(value: Any) -> str | None:
-    """Return a display name when Yahoo did not mask or emit an opaque id."""
-    text = str(value or "").strip()
+    """Return Yahoo's seller username when present.
+
+    Fully masked ``********`` is useless. Partial masks like ``pei*******``
+    are still the username Yahoo shows and must be kept. Opaque auction ids
+    and フリマ ``p123`` seller ids are not names.
+    """
+    text = _SELLER_SAN_SUFFIX_RE.sub("", str(value or "").strip()).strip()
     if not text:
         return None
-    if "*" in text or _MASKED_SELLER_RE.fullmatch(text):
+    if _MASKED_SELLER_RE.fullmatch(text):
         return None
     if is_opaque_yahoo_seller_id(text):
         return None

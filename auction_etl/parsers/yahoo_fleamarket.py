@@ -163,6 +163,14 @@ def parse_item_detail_html(html: str) -> dict[str, Any] | None:
         return None
 
     sold = int(price)
+    seller = item.get("seller") if isinstance(item.get("seller"), dict) else {}
+    seller_id = str(seller.get("id") or item.get("sellerId") or "").strip() or None
+    seller_name = usable_yahoo_seller_name(
+        seller.get("nickname")
+        or seller.get("displayName")
+        or seller.get("storeName")
+        or item.get("storeName")
+    )
     return {
         "marketplace": "yahoo_fleamarket",
         "listing_id": item_id,
@@ -171,6 +179,8 @@ def parse_item_detail_html(html: str) -> dict[str, Any] | None:
         "final_price_jpy": sold,
         "tax_amount_jpy": None,
         "price_includes_tax": None,
+        "seller_id": seller_id,
+        "seller_name": seller_name,
         "item_status": item.get("status"),
         "auction_url": _ITEM_URL.format(item_id=item_id),
     }
