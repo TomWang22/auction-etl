@@ -77,3 +77,9 @@ def test_yahoo_upsert_does_not_overwrite_human_seller_with_opaque_id() -> None:
     assert "position('*' in buyee.seller) = 0" in source
     assert "seller_names_enriched" in source
     assert "except TimeoutError" in source
+    assert "exclude_sellers" in source
+    assert "attempted_sellers" in source
+    assert "_opaque_yahoo_auction_seller_rows" in source
+    assert "_enrich_yahoo_seller_rows" in source
+    assert "_opaque_yahoo_auction_seller_rows" in source
+    assert "_enrich_yahoo_seller_rows" in source

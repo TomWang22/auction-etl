@@ -354,21 +354,38 @@ def enrich_opaque_yahoo_auction_sellers(
     *,
     limit: int = 40,
     pause_s: float = 0.35,
+    exclude_sellers: set[str] | None = None,
 ) -> dict[str, Any]:
     """Fetch one detail page per opaque seller id and recover displayName."""
 
+    excluded = {str(item).strip() for item in (exclude_sellers or set()) if str(item).strip()}
+    # Over-fetch so already-attempted opaque ids do not starve new sellers.
+    pull = max(1, int(limit)) + len(excluded)
     with engine.connect() as connection:
-        rows = connection.execute(
+        candidates = connection.execute(
             OPAQUE_YAHOO_AUCTION_SAMPLE_SQL,
-            {"limit": max(1, int(limit))},
+            {"limit": pull},
         ).mappings().all()
+
+    rows = []
+    for row in candidates:
+        opaque_id = str(row["seller"] or "").strip()
+        if not opaque_id or opaque_id in excluded:
+            continue
+        rows.append(row)
+        if len(rows) >= max(1, int(limit)):
+            break
 
     recovered = 0
     fetched = 0
     failed = 0
+    no_name = 0
+    attempted: set[str] = set()
     for row in rows:
         listing_id = str(row["listing_id"] or "").strip()
         opaque_id = str(row["seller"] or "").strip() or None
+        if opaque_id:
+            attempted.add(opaque_id)
         url = str(row["auction_url"] or "").strip() or (
             f"https://auctions.yahoo.co.jp/jp/auction/{listing_id}"
             if listing_id
@@ -394,12 +411,16 @@ def enrich_opaque_yahoo_auction_sellers(
                 seller_name=name,
                 opaque_id=detail_id,
             )
+        else:
+            no_name += 1
         if pause_s > 0:
             time.sleep(pause_s)
     return {
         "sampled": len(rows),
         "fetched": fetched,
         "failed": failed,
+        "no_name": no_name,
+        "attempted_sellers": sorted(attempted),
         "names_applied": recovered,
         "opaque_sellers_remaining": _count_opaque_yahoo_auction_sellers(engine),
     }
@@ -422,6 +443,33 @@ def _count_opaque_yahoo_auction_sellers(engine: Engine) -> int:
         )
 
 
+def _opaque_yahoo_auction_seller_rows(
+    engine: Engine,
+    *,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """One newest listing row per still-opaque Yahoo auction seller id."""
+
+    sql = """
+        SELECT DISTINCT ON (seller)
+            listing_id,
+            seller,
+            auction_url
+        FROM warehouse.auction
+        WHERE marketplace = 'yahoo_auction'
+          AND seller ~ '^[A-Za-z0-9]{16,}$'
+          AND listing_id IS NOT NULL
+          AND btrim(listing_id) <> ''
+        ORDER BY seller, ended_at DESC NULLS LAST
+    """
+    params: dict[str, Any] = {}
+    if limit is not None:
+        sql += "\nLIMIT :limit"
+        params["limit"] = max(1, int(limit))
+    with engine.connect() as connection:
+        return list(connection.execute(text(sql), params).mappings().all())
+
+
 def enrich_all_opaque_yahoo_auction_sellers(
     engine: Engine,
     *,
@@ -429,48 +477,99 @@ def enrich_all_opaque_yahoo_auction_sellers(
     pause_s: float = 0.25,
     max_sellers: int | None = None,
 ) -> dict[str, Any]:
-    """Keep fetching detail pages until opaque Yahoo auction sellers are drained.
+    """Fetch each opaque Yahoo seller once until the queue is drained.
 
     Closed-search never exposes displayName (usually ``********``). Human names
-    only appear on item detail. Round-one recovery looked incomplete because it
-    only sampled a small ``limit`` of distinct opaque ids — not because Face
-    Records was special in the parser.
+    only appear on item detail. Earlier drains looked stuck because failed
+    sellers were re-sampled and starved untried ids.
     """
 
-    started = _count_opaque_yahoo_auction_sellers(engine)
-    budget = started if max_sellers is None else max(0, int(max_sellers))
-    batches: list[dict[str, Any]] = []
+    rows = _opaque_yahoo_auction_seller_rows(engine)
+    if max_sellers is not None:
+        rows = rows[: max(0, int(max_sellers))]
+    started = len(rows)
     fetched = 0
     failed = 0
+    no_name = 0
     names_applied = 0
-    while budget > 0:
-        chunk = min(max(1, int(batch_size)), budget)
-        stats = enrich_opaque_yahoo_auction_sellers(
+    attempted: set[str] = set()
+    chunk = max(1, int(batch_size))
+    for offset in range(0, started, chunk):
+        batch = rows[offset : offset + chunk]
+        stats = _enrich_yahoo_seller_rows(
             engine,
-            limit=chunk,
+            batch,
             pause_s=pause_s,
         )
-        batches.append(stats)
         fetched += int(stats.get("fetched") or 0)
         failed += int(stats.get("failed") or 0)
+        no_name += int(stats.get("no_name") or 0)
         names_applied += int(stats.get("names_applied") or 0)
-        sampled = int(stats.get("sampled") or 0)
-        budget -= sampled
-        if sampled == 0:
-            break
-        remaining = int(stats.get("opaque_sellers_remaining") or 0)
-        if remaining <= 0:
-            break
-        # Avoid spinning when fetches fail and sellers stay opaque.
-        if int(stats.get("fetched") or 0) == 0:
-            break
+        attempted.update(stats.get("attempted_sellers") or [])
     return {
         "opaque_sellers_started": started,
         "opaque_sellers_remaining": _count_opaque_yahoo_auction_sellers(engine),
-        "batches": len(batches),
+        "batches": (started + chunk - 1) // chunk if started else 0,
         "fetched": fetched,
         "failed": failed,
+        "no_name": no_name,
+        "unique_sellers_attempted": len(attempted),
         "names_applied": names_applied,
+    }
+
+
+def _enrich_yahoo_seller_rows(
+    engine: Engine,
+    rows: list[Any],
+    *,
+    pause_s: float,
+) -> dict[str, Any]:
+    """Apply detail displayName recovery to an explicit seller-row list."""
+
+    recovered = 0
+    fetched = 0
+    failed = 0
+    no_name = 0
+    attempted: set[str] = set()
+    for row in rows:
+        listing_id = str(row["listing_id"] or "").strip()
+        opaque_id = str(row["seller"] or "").strip() or None
+        if opaque_id:
+            attempted.add(opaque_id)
+        url = str(row["auction_url"] or "").strip() or (
+            f"https://auctions.yahoo.co.jp/jp/auction/{listing_id}"
+            if listing_id
+            else ""
+        )
+        if not listing_id or not url:
+            continue
+        try:
+            html = fetch_html(url)
+        except YahooFetchError:
+            failed += 1
+            continue
+        fetched += 1
+        detail = parse_item_detail_html(html)
+        name = usable_yahoo_seller_name((detail or {}).get("seller_name"))
+        detail_id = str((detail or {}).get("seller_id") or "").strip() or opaque_id
+        if name:
+            recovered += apply_yahoo_auction_seller_name(
+                engine,
+                listing_id=listing_id,
+                seller_name=name,
+                opaque_id=detail_id,
+            )
+        else:
+            no_name += 1
+        if pause_s > 0:
+            time.sleep(pause_s)
+    return {
+        "sampled": len(rows),
+        "fetched": fetched,
+        "failed": failed,
+        "no_name": no_name,
+        "attempted_sellers": sorted(attempted),
+        "names_applied": recovered,
     }
 
 
