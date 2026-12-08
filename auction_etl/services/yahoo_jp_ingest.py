@@ -671,6 +671,14 @@ def _enrich_yahoo_seller_rows(
                 flush=True,
             )
             _progress()
+            if consecutive_rate_limits >= 8:
+                print(
+                    f"yahoo_seller_enrich {marketplace}: "
+                    "stopping early after repeated 429/503; "
+                    "resume later for remaining opaque sellers",
+                    flush=True,
+                )
+                break
             time.sleep(sleep_s)
             continue
         except YahooFetchError:
