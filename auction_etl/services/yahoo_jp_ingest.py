@@ -625,7 +625,20 @@ def _enrich_yahoo_seller_rows(
     fetched = 0
     failed = 0
     no_name = 0
+    consecutive_rate_limits = 0
     attempted: set[str] = set()
+
+    def _progress() -> None:
+        done = fetched + failed
+        if done and done % 25 == 0:
+            print(
+                f"yahoo_seller_enrich {marketplace}: "
+                f"done={done}/{len(rows)} "
+                f"fetched={fetched} failed={failed} "
+                f"names={recovered}",
+                flush=True,
+            )
+
     for row in rows:
         listing_id = str(row["listing_id"] or "").strip()
         opaque_id = str(row["seller"] or "").strip() or None
@@ -645,14 +658,29 @@ def _enrich_yahoo_seller_rows(
             html = fetch_html(url, timeout=20.0)
         except YahooRateLimited:
             failed += 1
-            # Back off when Yahoo throttles; keep draining later sellers.
-            time.sleep(max(pause_s, 2.0) * 3)
+            consecutive_rate_limits += 1
+            # Exponential backoff up to two minutes while Yahoo throttles.
+            sleep_s = min(
+                120.0,
+                max(pause_s, 5.0) * (2 ** min(consecutive_rate_limits, 4)),
+            )
+            print(
+                f"yahoo_seller_enrich {marketplace}: rate-limited "
+                f"sleep={sleep_s:.0f}s "
+                f"done={fetched + failed}/{len(rows)}",
+                flush=True,
+            )
+            _progress()
+            time.sleep(sleep_s)
             continue
         except YahooFetchError:
             failed += 1
+            consecutive_rate_limits = 0
+            _progress()
             if pause_s > 0:
                 time.sleep(pause_s)
             continue
+        consecutive_rate_limits = 0
         fetched += 1
         detail = parse_detail(html)
         name = usable_yahoo_seller_name((detail or {}).get("seller_name"))
@@ -667,16 +695,9 @@ def _enrich_yahoo_seller_rows(
             )
         else:
             no_name += 1
+        _progress()
         if pause_s > 0:
             time.sleep(pause_s)
-        if (fetched + failed) % 25 == 0:
-            print(
-                f"yahoo_seller_enrich {marketplace}: "
-                f"done={fetched + failed}/{len(rows)} "
-                f"fetched={fetched} failed={failed} "
-                f"names={recovered}",
-                flush=True,
-            )
     return {
         "sampled": len(rows),
         "fetched": fetched,
