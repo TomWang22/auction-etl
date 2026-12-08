@@ -541,6 +541,8 @@ def enrich_all_opaque_yahoo_sellers(
     no_name = 0
     names_applied = 0
     attempted: set[str] = set()
+    stopped_early = False
+    batches_run = 0
     chunk = max(1, int(batch_size))
     for offset in range(0, started, chunk):
         batch = rows[offset : offset + chunk]
@@ -550,11 +552,15 @@ def enrich_all_opaque_yahoo_sellers(
             marketplace=marketplace,
             pause_s=pause_s,
         )
+        batches_run += 1
         fetched += int(stats.get("fetched") or 0)
         failed += int(stats.get("failed") or 0)
         no_name += int(stats.get("no_name") or 0)
         names_applied += int(stats.get("names_applied") or 0)
         attempted.update(stats.get("attempted_sellers") or [])
+        if stats.get("stopped_early"):
+            stopped_early = True
+            break
     return {
         "marketplace": marketplace,
         "opaque_sellers_started": started,
@@ -562,12 +568,13 @@ def enrich_all_opaque_yahoo_sellers(
             engine,
             marketplace,
         ),
-        "batches": (started + chunk - 1) // chunk if started else 0,
+        "batches": batches_run,
         "fetched": fetched,
         "failed": failed,
         "no_name": no_name,
         "unique_sellers_attempted": len(attempted),
         "names_applied": names_applied,
+        "stopped_early": stopped_early,
     }
 
 
@@ -626,6 +633,7 @@ def _enrich_yahoo_seller_rows(
     failed = 0
     no_name = 0
     consecutive_rate_limits = 0
+    stopped_early = False
     attempted: set[str] = set()
 
     def _progress() -> None:
@@ -678,6 +686,7 @@ def _enrich_yahoo_seller_rows(
                     "resume later for remaining opaque sellers",
                     flush=True,
                 )
+                stopped_early = True
                 break
             time.sleep(sleep_s)
             continue
@@ -713,6 +722,7 @@ def _enrich_yahoo_seller_rows(
         "no_name": no_name,
         "attempted_sellers": sorted(attempted),
         "names_applied": recovered,
+        "stopped_early": stopped_early,
     }
 
 

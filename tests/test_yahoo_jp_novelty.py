@@ -79,6 +79,7 @@ def test_yahoo_upsert_does_not_overwrite_human_seller_with_opaque_id() -> None:
     assert "seller_names_enriched" in source
     assert "requests.get" in source
     assert "YahooRateLimited" in source
+    assert "stopped_early" in source
     assert "attempted_sellers" in source
     assert "_enrich_yahoo_seller_rows" in source
     assert "_opaque_yahoo_seller_rows" in source
