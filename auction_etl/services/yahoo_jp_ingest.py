@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import time
-import urllib.error
-import urllib.request
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
+import requests
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
@@ -159,23 +158,33 @@ class YahooFetchError(RuntimeError):
 
 
 def fetch_html(url: str, *, timeout: float = 45.0) -> str:
-    """GET one Yahoo search page over HTTPS."""
+    """GET one Yahoo search/detail page over HTTPS.
 
-    request = urllib.request.Request(url, headers={"User-Agent": UA})
+    Uses connect+read timeouts so CLOSE_WAIT hangs cannot stall seller
+    enrich drains the way bare ``urllib`` sometimes does on macOS.
+    """
+
+    connect_timeout = min(10.0, float(timeout))
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        if exc.code in {429, 503}:
-            raise YahooRateLimited(
-                f"HTTP {exc.code} for {url}"
-            ) from exc
-        raise YahooFetchError(f"HTTP {exc.code} for {url}") from exc
-    except urllib.error.URLError as exc:
-        raise YahooFetchError(f"URL error for {url}: {exc}") from exc
-    except TimeoutError as exc:
-        # ssl/socket timeouts are not always wrapped as URLError.
+        response = requests.get(
+            url,
+            headers={"User-Agent": UA},
+            timeout=(connect_timeout, float(timeout)),
+        )
+    except requests.Timeout as exc:
         raise YahooFetchError(f"Timeout for {url}: {exc}") from exc
+    except requests.RequestException as exc:
+        raise YahooFetchError(f"URL error for {url}: {exc}") from exc
+
+    if response.status_code in {429, 503}:
+        raise YahooRateLimited(
+            f"HTTP {response.status_code} for {url}"
+        )
+    if response.status_code >= 400:
+        raise YahooFetchError(
+            f"HTTP {response.status_code} for {url}"
+        )
+    return response.text
 
 
 def _parse_time(value: Any) -> datetime | None:
@@ -631,7 +640,9 @@ def _enrich_yahoo_seller_rows(
         if not listing_id or not url:
             continue
         try:
-            html = fetch_html(url)
+            # Detail enrich should fail fast; search ingest keeps the
+            # longer default timeout.
+            html = fetch_html(url, timeout=20.0)
         except YahooRateLimited:
             failed += 1
             # Back off when Yahoo throttles; keep draining later sellers.
@@ -658,6 +669,14 @@ def _enrich_yahoo_seller_rows(
             no_name += 1
         if pause_s > 0:
             time.sleep(pause_s)
+        if (fetched + failed) % 25 == 0:
+            print(
+                f"yahoo_seller_enrich {marketplace}: "
+                f"done={fetched + failed}/{len(rows)} "
+                f"fetched={fetched} failed={failed} "
+                f"names={recovered}",
+                flush=True,
+            )
     return {
         "sampled": len(rows),
         "fetched": fetched,
