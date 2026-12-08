@@ -164,12 +164,14 @@ def fetch_html(url: str, *, timeout: float = 45.0) -> str:
     enrich drains the way bare ``urllib`` sometimes does on macOS.
     """
 
-    connect_timeout = min(10.0, float(timeout))
+    connect_timeout = min(5.0, float(timeout))
+    read_timeout = float(timeout)
     try:
         response = requests.get(
             url,
             headers={"User-Agent": UA},
-            timeout=(connect_timeout, float(timeout)),
+            timeout=(connect_timeout, read_timeout),
+            allow_redirects=True,
         )
     except requests.Timeout as exc:
         raise YahooFetchError(f"Timeout for {url}: {exc}") from exc
@@ -638,7 +640,7 @@ def _enrich_yahoo_seller_rows(
 
     def _progress() -> None:
         done = fetched + failed
-        if done and done % 25 == 0:
+        if done and done % 10 == 0:
             print(
                 f"yahoo_seller_enrich {marketplace}: "
                 f"done={done}/{len(rows)} "
@@ -663,7 +665,7 @@ def _enrich_yahoo_seller_rows(
         try:
             # Detail enrich should fail fast; search ingest keeps the
             # longer default timeout.
-            html = fetch_html(url, timeout=20.0)
+            html = fetch_html(url, timeout=12.0)
         except YahooRateLimited:
             failed += 1
             consecutive_rate_limits += 1
