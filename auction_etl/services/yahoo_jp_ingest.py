@@ -266,12 +266,41 @@ BACKFILL_YAHOO_SELLERS_FROM_BUYEE_SQL = text(
     """
 )
 
+BACKFILL_BUYEE_SELLERS_FROM_YAHOO_SQL = text(
+    """
+    UPDATE warehouse.auction AS buyee
+    SET seller = BTRIM(yahoo.seller)
+    FROM warehouse.auction AS yahoo
+    WHERE buyee.marketplace = 'buyee'
+      AND yahoo.marketplace IN ('yahoo_auction', 'yahoo_fleamarket')
+      AND buyee.listing_id = yahoo.listing_id
+      AND (
+        buyee.seller IS NULL
+        OR BTRIM(buyee.seller) = ''
+        OR buyee.seller ~ '^[A-Za-z0-9]{16,}$'
+        OR buyee.seller ~ '^p[0-9]+$'
+      )
+      AND BTRIM(COALESCE(yahoo.seller, '')) <> ''
+      AND yahoo.seller !~ '^[A-Za-z0-9]{16,}$'
+      AND yahoo.seller !~ '^p[0-9]+$'
+      AND yahoo.seller !~ '^\\*+$'
+    """
+)
+
 
 def backfill_yahoo_sellers_from_buyee(engine: Engine) -> int:
     """Replace opaque Yahoo seller ids with human Buyee seller names on overlap."""
 
     with engine.begin() as connection:
         result = connection.execute(BACKFILL_YAHOO_SELLERS_FROM_BUYEE_SQL)
+        return int(result.rowcount or 0)
+
+
+def backfill_buyee_sellers_from_yahoo(engine: Engine) -> int:
+    """Copy recovered Yahoo usernames onto overlapping Buyee opaque rows."""
+
+    with engine.begin() as connection:
+        result = connection.execute(BACKFILL_BUYEE_SELLERS_FROM_YAHOO_SQL)
         return int(result.rowcount or 0)
 
 
@@ -1091,6 +1120,7 @@ def ingest_yahoo_jp_for_queries(
                 break
     cleared_masked = clear_masked_yahoo_sellers(engine)
     seller_backfill = backfill_yahoo_sellers_from_buyee(engine)
+    seller_backfill += backfill_buyee_sellers_from_yahoo(engine)
     # Closed-search only stores opaque ids; recover names from detail pages.
     seller_enrich = {
         "yahoo_auction": enrich_opaque_yahoo_sellers(
@@ -1218,6 +1248,7 @@ def refresh_yahoo_marketplace_for_account(
     state = "rate_limited" if rate_limited else "done"
     cleared_masked = clear_masked_yahoo_sellers(engine)
     seller_backfill = backfill_yahoo_sellers_from_buyee(engine)
+    seller_backfill += backfill_buyee_sellers_from_yahoo(engine)
     seller_enrich = enrich_opaque_yahoo_sellers(
         engine,
         marketplace,

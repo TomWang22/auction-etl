@@ -28,24 +28,27 @@ AUDIT_FIELDS = (
     "display_media_type",
 )
 
+_SALES_EXPORT_FIELDS = (
+    "marketplace",
+    "listing_id",
+    "first_seen_at",
+    "ended_at",
+    "seller",
+    "artist",
+    "title",
+    "display_media_type",
+    "effective_catalog_number",
+    "bid_count",
+    "final_price",
+    "gross_price",
+    "currency",
+    "effective_verdict",
+    "auction_url",
+)
+
 REPORT_PRESETS: dict[str, tuple[str, ...]] = {
-    "Recent additions": (
-        "marketplace",
-        "listing_id",
-        "first_seen_at",
-        "ended_at",
-        "seller",
-        "artist",
-        "title",
-        "display_media_type",
-        "effective_catalog_number",
-        "bid_count",
-        "final_price",
-        "gross_price",
-        "currency",
-        "effective_verdict",
-        "auction_url",
-    ),
+    "Historical sales": _SALES_EXPORT_FIELDS,
+    "Recent additions": _SALES_EXPORT_FIELDS,
     "Collector review": (
         "marketplace",
         "listing_id",

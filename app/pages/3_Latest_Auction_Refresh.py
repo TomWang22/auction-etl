@@ -724,8 +724,26 @@ with report_tab:
 
         marketplaces = filter_columns[0].multiselect(
             "Marketplace",
-            options=("buyee", "ebay"),
-            default=("buyee", "ebay"),
+            options=(
+                "yahoo_auction",
+                "yahoo_fleamarket",
+                "buyee",
+                "ebay",
+                "gripsweat",
+                "recordcity",
+            ),
+            default=(
+                "yahoo_auction",
+                "yahoo_fleamarket",
+                "buyee",
+                "ebay",
+                "gripsweat",
+                "recordcity",
+            ),
+            help=(
+                "Defaults to every warehouse marketplace so exports "
+                "cover historical sales from day one."
+            ),
         )
 
         all_media_options = sorted(
@@ -743,8 +761,12 @@ with report_tab:
         )
 
         recent_additions = filter_columns[2].checkbox(
-            "Recent additions",
-            value=True,
+            "Recent additions only",
+            value=False,
+            help=(
+                "Off by default so Load report / CSV export returns "
+                "the full historical warehouse, not just the last N days."
+            ),
         )
 
         recent_days = (
@@ -836,14 +858,24 @@ with report_tab:
             "Maximum report rows",
             min_value=1,
             max_value=100_000,
-            value=5_000,
+            value=100_000,
             step=100,
+            help=(
+                "Raised high enough to export the full warehouse in one "
+                "pass. Lower it only when you want a capped sample."
+            ),
         )
 
+        preset_names = tuple(REPORT_PRESETS)
+        historical_index = (
+            preset_names.index("Historical sales")
+            if "Historical sales" in REPORT_PRESETS
+            else 0
+        )
         preset = st.selectbox(
             "Report field preset",
-            options=tuple(REPORT_PRESETS),
-            index=0,
+            options=preset_names,
+            index=historical_index,
         )
 
         preset_fields = [
@@ -1145,7 +1177,7 @@ with report_tab:
                     "page_link",
                 ):
                     st.page_link(
-                        "app/collector_review.py",
+                        "collector_review.py",
                         label="Open Collector Review",
                     )
         else:

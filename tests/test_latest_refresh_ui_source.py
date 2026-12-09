@@ -19,8 +19,7 @@ def test_latest_refresh_page_contains_required_controls() -> None:
     required_labels = (
         "Latest Auction Refresh",
         "Inspect recent ingestion",
-        "Run Buyee, eBay, and Gripsweat",
-        "Recent additions",
+        "Recent additions only",
         "First-seen range",
         "Auction-ended range",
         "Media-type breakdown",
@@ -32,6 +31,13 @@ def test_latest_refresh_page_contains_required_controls() -> None:
 
     for label in required_labels:
         assert label in source
+
+    assert 'value=False' in source
+    assert '"yahoo_auction"' in source
+    assert '"yahoo_fleamarket"' in source
+    assert "collector_review.py" in source
+    assert "app/collector_review.py" not in source
+    assert "value=100_000" in source or "value=100000" in source
 
 
 def test_refresh_requires_explicit_run_confirmation() -> None:

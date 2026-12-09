@@ -72,6 +72,7 @@ def test_yahoo_upsert_does_not_overwrite_human_seller_with_opaque_id() -> None:
     assert "warehouse.auction.seller !~ '^[A-Za-z0-9]{16,}$'" in sql
     source = INGEST_SOURCE.read_text(encoding="utf-8")
     assert "backfill_yahoo_sellers_from_buyee" in source
+    assert "backfill_buyee_sellers_from_yahoo" in source
     assert "enrich_opaque_yahoo_auction_sellers" in source
     assert "enrich_all_opaque_yahoo_auction_sellers" in source
     assert "enrich_all_opaque_yahoo_fleamarket_sellers" in source
