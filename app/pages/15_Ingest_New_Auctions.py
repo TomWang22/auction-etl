@@ -225,6 +225,9 @@ def source_state_label(
     if source_state == "unavailable":
         return "Unavailable"
 
+    if source_state == "rate_limited":
+        return "Rate limited"
+
     if source_state == "awaiting_handoff":
         return "Awaiting external handoff"
 
@@ -537,8 +540,8 @@ def ingestion_record_counts(
 
 def marketplace_stage_counts(
     status: dict[str, Any] | None,
-) -> tuple[int, int, int, int, int, int]:
-    "Return completed, failed, unavailable, not-run, interrupted, and total."
+) -> tuple[int, int, int, int, int, int, int]:
+    "Return completed, failed, unavailable, rate-limited, not-run, interrupted, total."
 
     states = durable_source_states(
         status
@@ -565,6 +568,13 @@ def marketplace_stage_counts(
         for source in PLANNED_SOURCES
     )
 
+    rate_limited = sum(
+        states.get(
+            source
+        ) == "rate_limited"
+        for source in PLANNED_SOURCES
+    )
+
     not_run = sum(
         states.get(
             source
@@ -583,6 +593,7 @@ def marketplace_stage_counts(
         completed,
         failed,
         unavailable,
+        rate_limited,
         not_run,
         interrupted,
         len(
@@ -750,6 +761,24 @@ def unavailable_sources(
         if source_states.get(
             source
         ) == "unavailable"
+    ]
+
+
+def rate_limited_sources(
+    status: dict[str, Any],
+) -> list[str]:
+    """Return marketplaces that soft-stopped on host rate limits."""
+
+    source_states = durable_source_states(
+        status
+    )
+
+    return [
+        source
+        for source in PLANNED_SOURCES
+        if source_states.get(
+            source
+        ) == "rate_limited"
     ]
 
 
@@ -1080,13 +1109,31 @@ def render_status(
     )
 
     if state == "completed":
-        display_phase = (
-            "Completed"
-            if all_sources_done(
+        if all_sources_done(
+            status
+        ):
+            display_phase = "Completed"
+        elif (
+            rate_limited_sources(
                 status
             )
-            else "Completed with issues"
-        )
+            and not failed_sources(
+                status
+            )
+            and not unavailable_sources(
+                status
+            )
+            and not authentication_required_sources(
+                status
+            )
+        ):
+            display_phase = (
+                "Completed with rate limits"
+            )
+        else:
+            display_phase = (
+                "Completed with issues"
+            )
     elif state == "failed":
         display_phase = "Failed"
     elif state in RUNNING_STATES:
@@ -1102,6 +1149,7 @@ def render_status(
         completed_stages,
         failed_stages,
         unavailable_stages,
+        rate_limited_stages,
         not_run_stages,
         interrupted_stages,
         total_stages,
@@ -1109,8 +1157,15 @@ def render_status(
         status
     )
 
-    stage_fraction = (
+    # Count soft rate-limits with completed for the progress bar so a
+    # healthy flea cooldown does not look like a 4/5 failure.
+    updated_stages = (
         completed_stages
+        + rate_limited_stages
+    )
+
+    stage_fraction = (
+        updated_stages
         / total_stages
         if total_stages
         else 0.0
@@ -1123,7 +1178,7 @@ def render_status(
     stage_parts = [
         (
             f"Marketplaces updated: "
-            f"{completed_stages} of {total_stages} "
+            f"{updated_stages} of {total_stages} "
             f"({stage_percent}%)"
         )
     ]
@@ -1136,6 +1191,11 @@ def render_status(
     if unavailable_stages:
         stage_parts.append(
             f"{unavailable_stages} unavailable"
+        )
+
+    if rate_limited_stages:
+        stage_parts.append(
+            f"{rate_limited_stages} rate limited"
         )
 
     if not_run_stages:
@@ -1273,6 +1333,23 @@ def render_status(
                 "Refresh finished. "
                 f"{source_text} is awaiting an external handoff.",
                 icon="📦",
+            )
+
+        elif rate_limited_sources(
+            status
+        ):
+            source_text = ", ".join(
+                rate_limited_sources(
+                    status
+                )
+            )
+
+            st.info(
+                "Refresh finished. "
+                f"{source_text} hit a temporary host rate limit "
+                "and will pick up again on the next refresh. "
+                "Other marketplaces are up to date.",
+                icon="🟠",
             )
 
         else:

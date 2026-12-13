@@ -69,10 +69,12 @@ def test_completed_refresh_keeps_final_progress_visible() -> None:
     assert 'if state != "completed":' not in source
     assert 'if state == "completed":' in source
     assert "progress = 100" not in source
-    assert "display_phase = (" in source
+    assert "display_phase = (" in source or "display_phase =" in source
     assert '"Completed"' in source
     assert "if all_sources_done(" in source
-    assert 'else "Completed with issues"' in source
+    assert '"Completed with rate limits"' in source
+    assert '"Completed with issues"' in source
+    assert "rate_limited_sources(" in source
     assert "stage_fraction" in source
     assert "st.progress(" in source
 
@@ -170,10 +172,12 @@ def test_completed_refresh_keeps_progress_bar_visible() -> None:
 
     assert 'if state != "completed":' not in value
     assert "progress = 100" not in value
-    assert "display_phase = (" in value
+    assert "display_phase = (" in value or "display_phase =" in value
     assert '"Completed"' in value
     assert "if all_sources_done(" in value
-    assert 'else "Completed with issues"' in value
+    assert '"Completed with rate limits"' in value
+    assert '"Completed with issues"' in value
+    assert "rate_limited_sources(" in value
     assert "stage_percent = round(" in value
     assert "st.progress(" in value
 

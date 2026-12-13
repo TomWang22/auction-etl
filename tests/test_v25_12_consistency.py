@@ -101,6 +101,7 @@ def test_completed_with_unavailable_marketplace_is_explicitly_partial() -> None:
     assert 'state = "unavailable"' in durable
 
     assert "Completed with issues" in render
+    assert "Completed with rate limits" in render
     assert "stage_percent" in render
     assert 'f"({stage_percent}%)"' in render
 
