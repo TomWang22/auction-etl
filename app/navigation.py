@@ -46,8 +46,8 @@ NAVIGATION_SECTIONS = (
                 path="pages/17_My_Collection.py",
                 icon="💿",
                 help_text=(
-                    "Bring in copies you bought on eBay, Buyee, and "
-                    "Record City, and see which tracked records are still missing."
+                    "Shelf, Acquisition, and Spend — bring in eBay, Buyee, "
+                    "and Record City copies, then see landed cost charts."
                 ),
             ),
             NavigationItem(

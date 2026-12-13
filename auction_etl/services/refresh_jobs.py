@@ -2405,8 +2405,16 @@ def refresh_job_to_ui_status(
             in marketplace_states.values()
         )
 
+        rate_limited_count = sum(
+            marketplace_state == "rate_limited"
+            for marketplace_state
+            in marketplace_states.values()
+        )
+
         if unavailable_count or failed_count:
             phase = "Finished with unavailable marketplaces"
+        elif rate_limited_count:
+            phase = "Completed with rate limits"
         else:
             phase = "Completed"
 

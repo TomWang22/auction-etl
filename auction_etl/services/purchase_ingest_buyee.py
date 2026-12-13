@@ -24,6 +24,22 @@ from auction_etl.services.purchase_ingest_state import (
 logger = logging.getLogger(__name__)
 
 BUYEE_MYBAGGAGES_URL = "https://buyee.jp/mybaggages?lang=default"
+# Default mybaggages lands on empty "In Storage". Delivery is /shipped/1;
+# pagination is ?page=N (not /shipped/2 — that 404s).
+BUYEE_MYBAGGAGES_DELIVERY_URL = (
+    "https://buyee.jp/mybaggages/shipped/1?term=0&page=1&lang=default"
+)
+DEFAULT_BUYEE_SHIPPED_MAX_PAGES = 40
+
+
+def buyee_shipped_list_url(page_number: int = 1) -> str:
+    """Return one Delivery list URL (`/shipped/1?term=0&page=N`)."""
+
+    page = max(1, int(page_number))
+    return (
+        "https://buyee.jp/mybaggages/shipped/1"
+        f"?term=0&page={page}&lang=default"
+    )
 
 
 @dataclass(frozen=True)
@@ -155,7 +171,8 @@ def fetch_buyee_packages_headed(
     *,
     state: PurchaseIngestState,
     force: bool = False,
-    mybaggages_url: str = BUYEE_MYBAGGAGES_URL,
+    mybaggages_url: str = BUYEE_MYBAGGAGES_DELIVERY_URL,
+    max_shipped_pages: int = DEFAULT_BUYEE_SHIPPED_MAX_PAGES,
 ) -> BuyeePackageIngestResult:
     """Open the Buyee owner browser, list packages, download invoice PDFs."""
 
@@ -167,6 +184,9 @@ def fetch_buyee_packages_headed(
     )
     from auction_etl.browser.defaults import chrome_launch_window_args
     from auction_etl.browser.profiles import profile_path
+    from auction_etl.services.purchase_ingest_discovery import (
+        parse_buyee_mybaggages_html,
+    )
 
     with sync_playwright() as playwright:
         context, owns_context, browser = open_buyee_context(
@@ -174,15 +194,15 @@ def fetch_buyee_packages_headed(
             profile_dir=profile_path(buyee_profile_name()),
             headless=False,
             launch_options={
+                "channel": "chrome",
                 "args": list(chrome_launch_window_args()),
                 "ignore_default_args": ["--no-sandbox"],
             },
         )
 
         page = context.pages[0] if context.pages else context.new_page()
-        page.goto(mybaggages_url, wait_until="domcontentloaded", timeout=120_000)
-        page.wait_for_timeout(2_000)
-        html = page.content()
+        html_parts: list[str] = []
+        seen_package_ids: set[str] = set()
 
         def _download(package: BuyeePackageRef) -> bytes | None:
             response = context.request.get(package.pdf_url, timeout=120_000)
@@ -197,8 +217,60 @@ def fetch_buyee_packages_headed(
             return body if body.startswith(b"%PDF") else None
 
         try:
+            # Delivery pagination is ?page=1, ?page=2, … under /shipped/1
+            # (path /shipped/2 404s — always keep /shipped/1 and bump page=).
+            for page_number in range(1, max(1, max_shipped_pages) + 1):
+                if (
+                    page_number == 1
+                    and mybaggages_url
+                    and "page=" in mybaggages_url
+                    and "/shipped/" in mybaggages_url
+                ):
+                    url = mybaggages_url
+                else:
+                    url = buyee_shipped_list_url(page_number)
+                print(
+                    f"BUYEE_SHIPPED_PAGE page={page_number} url={url}",
+                    flush=True,
+                )
+                page.goto(url, wait_until="domcontentloaded", timeout=120_000)
+                page.wait_for_timeout(2_000)
+                if "/shipped" not in (page.url or ""):
+                    delivery = page.locator("a:has-text('Delivery')").first
+                    try:
+                        if delivery.count():
+                            delivery.click(timeout=5_000)
+                            page.wait_for_timeout(2_000)
+                    except Exception:
+                        logger.warning(
+                            "Buyee Delivery tab click failed; parsing current page",
+                            exc_info=True,
+                        )
+                if "errors/404" in (page.url or ""):
+                    break
+                html = page.content()
+                packages = parse_buyee_mybaggages_html(html)
+                new_ids = {
+                    pkg.package_id
+                    for pkg in packages
+                    if pkg.package_id not in seen_package_ids
+                }
+                print(
+                    f"BUYEE_SHIPPED_PAGE page={page_number} "
+                    f"packages={len(packages)} new={len(new_ids)}",
+                    flush=True,
+                )
+                if not packages:
+                    break
+                if not new_ids and html_parts:
+                    # Same card set as a prior page — Delivery pagination ended.
+                    break
+                seen_package_ids.update(pkg.package_id for pkg in packages)
+                html_parts.append(html)
+
+            combined_html = "\n".join(html_parts) if html_parts else ""
             return ingest_buyee_packages_from_html_and_pdfs(
-                mybaggages_html=html,
+                mybaggages_html=combined_html,
                 pdf_fetcher=_download,
                 state=state,
                 force=force,

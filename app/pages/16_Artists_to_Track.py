@@ -183,7 +183,7 @@ def refresh_state_view(
         ),
         "authentication_required": (
             "🔐",
-            "Authentication required",
+            "Sign in needed",
         ),
         "failed": (
             "🔴",

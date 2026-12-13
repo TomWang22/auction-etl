@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Literal, Sequence
 
 from auction_etl.services.collection_shelf import ImportMatch
+from auction_etl.services.discogs_identity import canonical_artist_key
 from auction_etl.services.tracked_listing_scope import (
     listing_belongs_to_tracked_artists,
 )
@@ -72,6 +73,21 @@ def decide_sync_outcome(
         )
     if status == "new_copy":
         purchase = match.purchase
+        tracked_keys = {
+            canonical_artist_key(name)
+            for name in tracked_names
+            if canonical_artist_key(name)
+        }
+        # Matched pressing artist (山口百恵 ≡ Momoe Yamaguchi) wins even when
+        # the hammer title is terse ("Momoe Legend …") and omits the surname.
+        for choice in match.pressings:
+            key = canonical_artist_key(getattr(choice, "artist_name", None))
+            if key and key in tracked_keys:
+                return SyncDecision(
+                    outcome="auto_shelf",
+                    match=match,
+                    reason="tracked artist",
+                )
         if listing_belongs_to_tracked_artists(
             title=purchase.title,
             artist=None,

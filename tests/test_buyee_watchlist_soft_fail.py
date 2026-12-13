@@ -17,10 +17,13 @@ def test_authenticated_buyee_watchlist_crawl_is_soft_failed() -> None:
     assert phase in source
 
     block_start = source.index(phase)
-    # Look at the run_command kwargs around this phase.
-    window = source[block_start - 800 : block_start + 2200]
+    soft_fail_at = source.index("BUYEE_WATCHLIST_UNAVAILABLE", block_start)
+    # Include HTTPS crawl, owner fallback, and soft-fail emit.
+    window = source[block_start - 800 : soft_fail_at + 1200]
     assert "allow_failure=True" in window
     assert "BUYEE_WATCHLIST_UNAVAILABLE" in window
     assert "zero auction links" in window
     assert "continuing with remaining marketplaces" in window
+    assert '"unavailable"' in window
+    assert '"degraded"' not in window
     assert 'raise RuntimeError(\n\n                        "Buyee returned zero fetched pages."' not in source

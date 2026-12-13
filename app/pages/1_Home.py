@@ -181,8 +181,10 @@ st.write(
     "Auction ETL is the sales desk for collectors and record shops. "
     "Completed sales from Yahoo Auctions, Yahoo フリマ, eBay, and "
     "Gripsweat sit in one place, with the price that was paid, the "
-    "pressing, and the shape of the lot. Buyee watchlist history stays "
-    "readable as a legacy Japan path."
+    "pressing, and the shape of the lot. Purchases you own come in from "
+    "eBay, Buyee, and Record City on My collection (Shelf, Acquisition, "
+    "and Spend). Buyee watchlist history stays readable as a legacy "
+    "Japan path."
 )
 
 left_who, right_who = st.columns(2)
@@ -211,8 +213,8 @@ task_card(
     icon="💿",
     title="My collection",
     description=(
-        "Bring in what you bought on eBay, Buyee, and Record City, "
-        "then see what is still missing."
+        "Shelf, Acquisition, and Spend — bring in eBay, Buyee, and "
+        "Record City copies, then filter spend by platform on line charts."
     ),
     destination="pages/17_My_Collection.py",
     key="home-task-card-my-collection",
@@ -290,37 +292,37 @@ with step_one:
         icon="💿",
         title="Bring in",
         description=(
-            "Add the copies you bought on eBay, Buyee, and Record City."
+            "Add eBay, Buyee, and Record City purchases; fill Discogs when ready."
         ),
     )
 
 with step_two:
     workflow_step(
         number=2,
-        icon="🔄",
-        title="Refresh",
+        icon="💸",
+        title="Spend",
         description=(
-            "Check marketplaces when you want the latest available data."
+            "On My collection → Spend, filter platforms and read week/month/year lines."
         ),
     )
 
 with step_three:
     workflow_step(
         number=3,
-        icon="📥",
-        title="Match",
+        icon="🔄",
+        title="Refresh",
         description=(
-            "Connect newly collected listings to exact physical pressings."
+            "Pull Yahoo Auctions, Yahoo フリマ, eBay, and Gripsweat comps."
         ),
     )
 
 with step_four:
     workflow_step(
         number=4,
-        icon="💿",
-        title="Maintain",
+        icon="📥",
+        title="Match",
         description=(
-            "Improve pressing identity, expected contents, and evidence."
+            "Connect newly collected listings to exact physical pressings."
         ),
     )
 
@@ -335,6 +337,5 @@ with step_five:
     )
 
 st.caption(
-    "Start with the copies you bought. "
-    "Refresh when new sales should come in, then review what is still open."
+    "Shelf first, then spend. Refresh comps when needed, then match and review."
 )

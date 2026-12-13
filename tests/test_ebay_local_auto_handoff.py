@@ -120,3 +120,17 @@ def test_auto_handoff_is_nested_inside_external_idle_not_crawler_fallback() -> N
     assert "scripts/import_ebay_structured.py" in string_constants(
         [auto_function]
     )
+
+
+def test_tracked_artist_crawl_ensures_ebay_owner_first() -> None:
+    """Default refresh must start/reuse the CDP owner before crawl."""
+
+    source = RUNNER.read_text(encoding="utf-8")
+    ensure_phase = 'phase="Ensure reusable eBay browser owner"'
+    crawl_phase = '"Crawl eBay tracked artists "'
+
+    assert ensure_phase in source
+    assert crawl_phase in source
+    assert source.index(ensure_phase) < source.index(crawl_phase)
+    assert '"scripts/ensure_ebay_owner.py"' in source
+    assert "live CDP mode is active." in source

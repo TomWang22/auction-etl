@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import socketserver
+import subprocess
 import sys
 import threading
 import time
@@ -19,16 +20,14 @@ if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from playwright.sync_api import (
+    Browser,
     BrowserContext,
     Error as PlaywrightError,
     TimeoutError as PlaywrightTimeoutError,
     sync_playwright,
 )
 
-from auction_etl.browser.defaults import (
-    LOCAL_CHROME_IGNORE_DEFAULT_ARGS,
-    chrome_launch_window_args,
-)
+from auction_etl.browser.defaults import chrome_window_position_arg
 from auction_etl.browser.ebay_cdp import ebay_profile_name
 from auction_etl.browser.ebay_owner import (
     OWNER_PROTOCOL_VERSION,
@@ -52,6 +51,10 @@ from scripts.acquire_ebay_structured import (
     is_ebay_generic_error_page,
     is_signin_url,
     require_ebay_url,
+)
+
+GOOGLE_CHROME_EXECUTABLE = Path(
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 )
 
 
@@ -102,6 +105,65 @@ def wait_for_cdp_endpoint(
             )
 
         time.sleep(0.1)
+
+
+def launch_system_chrome(
+    *,
+    profile_dir: Path,
+    debug_port: int,
+) -> None:
+    """Launch installed Google Chrome without Playwright automation flags.
+
+    Playwright-owned Chrome injects --disable-extensions and other automation
+    switches that Akamai scores as a bot, even for a human typing in the
+    window. The historical recovery path used ``open -na``.
+    """
+
+    if not GOOGLE_CHROME_EXECUTABLE.is_file():
+        raise RuntimeError(
+            "Installed Google Chrome was not found at "
+            f"{GOOGLE_CHROME_EXECUTABLE}."
+        )
+
+    command = [
+        "open",
+        "-na",
+        "Google Chrome",
+        "--args",
+        f"--remote-debugging-port={debug_port}",
+        f"--user-data-dir={profile_dir}",
+        "--remote-allow-origins=*",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-popup-blocking",
+        chrome_window_position_arg(),
+        "--window-size=1200,900",
+        "--new-window",
+        "about:blank",
+    ]
+    subprocess.run(
+        command,
+        check=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def stop_profile_chrome(profile_dir: Path) -> None:
+    """Stop Chrome processes bound to the owned eBay profile."""
+
+    subprocess.run(
+        [
+            "pkill",
+            "-f",
+            str(profile_dir),
+        ],
+        check=False,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
 
 
 def acquire_page_in_context(
@@ -419,7 +481,7 @@ class OwnerRequestHandler(socketserver.StreamRequestHandler):
 
 
 def main() -> int:
-    """Launch one headed Chromium and serve local owner jobs."""
+    """Launch installed Google Chrome and serve local owner jobs over CDP."""
 
     if cloud_runtime_detected():
         raise RuntimeError(
@@ -459,31 +521,29 @@ def main() -> int:
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
 
-    with sync_playwright() as playwright:
-        executable = Path(
-            playwright.chromium.executable_path
-        ).resolve()
+    browser: Browser | None = None
 
-        context = playwright.chromium.launch_persistent_context(
-            user_data_dir=str(profile_dir),
-            channel="chrome",
-            headless=False,
-            args=[
-                *chrome_launch_window_args(),
-                f"--remote-debugging-port={debug_port}",
-            ],
-            ignore_default_args=list(
-                LOCAL_CHROME_IGNORE_DEFAULT_ARGS
-            ),
+    with sync_playwright() as playwright:
+        launch_system_chrome(
+            profile_dir=profile_dir,
+            debug_port=debug_port,
         )
+        wait_for_cdp_endpoint(cdp_url, timeout_seconds=30.0)
+        browser = playwright.chromium.connect_over_cdp(cdp_url)
+        contexts = browser.contexts
+        if len(contexts) != 1:
+            raise RuntimeError(
+                "Expected exactly one browser context from eBay CDP; "
+                f"found {len(contexts)}."
+            )
+        context = contexts[0]
 
         try:
-            wait_for_cdp_endpoint(cdp_url)
             owner = EbayOwner(
                 context=context,
                 profile_dir=profile_dir,
                 cdp_url=cdp_url,
-                executable=executable,
+                executable=GOOGLE_CHROME_EXECUTABLE,
                 stop_event=stop_event,
             )
 
@@ -497,7 +557,7 @@ def main() -> int:
                 print(f"EBAY_OWNER_CDP_URL={cdp_url}", flush=True)
                 print(f"EBAY_OWNER_SOCKET={socket_path}", flush=True)
                 print(
-                    f"EBAY_OWNER_EXECUTABLE={executable}",
+                    f"EBAY_OWNER_EXECUTABLE={GOOGLE_CHROME_EXECUTABLE}",
                     flush=True,
                 )
                 print("EBAY_OWNER_HEADLESS=false", flush=True)
@@ -506,11 +566,12 @@ def main() -> int:
                 while not stop_event.is_set():
                     server.handle_request()
         finally:
-            try:
-                context.close()
-            except Exception:
-                pass
-
+            if browser is not None:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+            stop_profile_chrome(profile_dir)
             try:
                 socket_path.unlink(missing_ok=True)
             except OSError:

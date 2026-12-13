@@ -52,7 +52,9 @@ Measured latency and warehouse counts: [docs/superpowers/specs/2026-11-19-perfor
 
 **Buyee completeness:** every closed-watchlist identity must be in the warehouse with a listing ID, title, and JPY sold price. Live item-detail pages are extra enrichment, not the identity itself.
 
-**My collection bills:** prefer **Import Buyee packages (headed)** or **Import eBay purchases (headed)** on My collection (Package Information PDFs / purchase history). File drop remains the fallback (Buyee invoice PDF, eBay order HTML, Record City paste). Album title and item price stay as they are; shipping/tax/fees come from the bill. **Leave out** / **Leave out all pending** remove unrelated queued rows without writing the shelf; dismiss skips packages/orders on later headed runs. Record City bulk invoices (`[Shipping]` + many line items) become one confirm row per line with shipping split across copies. **Fill same catalogs & titles** reuses a Discogs pressing (catalog + matrix from the API) onto other copies of that album without another search.
+**My collection bills:** prefer **Import Buyee packages (headed)** or **Import eBay purchases (headed)** on My collection (Package Information PDFs / purchase history). File drop remains the fallback (Buyee invoice PDF, eBay order HTML, Record City paste). Album title and item price stay as they are; shipping/tax/fees come from the bill. **Leave out** / **Leave out all pending** remove unrelated queued rows without writing the shelf; dismiss skips packages/orders on later headed runs. Record City bulk invoices (`[Shipping]` + many line items) become one confirm row per line with shipping split across copies. **Fill same catalogs & titles** reuses a Discogs pressing (catalog + matrix from the API) onto other copies of that album without another search; leftovers get a best-effort catalog from the title or seller description, then one Discogs search only when the hit is unique. **My collection → Spend** is the expense view (week/month/year **line** charts, All platforms / one-platform filter, marketplace breakdown, expense table) so the Shelf tab stays inventory-only.
+
+**Rate limits (summary):** Discogs authenticated pacing ~1.05s/call (60/min ceiling); Yahoo フリマ is search-only (detail 429 is sticky); Buyee headed fallback ~15–27s/listing; eBay stays headed Chrome. Full table: [docs/ENGINEERING.md §10](docs/ENGINEERING.md).
 
 ## Architecture overview
 
@@ -92,13 +94,14 @@ flowchart TB
 
     subgraph UI["Streamlit frontend · HTTPS localhost:8501"]
         Review["Review marketplace sales<br/>app/collector_review.py"]
-        Collection["My collection<br/>app/pages/17_My_Collection.py"]
+        Collection["My collection<br/>Shelf · Acquisition · Spend"]
         RefreshUI["Latest Auction Refresh<br/>app/pages/3_Latest_Auction_Refresh.py"]
         Home["Home · Analytics · Pressings"]
     end
 
     subgraph Services["Python backend services · auction_etl/"]
         Shelf["collection_shelf<br/>owned copies · anatomy · same-catalog fill"]
+        SpendSvc["collection_spend + spend_view<br/>USD buckets · line charts · platform filter"]
         Billing["collection_billing<br/>yen bills · gaps · order"]
         Import["collection_import<br/>Buyee / Record City / informal lots"]
         Acquire["collection_acquisition<br/>type · shop · artist · package charts"]
@@ -135,8 +138,10 @@ flowchart TB
     Collection --> Import
     Collection --> Acquire
     Collection --> Identity
+    Collection --> SpendSvc
     RefreshUI --> Refresh
     Shelf --> DB
+    SpendSvc --> DB
     Billing --> DB
     Import --> DB
     Acquire --> DB

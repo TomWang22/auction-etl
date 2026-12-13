@@ -1830,6 +1830,10 @@ _TERESA_ALBUM_CATNOS = (
         "MR 3036",
     ),
 )
+_TERESA_STROLL = re.compile(
+    r"漫步人生路|a\s*stroll\s*through\s*life",
+    re.IGNORECASE,
+)
 
 
 def inferred_release_catalog(
@@ -1877,6 +1881,13 @@ def inferred_release_catalog(
     if _TERESA_HINT.search(blob) and not _TERESA_COMPILATION.search(blob):
         if re.search(r"\bcd\b|カセット|cassette|podh|posh", blob, re.IGNORECASE):
             return None
+        # Hong Kong PolyGram first press; skip Taiwan / Singapore reissues.
+        if _TERESA_STROLL.search(blob) and not re.search(
+            r"taiwan|台灣|台湾|singapore|馬來|马来",
+            blob,
+            re.IGNORECASE,
+        ):
+            return "SOLL-170"
         for lead, couple, catno in _TERESA_ALBUM_CATNOS:
             if lead.search(blob) and couple.search(blob):
                 return catno

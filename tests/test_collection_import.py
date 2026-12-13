@@ -1835,10 +1835,13 @@ def test_buyee_invoice_payment_date_is_the_lot_paid_on() -> None:
         by_id["f1204890335"].billing_note,
         package_shipping=Decimal("10176"),
         package_tax=Decimal("1105"),
+        paid=Decimal("440"),
+        package_item=Decimal("1441"),
     )
     by_label = dict(lines)
-    assert by_label["International"] == Decimal("10176")
-    assert by_label["Customs"] == Decimal("1105")
+    # Per-copy share of the lot — not the full package total on every row.
+    assert by_label["International"] == Decimal("3107")
+    assert by_label["Customs"] == Decimal("337")
     assert by_label["Domestic"] == Decimal("880")
     assert package_charge_share(
         Decimal("440"),
@@ -4245,6 +4248,107 @@ def test_ebay_order_details_skips_the_feedback_prompt() -> None:
     assert copy_costs(row.billing_note)["shipping"] == Decimal("7.77")
 
 
+def test_ebay_clean_title_strips_cancel_editing_note_prefix() -> None:
+    from auction_etl.services.collection_import import _ebay_clean_title
+
+    assert (
+        _ebay_clean_title(
+            "Cancel editing note - TERESA TENG ZAI SHUI YI FANG POLYDOR 2427329"
+        )
+        == "TERESA TENG ZAI SHUI YI FANG POLYDOR 2427329"
+    )
+
+
+def test_ebay_purchase_history_ignores_more_like_this_gift_title() -> None:
+    """Promo/similar CJK titles must not replace the Sold-by listing title.
+
+    eBay history cards embed a long Teresa Teng "12in Gift" recommendation.
+    Picking the longest CJK line turned dozens of real purchases into that
+    phantom title (seller often misread as protections).
+    """
+
+    page = """
+    Delivered
+    Order date: Aug 18, 2025 · Order total: US $12.75 (Auto-paid) · Order number: 09-13469-73751
+    https://www.ebay.com/itm/306444153538
+    Momoe Yamaguchi - Zettai Zetsumei (Hopeless Situation) Record Japan Import
+    US $12.00
+    Sold by: retronippon_games
+    Purchase protections
+    More like this
+    Teresa Teng 邓丽君 Black Vinyl LP Record 10亿个掌声 Exclusive Limited Edition 12in Gift
+    US $149.99
+    View order details
+    """
+    parsed = parse_purchase_pages([page])
+    assert len(parsed.purchases) == 1
+    row = parsed.purchases[0]
+    assert row.external_id == "306444153538"
+    assert "Zettai Zetsumei" in row.title
+    assert "12in Gift" not in row.title
+    assert row.seller == "retronippon_games"
+    assert row.paid_amount == Decimal("12.00")
+    assert row.order_id == "09-13469-73751"
+
+
+def test_ebay_promo_gift_title_alone_is_dropped() -> None:
+    page = """
+    Delivered
+    Order date: Dec 21, 2025 · Order total: US $51.81 · Order number: 02-12112-92791
+    https://www.ebay.com/itm/136813359301
+    Teresa Teng 邓丽君 Black Vinyl LP Record 10亿个掌声 Exclusive Limited Edition 12in Gift
+    US $40.00
+    Sold by: protections
+    """
+    parsed = parse_purchase_pages([page])
+    assert parsed.purchases == ()
+
+
+def test_ebay_order_detail_ignores_similar_items_carousel() -> None:
+    """Recommendation /itm/ links on order details must not become purchases."""
+
+    page = """
+    Time placed
+    Sep 15, 2026 at 11:38 PM
+    Order number
+    21-15152-88132
+    Total
+    $105.00 (1 item)
+    Sold by
+    conduit200
+    Delivery info
+    Delivered on
+    Sat, Oct 3, 2026
+    Item info
+    Cancel editing note - TERESA TENG 鄧麗君 1977 HONG KONG GOLDEN HITS LFLP 497 VINYL LP
+    $80.00
+    Unit price $80.00
+    Item number:
+    376818029801
+    Used
+    Buy again
+    Seller 99.4% positive
+    MegaFun Unicorn Bounce A Long Buddies Luna Toddler Animal Toy Age 3+
+    $38.00
+    https://www.ebay.com/itm/366284700486
+    Seller 99.8% positive
+    Teresa Teng 邓丽君 Black Vinyl LP Record 10亿个掌声 Exclusive Limited Edition 12in Gift
+    $52.79
+    https://www.ebay.com/itm/197472904839
+    Compare with similar items
+    """
+    parsed = parse_purchase_pages([page])
+    assert len(parsed.purchases) == 1
+    row = parsed.purchases[0]
+    assert row.external_id == "376818029801"
+    assert row.seller == "conduit200"
+    assert "GOLDEN HITS" in row.title
+    assert "Cancel editing" not in row.title
+    assert "Unit price" not in row.title
+    assert "12in Gift" not in row.title
+    assert "MegaFun" not in row.title
+
+
 def test_ebay_purchase_history_extracts_titles_when_the_listing_is_gone() -> None:
     page = """
     Delivered
@@ -4944,6 +5048,12 @@ def test_ebay_two_item_details_ignore_leftover_one_item_order_info() -> None:
     assert "9449008105463011110843" not in priscilla.title
     assert "Time placed" not in anita.title
     assert listing_title_is_chrome("Order info Time placed Oct 1, 2024 at 7:15 PM")
+    assert listing_title_is_chrome("Listing is easy, and faster than ever in the app")
+    assert listing_title_is_chrome("Step completed: Tracking available, October 2")
+    assert listing_title_is_chrome("17-12134-37331")
+    assert is_collected_music(
+        "Rody MAX Inflatable Bounce Horse (2 Yr & up) Max Weight 200 lbs - Blue"
+    ) is False
 
 
 def test_ocr_junk_titles_are_not_the_record_or_the_catalog() -> None:
@@ -4971,6 +5081,11 @@ def test_ocr_junk_titles_are_not_the_record_or_the_catalog() -> None:
         "TERESA TENG ZAI SHUI YI FANG POLYDOR 2427329 Hong Kong INSERT VINYL LP $120.50"
     ) is False
     assert listing_title_is_ocr_junk("陳慧嫻反叛首版黑膠唱片12寸vinyl $68.00") is False
+    # ALL-CAPS Buyee hammers with label + catno + LP are real titles.
+    assert listing_title_is_ocr_junk(
+        "BUDOKAN AT LAST CBS SONY 70AH1141 LP"
+    ) is False
+    assert listing_title_is_ocr_junk("CBS SONY SOLL170 LP") is False
     assert owned_copy_shows_on_shelf(
         "Order info Time placed Oct 1, 2024 at 7:15 PM"
     ) is False
@@ -6109,10 +6224,12 @@ def test_buyee_lot_editor_shows_included_consumption_tax() -> None:
     assert "The item price includes 10% consumption tax" in review
     assert "lot_tally" in review
     assert "st.warning" in review
+    assert 'casefold() == "buyee"' in review
+    assert "Buyee lot" in review
 
 
 def test_buyee_billing_shows_domestic_and_international_apart_from_ebay() -> None:
-    """eBay keeps Item / Shipping / Tax / Fees. Buyee also lines up the invoice."""
+    """Billing panel keeps Buyee invoice lines; shelf grid stays inventory-first."""
 
     source = COLLECTION_PAGE.read_text(encoding="utf-8")
     panel = source.split("def _show_billing_panel", 1)[1].split(
@@ -6126,10 +6243,29 @@ def test_buyee_billing_shows_domestic_and_international_apart_from_ebay() -> Non
     assert '"Clearance"' in panel
     assert '"Customs"' in panel
     show = source.split("def _show_collected", 1)[1].split("def _show_missing", 1)[0]
-    assert "buyee_package_display_lines" in show
-    assert '"Domestic"' in show
-    assert '"Intl"' in show
-    assert "seller to warehouse" in source.lower() or "domestic" in show.lower()
+    # Shelf is inventory + Item/Landed only; Domestic/Intl live on spend / panel.
+    assert "Spend charts and totals are on the Spend tab" in show
+    assert '"Domestic"' not in show
+    assert '"Intl"' not in show
+    assert 'columns["Shipping"]' not in show
+    assert 'columns["Tax"]' not in show
+    assert 'columns["Fees"]' not in show
+    view = source.split("def _copy_price_view", 1)[1].split("def _landed_label", 1)[0]
+    assert "is_buyee" in view
+    assert "buyee_package_display_lines" in view
+    assert "Fees column is Buyee-only" in view or 'fees_scan = (' in view
+    assert "seller to warehouse" in source.lower()
+
+
+def test_copy_price_view_keeps_ebay_tax_out_of_buyee_intl_columns() -> None:
+    """eBay package tax must not appear under Intl when Buyee split columns exist."""
+
+    source = COLLECTION_PAGE.read_text(encoding="utf-8")
+    view = source.split("def _copy_price_view", 1)[1].split("def _landed_label", 1)[0]
+    assert "Never map eBay package" in view
+    assert "is_buyee" in view
+    assert "buyee_package_display_lines" in view
+    assert 'marketplace == "buyee"' in view
 
 
 def _hold_purchase(external_id: str, *, catalog: str | None = None, title: str = "Teng") -> ParsedPurchase:

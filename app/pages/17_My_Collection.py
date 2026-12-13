@@ -40,6 +40,7 @@ from auction_etl.services.tracked_listing_scope import (
     listing_belongs_to_tracked_artists,
 )
 
+from app.collection_spend_view import render_collection_spend
 from auction_etl.streamlit_reload import reload_modules_if_changed
 
 reload_modules_if_changed(
@@ -86,6 +87,7 @@ listing_title_is_chrome = collection_import.listing_title_is_chrome
 listing_title_is_ocr_junk = collection_import.listing_title_is_ocr_junk
 listing_catalog_is_structured = collection_import.listing_catalog_is_structured
 ocr_promo_item_price = collection_import.ocr_promo_item_price
+catalog_token = collection_import.catalog_token
 owned_copy_shows_on_shelf = collection_import.owned_copy_shows_on_shelf
 bill_text_from_bytes = collection_import.bill_text_from_bytes
 harvest_screenshot_bills = collection_import.harvest_screenshot_bills
@@ -168,6 +170,7 @@ propagate_catalog_identity_to_siblings = (
 catalog_identity_groups = collection_shelf.catalog_identity_groups
 fill_same_catalog_identities = collection_shelf.fill_same_catalog_identities
 title_identity_groups = collection_shelf.title_identity_groups
+unmatched_identity_rows = collection_shelf.unmatched_identity_rows
 listing_url_for_copy = collection_shelf.listing_url_for_copy
 apply_common_record_fields = collection_shelf.apply_common_record_fields
 save_owned_copy = collection_shelf.save_owned_copy
@@ -402,7 +405,8 @@ def load_collected(account_id: str) -> pd.DataFrame:
                 NULLIF(BTRIM(pressing.media_type), '')
             ) AS media_type,
             pressing.format_detail,
-            pressing.disc_count
+            pressing.disc_count,
+            detail.description AS description
         FROM warehouse.auction_collector owned
         JOIN warehouse.auction_collector_effective sale
           ON sale.marketplace::text = owned.marketplace::text
@@ -432,6 +436,24 @@ def load_collected(account_id: str) -> pd.DataFrame:
             ORDER BY line.created_at DESC
             LIMIT 1
         ) bill ON TRUE
+        LEFT JOIN LATERAL (
+            -- Seller description may live on yahoo/buyee twin of a Buyee id.
+            SELECT d.description
+            FROM warehouse.auction_detail d
+            WHERE d.listing_id::text = owned.listing_id::text
+              AND COALESCE(BTRIM(d.description), '') <> ''
+            ORDER BY
+                CASE
+                    WHEN lower(btrim(d.marketplace::text)) =
+                         lower(btrim(owned.marketplace::text)) THEN 0
+                    WHEN lower(btrim(owned.marketplace::text)) = 'buyee'
+                     AND d.marketplace::text IN (
+                         'yahoo_auction', 'yahoo_fleamarket', 'buyee'
+                     ) THEN 1
+                    ELSE 2
+                END
+            LIMIT 1
+        ) detail ON TRUE
         WHERE owned.account_id = CAST(:account_id AS uuid)
           AND owned.manual_purchased IS TRUE
         ORDER BY owned.manual_purchase_date DESC NULLS LAST,
@@ -450,12 +472,14 @@ def load_owned(account_id: str) -> pd.DataFrame:
             owned.source AS marketplace,
             owned.external_id AS listing_id,
             owned.seller,
-            NULL::text AS auction_url,
+            listing.auction_url,
             owned.title AS listing_title,
             COALESCE(family.display_artist, '') AS artist_name,
             COALESCE(family.display_title, owned.title) AS album_title,
             COALESCE(pressing.catalog_number, owned.catalog_number) AS catalog_number,
             owned.pressing_id,
+            listing.listing_image_url,
+            listing.discogs_thumb_url,
             owned.paid_amount AS paid,
             owned.paid_currency,
             owned.paid_on,
@@ -473,12 +497,35 @@ def load_owned(account_id: str) -> pd.DataFrame:
             bill.package_item,
             bill.package_shipping,
             bill.package_tax,
-            bill.package_total
+            bill.package_total,
+            detail.description AS description
         FROM warehouse.owned_copy owned
         LEFT JOIN warehouse.pressing_identity pressing
           ON pressing.id = owned.pressing_id
         LEFT JOIN warehouse.release_family family
           ON family.id = pressing.release_family_id
+        LEFT JOIN LATERAL (
+            -- Buyee shelf ids are Yahoo auction ids; covers live on yahoo/buyee
+            -- rows, not necessarily marketplace = 'buyee'.
+            SELECT
+                sale.auction_url,
+                NULLIF(BTRIM(sale.image_url), '') AS listing_image_url,
+                NULLIF(BTRIM(sale.discogs_thumb_url), '') AS discogs_thumb_url
+            FROM warehouse.auction_collector_effective sale
+            WHERE sale.listing_id::text = owned.external_id::text
+            ORDER BY
+                CASE
+                    WHEN lower(btrim(sale.marketplace::text)) =
+                         lower(btrim(owned.source)) THEN 0
+                    WHEN lower(btrim(owned.source)) = 'buyee'
+                     AND sale.marketplace::text IN (
+                         'yahoo_auction', 'yahoo_fleamarket', 'buyee'
+                     ) THEN 1
+                    ELSE 2
+                END,
+                sale.ended_at DESC NULLS LAST
+            LIMIT 1
+        ) listing ON TRUE
         LEFT JOIN LATERAL (
             SELECT
                 line.shipping_amount,
@@ -499,6 +546,23 @@ def load_owned(account_id: str) -> pd.DataFrame:
             ORDER BY line.created_at DESC
             LIMIT 1
         ) bill ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT d.description
+            FROM warehouse.auction_detail d
+            WHERE d.listing_id::text = owned.external_id::text
+              AND COALESCE(BTRIM(d.description), '') <> ''
+            ORDER BY
+                CASE
+                    WHEN lower(btrim(d.marketplace::text)) =
+                         lower(btrim(owned.source)) THEN 0
+                    WHEN lower(btrim(owned.source)) = 'buyee'
+                     AND d.marketplace::text IN (
+                         'yahoo_auction', 'yahoo_fleamarket', 'buyee'
+                     ) THEN 1
+                    ELSE 2
+                END
+            LIMIT 1
+        ) detail ON TRUE
         WHERE owned.account_id = CAST(:account_id AS uuid)
           AND NOT EXISTS (
             SELECT 1
@@ -515,44 +579,79 @@ def load_owned(account_id: str) -> pd.DataFrame:
     )
     if frame.empty:
         frame["cover_url"] = pd.Series(dtype="object")
+        frame["listing_image_url"] = pd.Series(dtype="object")
+        frame["discogs_thumb_url"] = pd.Series(dtype="object")
         return frame
-    # One cover map for all catalogs — not a per-row scan of every sale.
-    catalogs = sorted(
-        {
-            str(value).strip()
-            for value in frame.get("catalog_number", pd.Series(dtype="object"))
-            if value is not None and str(value).strip()
-        }
+    # Prefer this listing's Discogs/listing thumb; else any sale with the same
+    # folded catalog (SOLL-170 ≡ SOLL170) or a catalog parsed from the title.
+    raw_catalogs: list[str] = []
+    for row in frame.to_dict("records"):
+        for candidate in (
+            row.get("catalog_number"),
+            catalog_token(
+                title=_shelf_text(row.get("listing_title") or row.get("album_title"))
+            ),
+        ):
+            if candidate is not None and str(candidate).strip():
+                raw_catalogs.append(str(candidate).strip())
+    catalogs = sorted(set(raw_catalogs))
+    folded_needed = sorted(
+        {fold_catalog(value) for value in catalogs if fold_catalog(value)}
     )
     covers: dict[str, str] = {}
-    if catalogs:
+    if folded_needed:
         cover_frame = query_dataframe(
             """
-            SELECT DISTINCT ON (sale.effective_catalog_number)
+            SELECT
                 sale.effective_catalog_number AS catalog_number,
                 COALESCE(
                     NULLIF(BTRIM(sale.discogs_thumb_url), ''),
                     NULLIF(BTRIM(sale.image_url), '')
                 ) AS cover_url
             FROM warehouse.auction_collector_effective sale
-            WHERE sale.effective_catalog_number = ANY(:catalogs)
-            ORDER BY sale.effective_catalog_number,
-                     sale.ended_at DESC NULLS LAST
+            WHERE sale.effective_catalog_number IS NOT NULL
+              AND BTRIM(sale.effective_catalog_number) <> ''
+              AND regexp_replace(
+                    upper(sale.effective_catalog_number),
+                    '[^A-Z0-9]',
+                    '',
+                    'g'
+                  ) = ANY(:folded)
+              AND COALESCE(
+                    NULLIF(BTRIM(sale.discogs_thumb_url), ''),
+                    NULLIF(BTRIM(sale.image_url), '')
+                  ) IS NOT NULL
+            ORDER BY sale.ended_at DESC NULLS LAST
             """,
-            {"catalogs": catalogs},
+            {"folded": folded_needed},
         )
         if not cover_frame.empty:
-            covers = {
-                str(row["catalog_number"]).strip(): str(row["cover_url"])
-                for row in cover_frame.to_dict("records")
-                if row.get("catalog_number") not in (None, "")
-                and row.get("cover_url") not in (None, "")
-            }
+            for row in cover_frame.to_dict("records"):
+                key = fold_catalog(str(row.get("catalog_number") or ""))
+                url = row.get("cover_url")
+                if key and url not in (None, "") and key not in covers:
+                    covers[key] = str(url)
+
+    def _owned_cover(row: dict[str, object]) -> str | None:
+        for key in ("discogs_thumb_url", "listing_image_url"):
+            value = row.get(key)
+            if value not in (None, "") and str(value).strip():
+                return str(value).strip()
+        for candidate in (
+            row.get("catalog_number"),
+            catalog_token(
+                title=_shelf_text(row.get("listing_title") or row.get("album_title"))
+            ),
+        ):
+            if candidate is None or not str(candidate).strip():
+                continue
+            hit = covers.get(fold_catalog(str(candidate).strip()))
+            if hit:
+                return hit
+        return None
+
     frame["cover_url"] = [
-        covers.get(str(catalog).strip(), None)
-        if catalog is not None and str(catalog).strip()
-        else None
-        for catalog in frame["catalog_number"]
+        _owned_cover(row) for row in frame.to_dict("records")
     ]
     titles = (
         frame["listing_title"]
@@ -1074,35 +1173,60 @@ def _render_catalog_fill(
         group for group in title_groups if group.pressing_id is not None
     ]
     searchable = [group for group in groups if group.needs_search]
-    if not copyable and not searchable and not title_copyable:
+    leftovers = unmatched_identity_rows(rows)
+    if not copyable and not searchable and not title_copyable and not leftovers:
         return
     sibling_copies = sum(max(len(group.copies) - 1, 0) for group in copyable)
     title_siblings = sum(max(len(group.copies) - 1, 0) for group in title_copyable)
-    st.caption(
-        f"{sibling_copies} copies share a catalog already identified. "
-        f"{title_siblings} copies share a title with a Discogs pressing "
-        "(catalog/matrix reuse, no extra search). "
-        f"{len(searchable)} catalogs still need Discogs. "
-        "Condition stays on each copy."
-    )
-    if not st.button(
-        "Fill same catalogs & titles",
-        key="collection-fill-catalogs",
+    can_fill = bool(copyable or searchable or title_copyable)
+    pending = len(leftovers)
+    fill_col, _ = st.columns([1, 3])
+    with fill_col:
+        if can_fill and st.button(
+            "Fill same catalogs & titles",
+            key="collection-fill-catalogs",
+        ):
+            client = DiscogsClient(timeout=8.0) if searchable else None
+            stats = fill_same_catalog_identities(
+                engine,
+                account_id=account_id,
+                user_id=user_id,
+                rows=rows,
+                client=client,
+                search_missing=bool(searchable),
+            )
+            st.session_state["collection-shelf-fill-status"] = "catalogs-filled"
+            st.session_state["collection-shelf-catalog-stats"] = stats
+            _refresh_shelf()
+    with st.expander(
+        f"Discogs fill · {sibling_copies} catalog · {title_siblings} title"
+        + (f" · {pending} still open" if pending else ""),
+        expanded=False,
     ):
-        return
-    client = DiscogsClient(timeout=8.0) if searchable else None
-    stats = fill_same_catalog_identities(
-        engine,
-        account_id=account_id,
-        user_id=user_id,
-        rows=rows,
-        client=client,
-        search_missing=bool(searchable),
-    )
-    st.session_state["collection-shelf-fill-status"] = "catalogs-filled"
-    st.session_state["collection-shelf-catalog-stats"] = stats
-    _refresh_shelf()
-
+        st.caption(
+            f"{sibling_copies} copies can reuse a catalog already identified. "
+            f"{title_siblings} can reuse a same-title pressing. "
+            f"{len(searchable)} catalogs still need a Discogs search. "
+            "Best effort reads the title and seller description; unique hits only."
+        )
+        if leftovers:
+            preview = "; ".join(
+                (
+                    f"{row['marketplace']}:{row['listing_id']}"
+                    + (f" · {row['catalog']}" if row["catalog"] else "")
+                    + (f" · {row['title']}" if row["title"] else "")
+                )
+                for row in leftovers[:6]
+            )
+            more = (
+                f" (+{len(leftovers) - 6} more)"
+                if len(leftovers) > 6
+                else ""
+            )
+            st.caption(
+                f"{pending} still need a pressing"
+                f"{':' if preview else '.'} {preview}{more}."
+            )
 
 def _sum_amounts(*values: Decimal | None) -> Decimal | None:
     total: Decimal | None = None
@@ -1167,11 +1291,15 @@ def _usd_per_unit(currency: str, note: str, paid_on: date | None) -> Decimal | N
 
 
 def _scan_amount(usd: Decimal | None, amount: object, currency: object) -> str:
-    """Short table cell: dollars when we have them, otherwise the original charge."""
+    """Table cell: keep original yen (or other FX) beside the dollar conversion."""
 
-    if usd is not None:
-        return _money(usd, "USD")
-    return _money(amount, currency)
+    foreign = _money(amount, currency)
+    usd_label = _money(usd, "USD") if usd is not None else ""
+    code = str(currency or "USD").upper()
+    if code != "USD" and foreign and usd_label and foreign != usd_label:
+        # Yen stays the printed hammer; USD is the scan conversion.
+        return f"{foreign} · {usd_label}"
+    return usd_label or foreign
 
 
 def _copy_price_view(row: dict[str, object]) -> dict[str, Any]:
@@ -1241,23 +1369,32 @@ def _copy_price_view(row: dict[str, object]) -> dict[str, Any]:
     package_item = _editor_decimal(row.get("package_item"))
     package_shipping = _editor_decimal(row.get("package_shipping"))
     package_tax = _editor_decimal(row.get("package_tax"))
+    marketplace = str(row.get("marketplace") or "").casefold()
+    is_buyee = marketplace == "buyee"
+    # Domestic / Intl come from Buyee invoices only. Never map eBay package
+    # shipping/tax into those columns — that skewed the shelf grid.
     buyee_lines = []
-    for label, amount in buyee_package_display_lines(
-        note_text,
-        package_shipping=package_shipping,
-        package_tax=package_tax,
-    ):
-        usd = (
-            to_usd(amount, charge_rate) if charge_rate is not None else None
-        )
-        buyee_lines.append(
-            {
-                "label": label,
-                "amount": amount,
-                "usd": usd,
-                "scan": _scan_amount(usd, amount, charge_code),
-            }
-        )
+    if is_buyee:
+        for label, amount in buyee_package_display_lines(
+            note_text,
+            package_shipping=package_shipping,
+            package_tax=package_tax,
+            paid=item_amount,
+            package_item=package_item,
+        ):
+            usd = (
+                to_usd(amount, charge_rate) if charge_rate is not None else None
+            )
+            buyee_lines.append(
+                {
+                    "label": label,
+                    "amount": amount,
+                    "usd": usd,
+                    "scan": _scan_amount(usd, amount, charge_code),
+                }
+            )
+    # Landed keeps domestic on shipping + intl/customs as extras. The Shipping
+    # column scan sums Domestic + Intl for this copy so the grid is not skewed.
     extra_landed: list[tuple[Decimal | None, str, Decimal | None]] = []
     for amount in buyee_package_landed_extras(
         note_text,
@@ -1273,12 +1410,43 @@ def _copy_price_view(row: dict[str, object]) -> dict[str, Any]:
             (item_amount, item_code, item_rate),
             (shipping, charge_code, charge_rate),
             (tax, charge_code, charge_rate),
-            (fees, charge_code, charge_rate),
+            (fees if is_buyee else None, charge_code, charge_rate),
             (discount, charge_code, charge_rate),
             (refund, charge_code, charge_rate),
             *extra_landed,
         )
     )
+    ship_scan_amount = shipping
+    ship_scan_usd = shipping_usd
+    buyee_ship_parts = [
+        line
+        for line in buyee_lines
+        if line["label"] in {"Domestic", "International"}
+        and line.get("amount") is not None
+    ]
+    if buyee_ship_parts:
+        ship_scan_amount = sum(
+            (line["amount"] for line in buyee_ship_parts),
+            Decimal("0"),
+        )
+        if any(line.get("usd") is not None for line in buyee_ship_parts):
+            ship_scan_usd = sum(
+                (
+                    line["usd"] or Decimal("0")
+                    for line in buyee_ship_parts
+                    if line.get("usd") is not None
+                ),
+                Decimal("0"),
+            )
+        else:
+            ship_scan_usd = None
+    # Fees column is Buyee-only (plan/service/clearance). eBay/Discogs keep Tax.
+    fees_scan = (
+        _scan_amount(fees_usd, fees, charge_code)
+        if is_buyee and (fees_usd is not None or fees is not None)
+        else "—"
+    )
+    tax_scan = _scan_amount(tax_usd, shown_tax, charge_code) or "—"
     return {
         "item": item_amount,
         "item_code": item_code,
@@ -1286,22 +1454,24 @@ def _copy_price_view(row: dict[str, object]) -> dict[str, Any]:
         "shipping": shipping,
         "tax": shown_tax,
         "tax_inside": tax_inside,
-        "fees": fees,
+        "fees": fees if is_buyee else None,
         "refund": refund,
         "discount": discount,
         "discount_usd": discount_usd,
         "shipping_usd": shipping_usd,
         "tax_usd": tax_usd,
-        "fees_usd": fees_usd,
+        "fees_usd": fees_usd if is_buyee else None,
         "refund_usd": refund_usd,
         "charge_code": charge_code,
         "landed": landed,
-        "item_scan": _scan_amount(item_usd, item_amount, item_code),
-        "shipping_scan": _scan_amount(shipping_usd, shipping, charge_code),
-        "tax_scan": _scan_amount(tax_usd, shown_tax, charge_code),
-        "fees_scan": _scan_amount(fees_usd, fees, charge_code),
-        "landed_scan": landed,
+        "item_scan": _scan_amount(item_usd, item_amount, item_code) or "—",
+        "shipping_scan": _scan_amount(ship_scan_usd, ship_scan_amount, charge_code)
+        or "—",
+        "tax_scan": tax_scan,
+        "fees_scan": fees_scan,
+        "landed_scan": landed or "—",
         "buyee_lines": buyee_lines,
+        "is_buyee": is_buyee,
     }
 
 
@@ -2834,18 +3004,8 @@ def _show_collected(
     )
     apply_focus = bool(st.session_state.get("collection-shelf-apply-focus"))
     focus = str(st.session_state.get("collection-shelf-focus") or "")
-    show_buyee_split = any(
-        {
-            label
-            for label, _amount in buyee_package_display_lines(
-                _shelf_text(row.get("billing_note")),
-                package_shipping=_editor_decimal(row.get("package_shipping")),
-                package_tax=_editor_decimal(row.get("package_tax")),
-            )
-        }
-        & {"Domestic", "International"}
-        for row in table.to_dict("records")
-    )
+    # Shelf stays inventory-first. Shipping / tax / fees live on the Spend tab
+    # and on the row detail panel when a copy is selected.
     columns: dict[str, object] = {
         "Cover": covers,
         "Artist": (
@@ -2859,85 +3019,36 @@ def _show_collected(
             for row in table.to_dict("records")
         ],
         "Item": table["item_scan"],
-        "Shipping": table["shipping_scan"],
+        "Landed": table["landed_scan"],
+        "Paid on": table["paid_on"],
+        "Delivered": table["delivered_on"],
+        "Type": table["type_scan"],
+        "marketplace": table["marketplace"],
+        "listing_id": table["listing_id"],
+        "row_key": table["row_key"],
+        "__focus_row": [
+            "1" if apply_focus and str(key) == focus else "0"
+            for key in table["row_key"]
+        ],
     }
-    if show_buyee_split:
-        columns["Domestic"] = [_buyee_scan(view, "Domestic") for view in views]
-        columns["Intl"] = [_buyee_scan(view, "International") for view in views]
-    columns["Tax"] = table["tax_scan"]
-    columns["Fees"] = table["fees_scan"]
-    columns["Landed"] = table["landed_scan"]
-    columns["Paid on"] = table["paid_on"]
-    columns["Delivered"] = table["delivered_on"]
-    columns["Type"] = table["type_scan"]
-    columns["marketplace"] = table["marketplace"]
-    columns["listing_id"] = table["listing_id"]
-    columns["row_key"] = table["row_key"]
-    columns["__focus_row"] = [
-        "1" if apply_focus and str(key) == focus else "0"
-        for key in table["row_key"]
-    ]
     display = pd.DataFrame(columns)
     st.caption(
-        "One artist, then the next. The artist you bought first comes first, "
-        "and that artist's oldest copy is first. "
-        "Click a row — the whole album, not one cell. "
-        "The header checkbox selects every copy. "
-        "Shift-click or drag the checkboxes for a run of rows. "
-        "Two or more selected copies can take media type and disc count together. "
-        "Item is the record price. Landed is in US dollars. "
-        "eBay is one Shipping amount. Buyee also lists Domestic (seller to warehouse) "
-        "and Intl (Japan to you) when those lines are on the invoice. "
-        "Yen and other foreign charges stay in the row you click, converted into that dollar total. "
-        "Click a Buyee row for plan, service, clearance, and customs. "
-        "Use Fill in the breakdown under this table. The item price stays as it is."
+        "One artist, then the next — oldest copy first. "
+        "Click a row for shipping, tax, and fees on that copy. "
+        "Spend charts and totals are on the Spend tab."
     )
     money_columns = [
         {
             "field": "Item",
-            "width": 110,
+            "width": 140,
             "type": "rightAligned",
         },
         {
-            "field": "Shipping",
-            "width": 110,
+            "field": "Landed",
+            "width": 120,
             "type": "rightAligned",
         },
     ]
-    if show_buyee_split:
-        money_columns.extend(
-            [
-                {
-                    "field": "Domestic",
-                    "width": 100,
-                    "type": "rightAligned",
-                },
-                {
-                    "field": "Intl",
-                    "width": 100,
-                    "type": "rightAligned",
-                },
-            ]
-        )
-    money_columns.extend(
-        [
-            {
-                "field": "Tax",
-                "width": 100,
-                "type": "rightAligned",
-            },
-            {
-                "field": "Fees",
-                "width": 100,
-                "type": "rightAligned",
-            },
-            {
-                "field": "Landed",
-                "width": 120,
-                "type": "rightAligned",
-            },
-        ]
-    )
     row_count = max(len(display), 1)
     response = AgGrid(
         display,
@@ -2945,38 +3056,52 @@ def _show_collected(
             "columnDefs": [
                 {
                     "field": "Cover",
+                    "headerName": "Cover",
                     "width": 72,
                     "minWidth": 64,
                     "maxWidth": 80,
                     "sortable": False,
+                    "suppressSizeToFit": True,
                     "cellRenderer": _SHELF_COVER_RENDERER,
                 },
                 {
                     "field": "Artist",
+                    "headerName": "Artist",
                     "width": 150,
                     "minWidth": 120,
                 },
                 {
                     "field": "Record",
+                    "headerName": "Record",
                     "flex": 1,
                     "minWidth": 180,
                 },
                 {
                     "field": "Filled",
+                    "headerName": "Filled",
                     "width": 90,
                     "minWidth": 80,
                 },
-                *money_columns,
+                *[
+                    {
+                        **column,
+                        "headerName": column["field"],
+                    }
+                    for column in money_columns
+                ],
                 {
                     "field": "Paid on",
+                    "headerName": "Paid on",
                     "width": 120,
                 },
                 {
                     "field": "Delivered",
+                    "headerName": "Delivered",
                     "width": 120,
                 },
                 {
                     "field": "Type",
+                    "headerName": "Type",
                     "width": 110,
                 },
                 {
@@ -3472,9 +3597,9 @@ def _render_import(account_id: str, user_id: str) -> None:
         run_ebay = st.button(
             "Import eBay",
             key="collection-import-ebay-headed",
-            help="Opens Chrome for purchase history. If eBay asks you to "
-            "sign in, finish it in that window (up to ~5 minutes) — the "
-            "import continues once purchase history loads.",
+            help="Opens Chrome for purchase history. If eBay asks to sign "
+            "in, use password (Need help → Use password instead) — passkey "
+            "does not work in this Chrome. Up to ~10 minutes.",
         )
     force_buyee = st.checkbox(
         "Re-read already ingested Buyee packages",
@@ -4106,35 +4231,46 @@ def _review_purchases(
             f"{len(ready)} ready copies are on hold. "
             "Add or leave out a catalog below — that does not drop the rest."
         )
-    lot_source = [match.purchase for match in matches]
-    lot = next(
-        (
-            purchase
-            for purchase in lot_source
-            if purchase.package_shipping is not None or purchase.package_total is not None
-        ),
-        None,
-    )
-    if lot is not None:
-        currency = lot.paid_currency or "JPY"
-        bits = []
-        if lot.package_shipping is not None:
-            bits.append(f"international shipping {lot.package_shipping:,.0f} {currency}")
-        if lot.package_tax is not None:
-            bits.append(f"customs {lot.package_tax:,.0f} {currency}")
-        if lot.package_total is not None:
-            bits.append(f"grand total {lot.package_total:,.0f} {currency}")
-        tally = lot_tally(lot_source)
-        st.caption(
-            "This lot: "
-            + ", ".join(bits)
-            + ". International is that lot shipping. "
-            "The item price includes 10% consumption tax, shown as Tax included. "
-            "Customs stays on the lot. Domestic shipping is on each record. "
-            + tally.caption()
+    # Buyee lot_tally only — never sum unrelated eBay leftovers against one
+    # package_total (that produced "line sum 572 ≠ grand 51.81" noise).
+    buyee_lot = [
+        match.purchase
+        for match in matches
+        if str(match.purchase.source or "").casefold() == "buyee"
+        and (
+            match.purchase.package_shipping is not None
+            or match.purchase.package_tax is not None
+            or match.purchase.package_total is not None
         )
-        if tally.issues:
-            st.warning(tally.caption())
+    ]
+    if buyee_lot:
+        by_order: dict[str, list] = {}
+        for purchase in buyee_lot:
+            key = str(purchase.order_id or purchase.external_id or "").strip() or "_"
+            by_order.setdefault(key, []).append(purchase)
+        for order_rows in by_order.values():
+            lot = order_rows[0]
+            currency = lot.paid_currency or "JPY"
+            bits = []
+            if lot.package_shipping is not None:
+                bits.append(
+                    f"international shipping {lot.package_shipping:,.0f} {currency}"
+                )
+            if lot.package_tax is not None:
+                bits.append(f"customs {lot.package_tax:,.0f} {currency}")
+            if lot.package_total is not None:
+                bits.append(f"grand total {lot.package_total:,.0f} {currency}")
+            tally = lot_tally(order_rows)
+            st.caption(
+                "This Buyee lot: "
+                + ", ".join(bits)
+                + ". International is that lot shipping. "
+                "The item price includes 10% consumption tax, shown as Tax included. "
+                "Customs stays on the lot. Domestic shipping is on each record. "
+                + tally.caption()
+            )
+            if tally.issues:
+                st.warning(tally.caption())
     if ready:
         inherited = inherit_lot_dates(tuple(match.purchase for match in ready))
         by_id = {purchase.external_id: purchase for purchase in inherited}
@@ -6126,28 +6262,21 @@ def main() -> None:
     ensure_owned_copy_table(engine)
     ensure_collection_bill_tables(engine)
     st.title("My collection")
-    st.caption(
-        "Bring in a saved order page, or log a copy when that history is gone. "
-        "Then see the tracked records that are still missing."
-    )
 
     account_id = str(account.account_id)
     user_id = str(account.user_id)
     if align_lot_dates(engine, account_id=account_id):
         load_collected.clear()
         load_owned.clear()
-    bring_in, log_copy, add_one = st.tabs(
-        ("Bring in purchases", "Log a copy", "Add one copy")
-    )
-    with bring_in:
-        _render_import(account_id, user_id)
-    with log_copy:
-        _render_log(account_id, user_id)
-    with add_one:
-        _render_add_one(account_id, user_id)
 
-    st.divider()
-    st.subheader("Your shelf")
+    view = st.radio(
+        "Collection view",
+        ("Shelf", "Acquisition", "Spend"),
+        horizontal=True,
+        key="collection-main-view",
+        label_visibility="collapsed",
+    )
+
     tracked = enabled_tracked_artist_names(engine, account_id=account_id)
     collected = load_collected(account_id)
     owned = load_owned(account_id)
@@ -6190,29 +6319,31 @@ def main() -> None:
     else:
         missing = pressings
 
-    if tracked:
-        artist = st.selectbox(
-            "Artist",
-            ("All tracked artists", *tracked),
-            key="collection-shelf-artist",
-        )
-        if artist != "All tracked artists":
-            if not collected.empty:
-                collected = collected.loc[
-                    [
-                        _tracked_artist(artist_name, title, (artist,)) == artist
-                        for artist_name, title in zip(
-                            collected["artist_name"],
-                            collected["album_title"],
-                            strict=True,
-                        )
-                    ]
-                ].copy()
-            if not missing.empty:
-                missing = missing.loc[missing["tracked_artist"].eq(artist)].copy()
-
-    shelf_tab, acquisition_tab = st.tabs(("Shelf", "Acquisition"))
-    with shelf_tab:
+    if view == "Shelf":
+        st.caption("Inventory on the shelf — covers, artists, and landed cost.")
+        if tracked:
+            artist = st.selectbox(
+                "Artist",
+                ("All tracked artists", *tracked),
+                key="collection-shelf-artist",
+            )
+            if artist != "All tracked artists":
+                if not collected.empty:
+                    collected = collected.loc[
+                        [
+                            _tracked_artist(artist_name, title, (artist,))
+                            == artist
+                            for artist_name, title in zip(
+                                collected["artist_name"],
+                                collected["album_title"],
+                                strict=True,
+                            )
+                        ]
+                    ].copy()
+                if not missing.empty:
+                    missing = missing.loc[
+                        missing["tracked_artist"].eq(artist)
+                    ].copy()
         collected_tab, missing_tab = st.tabs(
             (
                 f"Collected ({len(collected)})",
@@ -6223,8 +6354,26 @@ def main() -> None:
             _show_collected(collected, account_id=account_id, user_id=user_id)
         with missing_tab:
             _show_missing(missing)
-    with acquisition_tab:
+        return
+
+    if view == "Acquisition":
+        st.caption(
+            "Bring in purchases, then see how the shelf was bought over time."
+        )
+        bring_in, log_copy, add_one = st.tabs(
+            ("Bring in purchases", "Log a copy", "Add one copy")
+        )
+        with bring_in:
+            _render_import(account_id, user_id)
+        with log_copy:
+            _render_log(account_id, user_id)
+        with add_one:
+            _render_add_one(account_id, user_id)
+        st.divider()
         _show_acquisition(collected)
+        return
+
+    render_collection_spend(account_id=account_id)
 
 
 if __name__ == "__main__":

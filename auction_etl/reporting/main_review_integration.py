@@ -367,18 +367,70 @@ def gripsweat_seller_text(page_text: Any) -> str:
     return body.strip()
 
 
+_LABELED_CATALOG = re.compile(
+    r"(?:"
+    r"catalog\s*(?:number|no\.?|num\.?)|"
+    r"cat\.?\s*no\.?|"
+    r"product\s*(?:number|no\.?)|"
+    r"品番|"
+    r"カタログ\s*(?:番号|ナンバー)?"
+    r")"
+    r"[:\s　]*"
+    r"([A-Za-z0-9][A-Za-z0-9./~\- ]{1,24})",
+    re.IGNORECASE,
+)
+
+
+def _labeled_description_catalog(text: str) -> str | None:
+    """Trust an explicit seller label (Catalog number / 品番 / Product number).
+
+    Free-text catalog_token rejects some real prefixes (e.g. PCS) as junk.
+    A labeled line is best-effort evidence from the listing description.
+    """
+
+    match = _LABELED_CATALOG.search(text)
+    if match is None:
+        return None
+    candidate = re.sub(r"\s+", " ", match.group(1)).strip(" .;/|")
+    if not candidate:
+        return None
+    # Drop trailing condition prose glued onto the token.
+    candidate = re.split(r"\s*/\s*|\s+[Jj]acket\b|\s+[Dd]isc\b", candidate, maxsplit=1)[
+        0
+    ].strip()
+    parsed = catalog_token(title=candidate)
+    if parsed:
+        return parsed
+    # Labeled text still wins over false-prefix junk filters when it looks
+    # like LETTERS + digits (PCS 7088, SSAR-012).
+    folded = re.sub(r"[^A-Za-z0-9~]", "", candidate).upper()
+    letter_num = re.fullmatch(r"([A-Z]{2,6})(\d{2,5}[A-Z]?(?:~\d{1,4})?)", folded)
+    if letter_num is None:
+        return None
+    head, tail = letter_num.group(1), letter_num.group(2)
+    if "~" in tail:
+        left, right = tail.split("~", 1)
+        return f"{head}-{left}~{right}"
+    return f"{head}-{tail}"
+
+
 def description_catalog(text: Any) -> str | None:
     """A catalog printed in the seller's description.
 
     A Gripsweat page is cut down to the seller text first, so the price and
     the feedback count are not read as a catalog. A stored description that
-    is already just that text is read as-is.
+    is already just that text is read as-is. Explicit labels (Catalog number,
+    品番, Product number) are preferred over free-text guesses.
     """
     raw = str(text or "").strip()
     if not raw:
         return None
     seller = gripsweat_seller_text(raw)
-    return catalog_token(title=seller or raw)
+    body = seller or raw
+    labeled = _labeled_description_catalog(body)
+    if labeled:
+        return labeled
+    return catalog_token(title=body)
 
 
 def _collector_values(

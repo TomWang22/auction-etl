@@ -187,6 +187,19 @@ def test_activity_sort_places_new_unclosed_rows_first() -> None:
     ] == "added"
 
 
+def test_description_catalog_trusts_seller_labels() -> None:
+    from auction_etl.reporting.main_review_integration import description_catalog
+
+    assert (
+        description_catalog(
+            "Condition Details\nCatalog number PCS 7088\n/ Jacket: EX-"
+        )
+        == "PCS-7088"
+    )
+    assert description_catalog("○品番TACL-2400\n《コンディション》") == "TACL-2400"
+    assert description_catalog("○Product number MHCL-251~274") == "MHCL-251~274"
+
+
 def test_gripsweat_description_catalog_ignores_the_sold_price() -> None:
     from auction_etl.reporting.main_review_integration import (
         description_catalog,

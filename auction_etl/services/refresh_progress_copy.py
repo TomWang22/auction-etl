@@ -37,6 +37,14 @@ def marketplace_card_captions(
         cleaned = reason.strip()
         if cleaned:
             lines.append(cleaned)
+        elif state == "authentication_required":
+            lines.append(
+                "Sign in in the opened browser window, then retry."
+            )
+        elif state == "unavailable":
+            lines.append(
+                "Signed-in session could not be used this run."
+            )
 
     cleaned_identity = identity_caption.strip()
     if cleaned_identity:

@@ -17,13 +17,14 @@ BUYEE_PDFOUTPUT_TEMPLATE = (
 
 _PACKAGE_ID_RE = re.compile(r"\bK\d{7,}\b")
 _SHIPPED_RE = re.compile(
-    r"Date\s*Shipped\s*[:：]\s*([0-9]{4}[-/][0-9]{1,2}[-/][0-9]{1,2})",
+    r"Date\s*Shipped\s*[:：]?\s*([0-9]{4}[-/][0-9]{1,2}[-/][0-9]{1,2})",
     re.IGNORECASE,
 )
 _TRACKING_RE = re.compile(
-    r"International\s+Shipping\s+Number\s*[:：]\s*(?:<[^>]+>\s*)*([A-Za-z0-9]+)",
+    r"International\s+Shipping\s+Number\s*[:：]?\s*([A-Za-z0-9]+)",
     re.IGNORECASE,
 )
+_TAG_RE = re.compile(r"<[^>]+>")
 _PDF_HREF_RE = re.compile(
     r"""(?:href|src)\s*=\s*["']([^"']*mybaggages/pdfoutput/(K\d{7,})[^"']*)["']""",
     re.IGNORECASE,
@@ -73,11 +74,12 @@ def _parse_day(raw: str | None) -> date | None:
     return None
 
 
-def _chunk_packages(html: str) -> list[tuple[str, str]]:
-    """Split page text into (package_id, chunk) pairs.
+def _chunk_packages(html: str) -> list[tuple[str, str, str]]:
+    """Split page text into (package_id, header, body) triples.
 
-    A package id repeats inside its card (header, pdf link). Chunks run from
+    A package id repeats inside its card (header, pdf link). Body runs from
     the first sighting of an id to the first sighting of the *next* distinct id.
+    Header is the text immediately above that id (ship date / tracking).
     """
 
     text = unescape(html or "")
@@ -94,10 +96,24 @@ def _chunk_packages(html: str) -> list[tuple[str, str]]:
         seen.add(package_id)
         first_pos.append((package_id, match.start()))
 
-    chunks: list[tuple[str, str]] = []
+    chunks: list[tuple[str, str, str]] = []
+    header_lookback = 1_800
     for index, (package_id, start) in enumerate(first_pos):
-        end = first_pos[index + 1][1] if index + 1 < len(first_pos) else len(text)
-        chunks.append((package_id, text[start:end]))
+        end = (
+            first_pos[index + 1][1]
+            if index + 1 < len(first_pos)
+            else len(text)
+        )
+        # Date Shipped / tracking sit above the package number on live cards.
+        # Bound the header by the previous package id so prior ship dates
+        # cannot attach to the next card.
+        if index == 0:
+            header_start = max(0, start - header_lookback)
+        else:
+            header_start = first_pos[index - 1][1]
+        header = text[header_start:start]
+        body = text[start:end]
+        chunks.append((package_id, header, body))
     return chunks
 
 
@@ -125,13 +141,36 @@ def parse_buyee_mybaggages_html(html: str) -> tuple[BuyeePackageRef, ...]:
     }
 
     packages: list[BuyeePackageRef] = []
-    for package_id, chunk in _chunk_packages(text):
-        shipped_match = _SHIPPED_RE.search(chunk)
-        tracking_match = _TRACKING_RE.search(chunk)
+    for package_id, header, body in _chunk_packages(text):
+        # Live cards: Date Shipped / tracking above the package number.
+        # Fixture cards: those labels sit in the body under the package number.
+        plain_header = re.sub(r"\s+", " ", _TAG_RE.sub(" ", header))
+        header_tail = plain_header[-400:] if plain_header else ""
+        # Stop before the next card's Date Shipped header: that text sits
+        # after this package's pdfoutput link on the live Delivery page.
+        pdf_mark = re.search(
+            rf"pdfoutput/{re.escape(package_id)}",
+            body,
+            flags=re.IGNORECASE,
+        )
+        body_region = body[: pdf_mark.end()] if pdf_mark else body
+        plain_body = re.sub(r"\s+", " ", _TAG_RE.sub(" ", body_region))
+        # Prefer body labels (fixture) then header labels (live Delivery).
+        body_shipped = _SHIPPED_RE.search(plain_body)
+        body_tracking = _TRACKING_RE.search(plain_body)
+        shipped_match = body_shipped or _SHIPPED_RE.search(header_tail)
+        tracking_match = body_tracking or _TRACKING_RE.search(header_tail)
         shipped_on = _parse_day(shipped_match.group(1) if shipped_match else None)
         tracking = tracking_match.group(1) if tracking_match else None
-        item_count = _item_count_in_chunk(chunk)
-        billable = shipped_on is not None or bool(tracking)
+        item_count = _item_count_in_chunk(body_region)
+        has_pdf = package_id in pdf_by_id
+        # Delivery cards expose pdfoutput; in-storage/waiting cards do not.
+        # Body ship/track covers the sample fixture (no pdf on waiting cards).
+        billable = (
+            has_pdf
+            or body_shipped is not None
+            or body_tracking is not None
+        )
         packages.append(
             BuyeePackageRef(
                 package_id=package_id,

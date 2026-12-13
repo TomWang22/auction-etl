@@ -66,6 +66,32 @@ def test_new_copy_tracked_artist_is_auto_shelf() -> None:
     assert decision.outcome == "auto_shelf"
 
 
+def test_new_copy_uses_pressing_artist_when_title_is_terse() -> None:
+    from auction_etl.services.collection_shelf import PressingChoice
+
+    decision = decide_sync_outcome(
+        _match(
+            "new_copy",
+            _purchase(
+                source="ebay",
+                external_id="336089377666",
+                title="Momoe Legend Model Number 00AH 1021 5 CBS SONY",
+                catalog_number="00AH-1021",
+            ),
+            pressings=(
+                PressingChoice(
+                    pressing_id=285,
+                    catalog_number="00AH 1021~5",
+                    artist_name="山口百恵",
+                    album_title="Star Legend",
+                ),
+            ),
+        ),
+        tracked_names=TRACKED,
+    )
+    assert decision.outcome == "auto_shelf"
+
+
 def test_new_copy_unknown_artist_is_review() -> None:
     decision = decide_sync_outcome(
         _match("new_copy", _purchase(title="Random Jazz Quartet live LP")),

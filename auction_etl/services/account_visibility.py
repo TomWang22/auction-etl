@@ -276,7 +276,12 @@ def attach_development_warehouse_visibility(
                 {"account_id": account_uuid},
             ).scalar_one()
         )
-        for marketplace in ("buyee", "ebay"):
+        for marketplace in (
+            "buyee",
+            "ebay",
+            "yahoo_auction",
+            "yahoo_fleamarket",
+        ):
             connection.execute(
                 text(NATIVE_VISIBILITY_SQL),
                 {

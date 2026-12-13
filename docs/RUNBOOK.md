@@ -34,11 +34,17 @@ See also [`ENGINEERING.md`](ENGINEERING.md).
 - **Cause:** Watchlist identities upserted fine; HTTPS detail hit WAF; `--skip-buyee-detail` skipped headed fallback but the runner still treated detail status ≠ 0 as a hard stop.
 - **Fix:** With `--skip-buyee-detail`, skip HTTPS detail + WAF fallback entirely after identity sync (degraded, not failed) so later marketplaces still run. Identities already in `warehouse.auction`; detail remains optional enrichment.
 
+### Refresh shows Failed after “Refresh completed” / doctor PASS (2026-12-13)
+
+- **Symptom:** Marketplaces mostly green (Buyee new rows, eBay/Gripsweat/Yahoo done; フリマ may be rate-limited orange), log prints `Refresh completed` + doctor PASS + backup, then UI **Failed** with `Canonical marketplace runner failed with status 1` and `ERROR: Tracked repository content changed during source refresh.`
+- **Cause:** Multisource round hashed `git diff HEAD` before/after. Editing tracked files during a long local refresh (or any dirty worktree drift) made the hashes differ and hard-failed the parent after successful ingest.
+- **Fix:** Treat tracked-hash drift as a **WARNING** only; keep `tracked_hash_before/after` in the result JSON. Do not fail the round. Restart the local refresh worker so the next job picks up the change.
+
 ### Buyee zero watchlist links abort refresh (2026-12-13)
 
 - **Symptom:** UI “Latest refresh · Failed”, only Buyee red; eBay/Gripsweat/Yahoo “not run”. Log: `BuyeeHttpCrawlError: Buyee authenticated watchlist contained zero auction links.` Evidence HTML is AWS WAF challenge.
-- **Cause:** Authenticated Buyee crawl hard-failed on empty/WAF watchlist and stopped the multisource runner before later marketplaces.
-- **Fix:** Soft-fail Buyee watchlist crawl (`allow_failure=True` → `BUYEE_WATCHLIST_UNAVAILABLE` / degraded) and continue eBay → Gripsweat → Yahoo. Buyee remains optional/legacy.
+- **Cause:** Cookie-only HTTPS hit AWS WAF (`HTTP 202` challenge / expired `aws-waf-token`) and was misread as an empty authenticated closed watchlist. Active “Non end” items are unrelated — comps crawl `/myorders/watchlist/closed` only.
+- **Fix:** Soft-fail so later marketplaces continue. Prefer recovery: headed Buyee owner `verify_closed_watchlist --skip-http-preflight` rewrites storage state (fresh WAF token), then HTTPS crawl/owner `crawl_closed_watchlist` can succeed. Refresh now auto-recovers ACCESS_BLOCKED via that owner path before marking Buyee unavailable.
 
 ### Refresh UI shows 3 of 5 / Yahoo grey while warehouse grew (2026-11-20)
 
@@ -48,9 +54,9 @@ See also [`ENGINEERING.md`](ENGINEERING.md).
 
 ### Yahoo フリマ detail HTTP 429 / sticky rate limit
 
-- **Symptom:** Flea item pages return 429 after a short burst; search pages still 200.
-- **Cause:** Host rate limit on `paypayfleamarket.yahoo.co.jp` item URLs under parallel/paced detail.
-- **Fix:** Production ingest is **search-only** for フリマ. Do not re-enable flea detail crawl. Soft-fail as `rate_limited`; keep novelty watermark. Auction detail HTTPS remains OK (~1.5s p50).
+- **Symptom:** Flea item pages return 429 after a short burst; search pages still 200. Refresh UI sticks on Yahoo フリマ “Looking for new sales…” for many minutes.
+- **Cause:** Host rate limit on `paypayfleamarket.yahoo.co.jp` item URLs. Refresh was also running opaque-seller **detail** enrich after search, which sleeps 10→80s on each 429 and looked hung.
+- **Fix:** Production refresh is **search-only** for フリマ (`seller_enrich_skipped`). Do not re-enable flea detail crawl/enrich in the refresh path. Soft-fail search 429 as `rate_limited`; keep novelty watermark. Auction detail HTTPS remains OK (~1.5s p50). Offline drain: `enrich_all_opaque_yahoo_fleamarket_sellers`.
 
 ### Yahoo auction∩fleamarket duplicate listing ids
 

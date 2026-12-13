@@ -67,9 +67,12 @@ _KEEP_MEDIA = frozenset(
     }
 )
 _EXTRA_NON_MUSIC = re.compile(
-    r"\bpin\s*-?\s*ups?\b|\bpins?\b|ピンナップ|缶バッジ",
+    r"\bpin\s*-?\s*ups?\b|\bpins?\b|ピンナップ|缶バッジ|"
+    r"\binflatable\b|\bbounce\s+horse\b|\bplush\b|\bstuffed\s+animal\b|"
+    r"\btoy\b|\bdoll\b|\bfigurine\b",
     re.IGNORECASE,
 )
+_EBAY_ORDER_ID_TITLE = re.compile(r"^\d{2}-\d{5}-\d{5}$")
 _EBAY_HREF = re.compile(r"/itm/(?:[^\"'\s<>]*/)?(\d{9,13})\b", re.IGNORECASE)
 _EBAY_LABEL = re.compile(r"item\s*number\s*[:#]?\s*(\d{9,13})\b", re.IGNORECASE)
 _BUYEE_HREF = re.compile(r"auction/([a-z]\d{8,})\b", re.IGNORECASE)
@@ -91,9 +94,15 @@ _USD = re.compile(
 )
 _YEN = re.compile(r"(?:¥|￥|JPY)\s*([0-9][0-9,]*)", re.IGNORECASE)
 _YEN_SUFFIX = re.compile(r"([0-9][0-9,]*)\s*円")
+# Prefer Sold by / 出品者. Bare "Seller …" matches feedback chrome
+# ("Seller 99.4% positive") and app promos ("Seller protections").
 _SELLER = re.compile(
-    r"(?:seller(?:\s+username)?|sold by|出品者)\s*[:：]?\s*"
+    r"(?:sold by|出品者)\s*[:：]?\s*"
     r"([A-Za-z0-9._-]{2,64})",
+    re.IGNORECASE,
+)
+_EBAY_SOLD_BY_NEXT_LINE = re.compile(
+    r"Sold by\s*[:：]?\s*[\n\r]+\s*([A-Za-z0-9._-]{2,64})",
     re.IGNORECASE,
 )
 _MONTHS = {
@@ -2426,14 +2435,59 @@ _EBAY_SKIP_LINE = re.compile(
     r"view order details|view similar|more actions|resell|"
     r"return window closed|returns not accepted|item number:|"
     r"leave feedback|quantity|combined shipping|order info|time placed|"
-    r"tracking details|number\s+\d{10,}|total\s+\$)\b",
+    r"tracking details|number\s+\d{10,}|total\s+\$|"
+    r"purchase protections?|more like this)\b",
     re.IGNORECASE,
 )
 _EBAY_CHROME_IN_LINE = re.compile(
     r"how do you like our order details|view similar items|leave feedback|"
     r"tell us what you think|return window closed|buy again|contact seller|"
     r"amount paid|total refunded|you got a refund|time placed|order info|"
-    r"tracking details|number\s+\d{10,}",
+    r"tracking details|number\s+\d{10,}|"
+    r"purchase protections?|more like this|"
+    r"listing is easy|faster than ever in the app|"
+    r"step completed|tracking available|"
+    r"seller protections? and secure payments|"
+    r"download the app|list an item",
+    re.IGNORECASE,
+)
+_EBAY_HISTORY_TAIL_CUT = re.compile(
+    r"(?:^|\n)\s*(?:Purchase protections?|More like this|View similar items|"
+    r"Buy it again|Sponsored)\b",
+    re.IGNORECASE,
+)
+_EBAY_FAKE_SELLERS = frozenset(
+    {
+        "protections",
+        "protection",
+        "ebay",
+        "ebay.com",
+        "with",
+        "center",
+        "positive",
+        "feedback",
+    }
+)
+_EBAY_TITLE_UI_PREFIX = re.compile(
+    r"^(?:Cancel editing note\s*[-–—:]\s*)+",
+    re.IGNORECASE,
+)
+# Sticky "More like this" / recommendation promo title.
+_EBAY_PROMO_TITLE = re.compile(
+    r"10亿个掌声|"
+    r"Exclusive Limited Edition\s+12in\s*Gift|"
+    r"Black Vinyl LP Record\s+10亿",
+    re.IGNORECASE,
+)
+# Order-detail pages embed a huge "similar items" carousel of /itm/ links.
+_EBAY_PAGE_TAIL_CUT = re.compile(
+    r"(?:^|\n)\s*(?:"
+    r"Compare with similar items|"
+    r"Frequently Bought Together|"
+    r"\(0\)\s*Detail\(s\) of\b|"
+    r"Seller\s+\d+(?:\.\d+)?%\s*positive|"
+    r"Seller\s+with\s+\d+%\s*positive feedback"
+    r")",
     re.IGNORECASE,
 )
 _BUYEE_ORDER_ID = re.compile(r"\b(R\d{8,})\b")
@@ -2492,12 +2546,7 @@ def _ebay_order_history_rows(plain: str) -> list[ParsedPurchase]:
         if external_id in seen:
             continue
         seen.add(external_id)
-        seller_match = _SELLER.search(chunk) or re.search(
-            r"Sold by:\s*([A-Za-z0-9._-]{2,64})",
-            chunk,
-            re.IGNORECASE,
-        )
-        seller = seller_match.group(1) if seller_match else ""
+        seller = _ebay_extract_seller(chunk)
         paid_on = _ebay_order_date(chunk)
         order_id = number.group(1) if number is not None else ""
         sold_items = _ebay_history_sold_items(chunk)
@@ -2510,17 +2559,20 @@ def _ebay_order_history_rows(plain: str) -> list[ParsedPurchase]:
                     continue
                 if index:
                     seen.add(item_id)
+                cleaned_title = _ebay_clean_title(item_title)
+                if ebay_title_is_promo(cleaned_title) or not cleaned_title:
+                    continue
                 rows.append(
                     ParsedPurchase(
                         source="ebay",
                         external_id=item_id,
-                        title=item_title,
-                        seller=item_seller or seller,
+                        title=cleaned_title,
+                        seller=_ebay_clean_seller(item_seller) or seller,
                         paid_amount=amount,
                         paid_currency=currency,
                         paid_on=paid_on,
                         delivered_on=ebay_delivered_on(chunk, paid_on=paid_on),
-                        catalog_number=catalog_token(title=item_title),
+                        catalog_number=catalog_token(title=cleaned_title),
                         billing_note=_history_order_note(chunk, amount),
                         order_id=order_id,
                     )
@@ -2546,7 +2598,20 @@ def _ebay_order_history_rows(plain: str) -> list[ParsedPurchase]:
             without_total = _EBAY_ORDER_TOTAL.sub(" ", chunk)
             amount, currency = _money(without_total, default_currency="USD")
             note = _history_order_note(chunk, amount)
-        title = _order_title(chunk, _EBAY_SKIP_LINE)
+        # Prefer the Sold-by card title. Longest-CJK across the whole chunk
+        # steals eBay "More like this" promos (the 12in Gift Black Vinyl).
+        if sold_items:
+            item_title, sold_amount, item_seller, sold_currency = sold_items[0]
+            title = _ebay_clean_title(item_title)
+            seller = _ebay_clean_seller(item_seller) or seller
+            if detail["item"] is None and sold_amount is not None:
+                amount = sold_amount
+                currency = sold_currency
+                note = _history_order_note(chunk, amount)
+        else:
+            title = _order_title(chunk, _EBAY_SKIP_LINE)
+        if ebay_title_is_promo(title) or not title:
+            continue
         rows.append(
             ParsedPurchase(
                 source="ebay",
@@ -2565,13 +2630,44 @@ def _ebay_order_history_rows(plain: str) -> list[ParsedPurchase]:
     return rows
 
 
-# Sticky "More like this" / recommendation promo title.
-_EBAY_PROMO_TITLE = re.compile(
-    r"10亿个掌声|"
-    r"Exclusive Limited Edition\s+12in\s*Gift|"
-    r"Black Vinyl LP Record\s+10亿",
-    re.IGNORECASE,
-)
+def _ebay_clean_seller(raw: str | None) -> str:
+    """Drop eBay chrome mistaken for a seller username."""
+
+    seller = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if not seller:
+        return ""
+    if seller.casefold() in _EBAY_FAKE_SELLERS:
+        return ""
+    if re.fullmatch(r"\d+(?:\.\d+)?", seller):
+        return ""
+    if re.search(r"positive|feedback|protection", seller, re.IGNORECASE):
+        return ""
+    return seller
+
+
+def _ebay_extract_seller(chunk: str) -> str:
+    """Sold-by username, including the Sold by\\nusername detail layout."""
+
+    match = _SELLER.search(chunk or "")
+    if match is not None:
+        cleaned = _ebay_clean_seller(match.group(1))
+        if cleaned:
+            return cleaned
+    next_line = _EBAY_SOLD_BY_NEXT_LINE.search(chunk or "")
+    if next_line is not None:
+        return _ebay_clean_seller(next_line.group(1))
+    return ""
+
+
+def _ebay_clean_title(raw: str | None) -> str:
+    """Strip eBay order-details UI prefixes from a listing title."""
+
+    title = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if not title:
+        return ""
+    title = _EBAY_TITLE_UI_PREFIX.sub("", title).strip(" -–—:")
+    title = re.sub(r"\s*Unit price\b.*$", "", title, flags=re.IGNORECASE).strip()
+    return title
 
 
 def ebay_title_is_promo(title: str | None) -> bool:
@@ -2627,6 +2723,22 @@ def ebay_title_needs_history_fallback(title: str | None) -> bool:
         return True
     return False
 
+
+def _ebay_trim_page(plain: str) -> str:
+    """Drop similar-item / feedback-carousel chrome from an eBay page."""
+
+    cut = _EBAY_PAGE_TAIL_CUT.search(plain or "")
+    return plain[: cut.start()] if cut is not None else plain
+
+
+def _ebay_looks_like_order_detail(plain: str) -> bool:
+    lower = (plain or "").casefold()
+    return (
+        "time placed" in lower
+        or "item info" in lower
+        or "unit price" in lower
+        or ("order number" in lower and "item number" in lower)
+    )
 
 
 def _ebay_order_date(chunk: str) -> date | None:
@@ -2691,7 +2803,10 @@ def _ebay_history_sold_items(
         ):
             continue
         currency = "AUD" if money.group(1).upper() == "AU" else "USD"
-        found.append((title, amount, sold.group(1), currency))
+        seller = _ebay_clean_seller(sold.group(1))
+        if not seller:
+            continue
+        found.append((title, amount, seller, currency))
     return found
 
 
@@ -2801,12 +2916,42 @@ def listing_title_is_chrome(title: str | None) -> bool:
         return False
     if _EBAY_CHROME_IN_LINE.search(text):
         return True
+    if _EBAY_ORDER_ID_TITLE.fullmatch(text):
+        return True
     return bool(re.match(r"^(fee\.\s*)?item number:", text, re.IGNORECASE))
 
 
 _CJK_TITLE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff]")
 _OCR_JUNK_MARK = re.compile(r"[|«»©]|P<\s|\b12s[Iil1tl]\b", re.IGNORECASE)
 _TITLE_CASE_WORD = re.compile(r"\b[A-Z][a-z]{3,}\b")
+# ALL-CAPS Buyee lines (CBS SONY … LP) are not OCR stew — drop label/format
+# tokens before the caps-run heuristic.
+_OCR_CAPS_SKIP = frozenset(
+    {
+        "LP",
+        "EP",
+        "CD",
+        "CDS",
+        "DVD",
+        "CBS",
+        "SONY",
+        "RCA",
+        "EMI",
+        "BMG",
+        "AT",
+        "THE",
+        "AND",
+        "OF",
+        "FOR",
+        "FROM",
+        "WITH",
+        "VOL",
+        "VOLS",
+        "HIT",
+        "HITS",
+        "SET",
+    }
+)
 _EBAY_TAX_LAW_CHROME = re.compile(
     r"\*?\s*We're required by law.*$",
     re.IGNORECASE,
@@ -2861,7 +3006,11 @@ def listing_title_is_ocr_junk(title: str | None) -> bool:
         text,
     ):
         return True
-    caps = re.findall(r"\b[A-Z]{2,5}\b", text)
+    caps = [
+        word
+        for word in re.findall(r"\b[A-Z]{2,5}\b", text)
+        if word not in _OCR_CAPS_SKIP
+    ]
     return len(caps) >= 3 and len(long_words) <= 1
 
 
@@ -2874,7 +3023,10 @@ def _listing_catalog(title: str | None) -> str | None:
 
 
 def _order_title(chunk: str, skip: re.Pattern[str]) -> str:
-    lines = [re.sub(r"\s+", " ", line).strip() for line in chunk.splitlines()]
+    # Cut promo / protection tails so "More like this" CJK titles cannot win.
+    cut = _EBAY_HISTORY_TAIL_CUT.search(chunk or "")
+    body = chunk[: cut.start()] if cut is not None else chunk
+    lines = [re.sub(r"\s+", " ", line).strip() for line in body.splitlines()]
     kept: list[str] = []
     for line in lines:
         if _EBAY_CHROME_IN_LINE.search(line):
@@ -2904,11 +3056,12 @@ def _order_title(chunk: str, skip: re.Pattern[str]) -> str:
         return ""
     cjk = [line for line in kept if _CJK_TITLE.search(line)]
     chosen = max(cjk or kept, key=len)[:180]
-    return re.sub(
+    cleaned = re.sub(
         r"\s*\$\s*[0-9][0-9,]*(?:\.[0-9]{2})?\s*$",
         "",
         chosen,
     ).strip()
+    return _ebay_clean_title(cleaned)
 
 
 _OCR_MONEY = r"(?:(?:US|AU)\s*)?\$?\s*([0-9][0-9,]*(?:\.[0-9]{2})?)"
@@ -3284,8 +3437,7 @@ def _ebay_combined_item_rows(
         shipping=shipping,
         tax=tax,
     )
-    seller_match = _SELLER.search(plain)
-    seller = seller_match.group(1) if seller_match else ""
+    seller = _ebay_extract_seller(plain)
     paid_on = _ebay_paid_on(plain)
     order_id = _ebay_order_id(plain, found)
     rows: list[ParsedPurchase] = []
@@ -3294,18 +3446,21 @@ def _ebay_combined_item_rows(
     for (item_id, amount, title), share, refund_share, discount_share in zip(
         found, shares, refund_shares, discount_shares, strict=False
     ):
+        cleaned_title = _ebay_clean_title(title)
+        if ebay_title_is_promo(cleaned_title) or not cleaned_title:
+            continue
         ship_share, tax_share, _fees = share
         rows.append(
             ParsedPurchase(
                 source="ebay",
                 external_id=item_id,
-                title=title,
+                title=cleaned_title,
                 seller=seller,
                 paid_amount=amount,
                 paid_currency=currency,
                 paid_on=paid_on,
                 delivered_on=ebay_delivered_on(plain, paid_on=paid_on),
-                catalog_number=_listing_catalog(title),
+                catalog_number=_listing_catalog(cleaned_title),
                 billing_note=_charge_note(
                     (
                         ("Shipping", ship_share),
@@ -3342,11 +3497,8 @@ def _ebay_detail_rows(plain: str) -> list[ParsedPurchase]:
     detail = _ebay_detail_amounts(plain)
     numbered = list(_EBAY_ITEM_NUMBER.finditer(plain))
     item = detail["item"]
-    if (
-        item is None
-        and numbered
-        and (detail["shipping"] is not None or detail["tax"] is not None)
-    ):
+    if item is None and numbered:
+        # Order details often label only Unit price / Total, not "Item price".
         skip = {
             value
             for value in (detail["shipping"], detail["tax"], detail["total"])
@@ -3367,15 +3519,16 @@ def _ebay_detail_rows(plain: str) -> list[ParsedPurchase]:
         external_id = numbered[0].group(1)
     else:
         external_id = f"detail:{_plain_amount(item)}:{_plain_amount(total)}"
-    seller_match = _SELLER.search(plain)
-    title = _order_title(plain, _EBAY_SKIP_LINE)
+    title = _ebay_clean_title(_order_title(plain, _EBAY_SKIP_LINE))
+    if ebay_title_is_promo(title) or not title:
+        return []
     currency = _ebay_charge_currency(plain)
     return [
         ParsedPurchase(
             source="ebay",
             external_id=external_id,
             title=title,
-            seller=seller_match.group(1) if seller_match else "",
+            seller=_ebay_extract_seller(plain),
             paid_amount=item,
             paid_currency=currency,
             paid_on=_ebay_paid_on(plain),
@@ -3710,14 +3863,22 @@ def buyee_package_display_lines(
     *,
     package_shipping: Decimal | None = None,
     package_tax: Decimal | None = None,
+    paid: Decimal | None = None,
+    package_item: Decimal | None = None,
 ) -> tuple[tuple[str, Decimal], ...]:
-    """Per-copy Buyee fees, plus the lot's international postage and customs."""
+    """Per-copy Buyee fees, plus this copy's share of lot intl/customs.
+
+    Never put the full package international total on every row — that
+    inflated Intl/Landed and skewed the shelf grid.
+    """
 
     by_label = dict(buyee_invoice_lines(note))
-    if package_shipping is not None:
-        by_label["International"] = package_shipping
-    if package_tax is not None:
-        by_label["Customs"] = package_tax
+    intl_share = package_charge_share(paid, package_item, package_shipping)
+    if intl_share is not None:
+        by_label["International"] = intl_share
+    customs_share = package_charge_share(paid, package_item, package_tax)
+    if customs_share is not None:
+        by_label["Customs"] = customs_share
     if not by_label:
         return ()
     order = (
@@ -6327,7 +6488,13 @@ def _buyee_bill_note(chunk: str) -> str:
 
 
 def _ebay_rows(raw: str) -> list[ParsedPurchase]:
-    plain = _plain_text(raw)
+    plain = _ebay_trim_page(_plain_text(raw))
+    # Order-detail pages also contain dozens of recommendation /itm/ links.
+    # Prefer the detail parser once the carousel chrome is trimmed.
+    if _ebay_looks_like_order_detail(plain):
+        detail = _ebay_detail_rows(plain)
+        if detail:
+            return detail
     combined = _ebay_combined_item_rows(plain)
     if combined:
         return combined

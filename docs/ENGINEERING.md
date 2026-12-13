@@ -2,8 +2,10 @@
 
 Single local product: one collector’s Yahoo Auctions / Yahoo フリマ / eBay /
 Gripsweat sales (Buyee optional legacy) in one PostgreSQL warehouse, reviewed
-in Streamlit. This document is the high-level map of stack, scrape, intake,
-duplicates, and how to survive site layout changes.
+in Streamlit. Purchases land from eBay / Buyee / Record City on My collection;
+My collection → Spend is the expense view. This document is the high-level map
+of stack, scrape, intake, duplicates, rate limits, and how to survive site
+layout changes.
 
 Companion ops history: [`RUNBOOK.md`](RUNBOOK.md). Architecture history:
 [`ARCHITECTURE.md`](ARCHITECTURE.md).
@@ -46,7 +48,8 @@ Identity is always **`(marketplace, listing_id)`**. Money and media ride on that
 ```text
 app/                          Streamlit pages
   collector_review.py         Review marketplace sales
-  pages/17_My_Collection.py   Paid shelf + bills + acquisition charts
+  pages/17_My_Collection.py   Shelf / Acquisition / Spend views
+  app/collection_spend_view.py Spend line charts + platform filter
   pages/3_Latest_Auction_Refresh.py
 auction_etl/
   browser/                    Chrome owner clients, defaults
@@ -64,6 +67,7 @@ auction_etl/
   reporting/                  Review dataset integration
 scripts/
   start-local.sh              Colima + db create/restore + Streamlit
+  restart-local.sh            Backup first (if DB up), then start-local
   backup-auction-warehouse.sh RP-style dump + indexes.tsv + newest-only prune
   enforce-local-warehouse-tuning.sh
   run_latest_auction_refresh.py
@@ -80,7 +84,7 @@ scripts/
 | Area | What the operator gets |
 | --- | --- |
 | **Review** | Search/filter sales; grades; Discogs fill; scenes; bulk lots |
-| **My collection** | Headed Buyee/eBay purchase import + file drop; Leave out / dismiss; Record City bulk invoices; shelf anatomy; Discogs; charts |
+| **My collection** | Views: **Shelf** (inventory), **Acquisition** (import), **Spend** (line charts + platform filter + expense table). Headed Buyee/eBay import; Record City bulk; Discogs fill |
 | **Latest refresh** | Kick / watch eBay+Gripsweat+Yahoo Auctions+Yahoo フリマ (Buyee optional) |
 | **Tracked artists** | Scope which artists drive eBay/Gripsweat/Yahoo JP search |
 | **Pressing library** | Reference pressings, evidence, matrices |
@@ -335,6 +339,7 @@ Do **not** “fix” scrape failures by enabling headless or by pointing cloud h
 - Warehouse key is **listing id**, not title. Two sales of the same album are two rows (correct for market history).
 - Discogs matching folds title/artist aliases via `canonical_title_key` / `canonical_artist_key` so identity fill does not invent a second pressing for “鄧麗君” vs “Teresa Teng”.
 - **My collection:** same **catalog** (folded) or same **canonical title** (+ artist) can inherit Discogs identity — including `matrix_number` already stored from the Discogs API — across copies without another HTTP call; condition stays per copy.
+- Leftover shelf copies: best-effort catalog from listing title, seller description labels (`Catalog number` / `品番` / `Product number`), or a known album map; then **one** Discogs search auto-applies only when the hit is unique. Label-only tokens like `CBS/SONY` are not catalogs.
 - Do not collapse two different listing ids into one auction row because titles match — that would destroy provenance.
 
 ---
@@ -407,7 +412,28 @@ is dominated by Python over the kept pile, not by SQL (~0.5s).
 
 ---
 
-## 10. Local authority reminder
+## 10. Rate limits (concrete)
+
+Hosts punish bursts. Treat every limit as a **soft pause**, not a hard job failure.
+
+| Surface | Steady-state pace | Hard signal | What we do |
+| --- | --- | --- | --- |
+| **Discogs API** (key+secret or token) | Client default **1.05s** between calls (~57/min under the authenticated **60/min** ceiling). Unauthenticated falls back to **3.2s**. User-Agent `auction-etl/1.0`. | HTTP **429** | One backoff (`Retry-After` or ~2s), then `DiscogsRateLimitError` — no retry storm. Shelf **Fill same catalogs & titles** stops the batch and leaves ambiguous rows for manual Look up. |
+| **Yahoo フリマ** | Closed **search-only** ingest; novelty watermark stops paging. | Detail **429** (sticky, often **≥7–15 min** host-wide after detail bursts) | Never crawl flea item detail in refresh. Mark marketplace `rate_limited` / soft skip; continue eBay / Gripsweat / Yahoo Auctions. |
+| **Yahoo Auctions** | Public HTTPS closed search + detail (`__NEXT_DATA__`); ~1.5s p50 detail is fine when paced. | Occasional 429 under parallel hammering | Novelty stop; verify with `verify_yahoo_jp_scrape.py`. |
+| **Buyee** | HTTPS watchlist when WAF allows; headed owner fallback **~15–27s** inter-arrival per listing in measured runs. UI multisource defaults `--skip-buyee-detail`. | AWS WAF challenge HTML | Fail closed on challenge; headed owner for those ids only. |
+| **eBay** | Persistent headed Google Chrome CDP owner rooted at `profiles/chrome-cdp-facerecords` (not headless); `storage_state` is secondary. | Bot wall / empty parse | Reuse the owned profile; do not homepage-warmup or “fix” with Chromium headless. |
+| **Gripsweat** | HTTP probe/import of artist search pages (no Chrome owner). | Throttle / empty pages | Soft skip; promote existing `gripsweat_sale` rows into Review as usual. |
+
+**My collection Discogs fill:** same-catalog / same-title siblings reuse an accepted pressing (including matrix) with **no** HTTP. Leftovers get at most **one** Discogs search each, and only auto-apply when the hit locks to a single release (catalog lock or unique title match). Seller description labels (`Catalog number`, `品番`, `Product number`) feed the catalog token before free-text guessing.
+
+**My collection Spend view:** week/month/year **line** charts (no shaded area); platform radio = All platforms or one of eBay / Buyee / Record City; expense table stays on this view, not the Shelf grid.
+
+Companion ops: [`RUNBOOK.md`](RUNBOOK.md) (フリマ 429). Discogs auth notes: `docs/superpowers/specs/2026-09-22-discogs-pressing-fill-design.md`.
+
+---
+
+## 11. Local authority reminder
 
 - DB: `DATABASE_URL=postgresql+psycopg://auction:auction@127.0.0.1:5544/auction_warehouse`
 - UI: `https://localhost:8501` with mkcert TLS

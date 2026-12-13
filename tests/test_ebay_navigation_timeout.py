@@ -774,3 +774,14 @@ def test_crawl_source_keeps_replaced_context() -> None:
     )
     assert "profile=source.profile" in source
     assert "persist_ebay_storage_state(context)" in source
+
+
+def test_page_payload_defaults_null_spa_status_to_200() -> None:
+    """Next-click SPA navigations often omit Response.status."""
+    payload = crawler.page_payload(
+        "https://www.ebay.com/sch/i.html?_pgn=2",
+        None,
+        "<html><body>ok</body></html>",
+    )
+    assert payload["status"] == 200
+    assert payload["url"].endswith("_pgn=2")

@@ -152,6 +152,47 @@ def test_access_block_has_priority_over_other_states() -> None:
     assert state is BuyeeHttpState.ACCESS_BLOCKED
 
 
+def test_aws_waf_challenge_on_closed_url_is_access_blocked() -> None:
+    """AWS WAF shells must not count as an authenticated watchlist."""
+    body = """
+    <html><body>
+      <div id="challenge-container"></div>
+      <script>
+        window.awsWafCookieDomainList = ['buyee.jp'];
+        AwsWafIntegration.getToken();
+      </script>
+      <script src="https://example.token.awswaf.com/challenge.js"></script>
+      <noscript>
+        <h1>JavaScript is disabled</h1>
+        verify that you're not a robot
+      </noscript>
+    </body></html>
+    """
+
+    state = classify_response(
+        status_code=202,
+        final_url=(
+            "https://buyee.jp/myorders/watchlist/closed"
+        ),
+        body=body,
+    )
+
+    assert state is BuyeeHttpState.ACCESS_BLOCKED
+
+
+def test_http_202_without_body_markers_is_access_blocked() -> None:
+    """Buyee serves WAF challenges as HTTP 202 on the closed URL."""
+    state = classify_response(
+        status_code=202,
+        final_url=(
+            "https://buyee.jp/myorders/watchlist/closed"
+        ),
+        body="<html>challenge pending</html>",
+    )
+
+    assert state is BuyeeHttpState.ACCESS_BLOCKED
+
+
 def test_maintenance_has_priority_over_authenticated_url() -> None:
     """A maintenance page must not look authenticated."""
     state = classify_response(

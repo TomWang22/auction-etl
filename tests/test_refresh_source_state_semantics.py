@@ -28,12 +28,16 @@ WORKER = Path(
 )
 
 
-def test_completed_refresh_closes_marketplace_windows() -> None:
+def test_completed_refresh_keeps_marketplace_owners_alive() -> None:
     source = RUNNER.read_text(encoding="utf-8")
     completed = source.split('"phase": "completed"', 1)[1]
     before_return = completed.split("return 0", 1)[0]
     assert "close_marketplace_browsers()" in before_return
     assert 'if not status.get("authentication_required")' in before_return
+
+    helper = inspect.getsource(refresh.close_marketplace_browsers)
+    assert "shutdown" not in helper
+    assert "Leaving eBay and Buyee browser owners running" in helper
 
 
 def ebay_idle_branch() -> str:
@@ -219,6 +223,8 @@ def test_ui_status_preserves_idle_and_authentication_required() -> None:
         "buyee": "authentication_required",
         "ebay": "awaiting_handoff",
         "gripsweat": "running",
+        "yahoo_auction": "waiting",
+        "yahoo_fleamarket": "waiting",
     }
     assert status["marketplace_states"] == status["source_states"]
 
@@ -232,6 +238,6 @@ def test_ingest_ui_labels_idle_and_authentication_required() -> None:
     assert '"awaiting_handoff"' in source
     assert '"authentication_required"' in source
     assert 'return "Awaiting external handoff"' in source
-    assert 'return "Authentication required"' in source
+    assert 'return "Sign in needed"' in source
     assert 'return "Unavailable"' in source
     assert 'return "Failed"' in source

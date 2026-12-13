@@ -157,6 +157,11 @@ class YahooFetchError(RuntimeError):
     """Raised when a Yahoo fetch fails for a non-rate-limit reason."""
 
 
+# PayPay flea item detail is sticky-429; bail after a short streak.
+FLEA_SELLER_ENRICH_RATE_LIMIT_STOP = 3
+AUCTION_SELLER_ENRICH_RATE_LIMIT_STOP = 8
+
+
 def fetch_html(url: str, *, timeout: float = 45.0) -> str:
     """GET one Yahoo search/detail page over HTTPS.
 
@@ -710,7 +715,12 @@ def _enrich_yahoo_seller_rows(
                 flush=True,
             )
             _progress()
-            if consecutive_rate_limits >= 8:
+            stop_after = (
+                FLEA_SELLER_ENRICH_RATE_LIMIT_STOP
+                if marketplace == "yahoo_fleamarket"
+                else AUCTION_SELLER_ENRICH_RATE_LIMIT_STOP
+            )
+            if consecutive_rate_limits >= stop_after:
                 print(
                     f"yahoo_seller_enrich {marketplace}: "
                     "stopping early after repeated 429/503; "
@@ -1249,12 +1259,29 @@ def refresh_yahoo_marketplace_for_account(
     cleared_masked = clear_masked_yahoo_sellers(engine)
     seller_backfill = backfill_yahoo_sellers_from_buyee(engine)
     seller_backfill += backfill_buyee_sellers_from_yahoo(engine)
-    seller_enrich = enrich_opaque_yahoo_sellers(
-        engine,
-        marketplace,
-        limit=120,
-        pause_s=0.25,
-    )
+    # フリマ item detail is sticky-429 under refresh; keep search-only.
+    # Opaque seller names can drain offline via enrich_all_* helpers.
+    if marketplace == "yahoo_fleamarket":
+        seller_enrich = {
+            "skipped": True,
+            "seller_enrich_skipped": True,
+            "reason": "search_only_no_detail",
+            "sampled": 0,
+            "fetched": 0,
+            "failed": 0,
+            "names_applied": 0,
+            "stopped_early": False,
+        }
+    else:
+        seller_enrich = enrich_opaque_yahoo_sellers(
+            engine,
+            marketplace,
+            limit=120,
+            pause_s=0.25,
+        )
+        if seller_enrich.get("stopped_early"):
+            rate_limited = True
+            state = "rate_limited"
     return {
         "marketplace": marketplace,
         "state": state,

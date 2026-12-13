@@ -33,8 +33,10 @@ from auction_etl.services.collection_acquisition import (
 )
 from auction_etl.services.collection_import import (
     ParsedPurchase,
+    catalog_token,
     copy_cost_currency,
     copy_costs,
+    ebay_title_needs_history_fallback,
     is_collected_music,
     purchase_media,
     listing_title_is_chrome,
@@ -47,6 +49,7 @@ from auction_etl.services.discogs_client import (
     DiscogsRateLimitError,
     DiscogsUnavailableError,
 )
+from auction_etl.reporting.main_review_integration import description_catalog
 from auction_etl.services.discogs_fill import apply_release_choice, assign_known_pressing
 from auction_etl.services.discogs_identity import (
     canonical_artist_key,
@@ -54,8 +57,16 @@ from auction_etl.services.discogs_identity import (
     catalog_has_range,
     catno_locks_listing,
     fold_catalog,
+    inferred_release_catalog,
+    known_album_phrase,
     search_user_catalog,
     shortlist_field,
+)
+
+_LABEL_ONLY_CATALOG = re.compile(
+    r"^(?:CBS\s*/?\s*SONY|CBS|SONY|POLYGRAM|POLYDOR|TOSHIBA(?:\s*EMI)?|"
+    r"EMI|VICTOR|KING|TEICHIKU|WARNER|UNIVERSAL)$",
+    re.IGNORECASE,
 )
 
 _EBAY_MARKETS = ("ebay", "gripsweat")
@@ -922,12 +933,108 @@ def _copy_key(row: dict[str, Any]) -> tuple[str, str] | None:
     return marketplace, listing_id
 
 
+def _is_label_only_catalog(value: str) -> bool:
+    """True for shop/label names mistaken for a catalog (CBS/SONY, Polydor)."""
+
+    cleaned = re.sub(r"\s+", " ", str(value or "")).strip()
+    if not cleaned:
+        return True
+    if _LABEL_ONLY_CATALOG.fullmatch(cleaned):
+        return True
+    folded = fold_catalog(cleaned)
+    return folded in {
+        "CBSSONY",
+        "CBS",
+        "SONY",
+        "POLYGRAM",
+        "POLYDOR",
+        "TOSHIBA",
+        "TOSHIBAEMI",
+        "EMI",
+        "VICTOR",
+        "KING",
+        "TEICHIKU",
+        "WARNER",
+        "UNIVERSAL",
+    }
+
+
 def _row_catalog(row: dict[str, Any]) -> str:
+    """Best-effort catalog: field → title → seller description → known album."""
+
     for field in ("manual_catalog_number", "catalog_number"):
         text = str(row.get(field) or "").strip()
-        if text and text.casefold() not in {"nan", "none", "nat"}:
+        if (
+            text
+            and text.casefold() not in {"nan", "none", "nat"}
+            and not _is_label_only_catalog(text)
+        ):
             return text
+    # Many Buyee hammers print the catno only in the title.
+    title = " ".join(
+        str(row.get(field) or "").strip()
+        for field in ("listing_title", "album_title", "title")
+        if str(row.get(field) or "").strip()
+    )
+    parsed = catalog_token(title=title) if title else None
+    if parsed and str(parsed).strip() and not _is_label_only_catalog(str(parsed)):
+        return str(parsed).strip()
+    # Seller description (Buyee condition text / Gripsweat item text).
+    from_description = description_catalog(row.get("description"))
+    if (
+        from_description
+        and str(from_description).strip()
+        and not _is_label_only_catalog(str(from_description))
+    ):
+        return str(from_description).strip()
+    # Known album titles map to a Discogs catalog when the listing has none.
+    inferred = inferred_release_catalog(
+        title=title or None,
+        artist=_row_artist_text(row) or None,
+        media_type=str(
+            row.get("manual_media_type") or row.get("media_type") or ""
+        ).strip()
+        or None,
+    )
+    if inferred and str(inferred).strip():
+        return str(inferred).strip()
     return ""
+
+
+def unmatched_identity_rows(
+    rows: Sequence[dict[str, Any]],
+    *,
+    limit: int = 12,
+) -> list[dict[str, str]]:
+    """Shelf copies still missing a Discogs pressing, for leftover captions."""
+
+    leftovers: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for row in rows:
+        if _row_pressing_id(row) is not None:
+            continue
+        key = _copy_key(row)
+        if key is None or key in seen:
+            continue
+        media = row.get("manual_media_type") or row.get("media_type")
+        if collection_bulk_lot(media):
+            continue
+        seen.add(key)
+        title = (
+            str(row.get("album_title") or row.get("listing_title") or row.get("title") or "")
+            .strip()
+        )
+        leftovers.append(
+            {
+                "marketplace": key[0],
+                "listing_id": key[1],
+                "catalog": _row_catalog(row),
+                "title": title[:80],
+            }
+        )
+        if len(leftovers) >= limit:
+            break
+    return leftovers
 
 
 def _row_pressing_id(row: dict[str, Any]) -> int | None:
@@ -1369,7 +1476,165 @@ def fill_same_catalog_identities(
     )
     stats["title_copied"] = int(title_stats.get("copied") or 0)
     stats["copied"] = int(stats.get("copied") or 0) + stats["title_copied"]
+    if search_missing and client is not None:
+        leftover_stats = fill_unmatched_identity_best_effort(
+            engine,
+            account_id=account_id,
+            user_id=user_id,
+            rows=rows,
+            client=client,
+        )
+        stats["searched"] = int(stats.get("searched") or 0) + int(
+            leftover_stats.get("searched") or 0
+        )
+        stats["filled_search"] = int(stats.get("filled_search") or 0) + int(
+            leftover_stats.get("filled_search") or 0
+        )
+        stats["skipped"] = int(stats.get("skipped") or 0) + int(
+            leftover_stats.get("skipped") or 0
+        )
     return stats
+
+
+def fill_unmatched_identity_best_effort(
+    engine: Engine,
+    *,
+    account_id: str,
+    user_id: str,
+    rows: Sequence[dict[str, Any]],
+    client: Any,
+    limit: int = 40,
+) -> dict[str, int]:
+    """Search Discogs once per leftover copy using catalog/title/description.
+
+    Auto-fills only when the search locks to a single release. Ambiguous hits
+    stay for Look up on Discogs on that row.
+    """
+
+    stats = {"searched": 0, "filled_search": 0, "skipped": 0}
+    by_key = {
+        key: row
+        for row in rows
+        if (key := _copy_key(row)) is not None
+    }
+    for leftover in unmatched_identity_rows(rows, limit=limit):
+        key = (
+            str(leftover.get("marketplace") or "").strip().lower(),
+            str(leftover.get("listing_id") or "").strip(),
+        )
+        row = by_key.get(key)
+        if row is None or _row_pressing_id(row) is not None:
+            continue
+        media = row.get("manual_media_type") or row.get("media_type")
+        if collection_bulk_lot(media):
+            continue
+        catalog = _row_catalog(row)
+        title = _row_title_text(row)
+        artist = _row_artist_text(row)
+        query = catalog or known_album_phrase(title) or title
+        if not query or len(str(query).strip()) < 2:
+            stats["skipped"] += 1
+            continue
+        if _is_label_only_catalog(str(query)):
+            phrase = known_album_phrase(title)
+            if not phrase:
+                stats["skipped"] += 1
+                continue
+            query = phrase
+            catalog = ""
+        marketplace, listing_id = key
+        try:
+            hits = search_user_catalog(
+                client,
+                artist=artist or None,
+                title=title or None,
+                query=str(query).strip(),
+                listing_media=str(media or "").strip() or None,
+            )
+        except (DiscogsRateLimitError, DiscogsUnavailableError):
+            stats["skipped"] += 1
+            break
+        stats["searched"] += 1
+        release_id: int | None = None
+        if catalog:
+            release_id = unique_catalog_release_id(hits, catalog=catalog)
+        if release_id is None:
+            release_id = unique_title_release_id(
+                hits,
+                title=title,
+                artist=artist,
+            )
+        if release_id is None:
+            stats["skipped"] += 1
+            continue
+        if not ensure_anatomy_copy(
+            engine,
+            account_id=account_id,
+            user_id=user_id,
+            marketplace=marketplace,
+            listing_id=listing_id,
+        ):
+            stats["skipped"] += 1
+            continue
+        try:
+            applied = apply_release_choice(
+                engine,
+                marketplace=marketplace,
+                listing_id=listing_id,
+                release_id=release_id,
+                client=client,
+            )
+        except (DiscogsRateLimitError, DiscogsUnavailableError):
+            stats["skipped"] += 1
+            break
+        values = anatomy_values_from_choice(
+            applied,
+            printed_catalog=catalog or None,
+        )
+        save_copy_anatomy(
+            engine,
+            account_id=account_id,
+            user_id=user_id,
+            marketplace=marketplace,
+            listing_id=listing_id,
+            values=values,
+        )
+        stats["filled_search"] += 1
+    return stats
+
+
+def unique_title_release_id(
+    hits: Sequence[Any],
+    *,
+    title: str,
+    artist: str,
+) -> int | None:
+    """One Discogs release when every title-matching hit shares the same id."""
+
+    title_key = canonical_title_key(title)
+    if not title_key:
+        return None
+    artist_key = canonical_artist_key(artist) if artist else ""
+    locked: set[int] = set()
+    for hit in hits:
+        hit_title = shortlist_field(hit, "title", "title")
+        if canonical_title_key(str(hit_title or "")) != title_key:
+            continue
+        if artist_key:
+            hit_artist = shortlist_field(hit, "artist", "artist")
+            if (
+                canonical_artist_key(str(hit_artist or ""))
+                and canonical_artist_key(str(hit_artist or "")) != artist_key
+            ):
+                continue
+        release_id = shortlist_field(hit, "id", "discogs_id")
+        try:
+            locked.add(int(release_id))
+        except (TypeError, ValueError):
+            continue
+    if len(locked) != 1:
+        return None
+    return next(iter(locked))
 
 
 def apply_common_record_fields(
@@ -3183,6 +3448,18 @@ def _classify_one(
             listing_id="",
             pressings=(),
             reason="Not a listing",
+        )
+    if listing_title_is_ocr_junk(purchase.title) or (
+        str(purchase.source or "").casefold() == "ebay"
+        and ebay_title_needs_history_fallback(purchase.title)
+    ):
+        return ImportMatch(
+            purchase=purchase,
+            status="left_out",
+            marketplace="",
+            listing_id="",
+            pressings=(),
+            reason="Unreadable title",
         )
     if not is_collected_music(purchase.title):
         return ImportMatch(

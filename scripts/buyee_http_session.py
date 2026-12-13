@@ -41,6 +41,18 @@ BLOCK_MARKERS = (
     "unusual traffic",
 )
 
+# Mirror crawl_buyee_http_details.AWS_WAF_CHALLENGE_MARKERS so cookie-only
+# HTTPS preflight does not treat the AWS WAF shell as an authenticated
+# closed watchlist (HTTP 202 + challenge.js, zero auction links).
+AWS_WAF_CHALLENGE_MARKERS = (
+    "awswafintegration",
+    "awswafcookiedomainlist",
+    "token.awswaf.com",
+    "challenge-container",
+    "verify that you're not a robot",
+    "javascript is disabled",
+)
+
 MAINTENANCE_MARKERS = (
     "site maintenance",
     "currently unavailable due to maintenance",
@@ -292,6 +304,16 @@ def extract_auction_links(
     )
 
 
+def contains_aws_waf_challenge(body: str) -> bool:
+    """Return whether HTML is Buyee's AWS WAF JavaScript challenge shell."""
+    normalized = normalize_text(body)
+
+    return any(
+        marker in normalized
+        for marker in AWS_WAF_CHALLENGE_MARKERS
+    )
+
+
 def classify_response(
     *,
     status_code: int | None,
@@ -315,6 +337,8 @@ def classify_response(
             marker in normalized_body
             for marker in BLOCK_MARKERS
         )
+        or contains_aws_waf_challenge(body)
+        or status_code == 202
     ):
         return BuyeeHttpState.ACCESS_BLOCKED
 

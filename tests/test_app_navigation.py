@@ -564,15 +564,13 @@ def test_every_page_renders_shared_navigation() -> None:
         )
 
         assert (
-            "from app.navigation "
-            "import "
-            in source
-        )
+            "app.navigation" in source
+        ), path.name
 
         assert (
             "render_navigation"
             in source
-        )
+        ), path.name
 
         tree = ast.parse(
             source,

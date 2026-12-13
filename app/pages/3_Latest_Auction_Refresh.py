@@ -385,7 +385,7 @@ def render_marketplace_progress(
         ),
         "authentication_required": (
             "🔐",
-            "Authentication required",
+            "Sign in needed",
         ),
     }
 

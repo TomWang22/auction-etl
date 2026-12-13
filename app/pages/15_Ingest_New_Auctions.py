@@ -229,7 +229,7 @@ def source_state_label(
         return "Awaiting external handoff"
 
     if source_state == "authentication_required":
-        return "Authentication required"
+        return "Sign in needed"
 
     if source_state == "not_run":
         return "Not run"
@@ -1254,7 +1254,9 @@ def render_status(
 
             st.warning(
                 "Refresh finished, but "
-                f"{source_text} requires authentication.",
+                f"{source_text} needs a signed-in session. "
+                "Start refresh again and complete sign-in in the "
+                "opened browser window when prompted.",
                 icon="🔐",
             )
 

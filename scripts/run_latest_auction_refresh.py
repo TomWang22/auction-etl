@@ -2929,6 +2929,340 @@ def main() -> int:
 
 
 
+            if (
+
+                auth_status
+
+                == BUYEE_ACCESS_BLOCKED_EXIT_CODE
+
+            ):
+
+                # Cookie-only HTTPS often gets AWS WAF (expired aws-waf-token).
+
+                # The headed owner can clear the challenge, rewrite storage
+
+                # state, and make Buyee available again without marking the
+
+                # marketplace unavailable.
+
+                recover_message = (
+
+                    "Buyee signed-in session needs a reconnect. "
+
+                    "Opening the saved Buyee browser profile…"
+
+                )
+
+                status["phase"] = (
+
+                    "Reconnect Buyee signed-in session"
+
+                )
+
+                status["message"] = recover_message
+
+                status["buyee_source_state"] = (
+
+                    "reconnecting"
+
+                )
+
+                status["buyee_runtime_semantics"] = (
+
+                    "BUYEE_SESSION_RECONNECT"
+
+                )
+
+                set_marketplace_diagnostic(
+
+                    status,
+
+                    "buyee",
+
+                    message=recover_message,
+
+                    return_code=(
+
+                        BUYEE_ACCESS_BLOCKED_EXIT_CODE
+
+                    ),
+
+                )
+
+                write_json_atomic(
+
+                    status_file,
+
+                    status,
+
+                )
+
+                logger.info(
+
+                    "Buyee HTTPS access is blocked (likely WAF). "
+
+                    "Recovering through the headed Buyee owner."
+
+                )
+
+                (
+
+                    waf_recover_status,
+
+                    _waf_recover_output,
+
+                ) = run_command(
+
+                    [
+
+                        sys.executable,
+
+                        "scripts/run_buyee_owner_job.py",
+
+                        "verify_closed_watchlist",
+
+                        "--socket-path",
+
+                        str(
+
+                            buyee_owner_socket
+
+                        ),
+
+                        "--timeout-seconds",
+
+                        "180",
+
+                        "--",
+
+                        "--storage-state",
+
+                        str(
+
+                            buyee_storage_state
+
+                        ),
+
+                        "--profile-dir",
+
+                        str(
+
+                            buyee_profile_dir
+
+                        ),
+
+                        "--skip-http-preflight",
+
+                        "--timeout-minutes",
+
+                        "3",
+
+                        "--evidence-dir",
+
+                        str(
+
+                            run_dir
+
+                            / "buyee-waf-recover"
+
+                        ),
+
+                    ],
+
+                    root=root,
+
+                    environment=environment,
+
+                    logger=logger,
+
+                    phase=(
+
+                        "Reconnect Buyee signed-in session"
+
+                    ),
+
+                    status_file=status_file,
+
+                    status=status,
+
+                    allow_failure=True,
+
+                )
+
+                status[
+
+                    "buyee_waf_recover_exit_code"
+
+                ] = waf_recover_status
+
+                if waf_recover_status == 0:
+
+                    auth_status = 0
+
+                    status[
+
+                        "buyee_verifier_exit_code"
+
+                    ] = 0
+
+                    status["message"] = (
+
+                        "Buyee signed-in session reconnected. "
+
+                        "Continuing Buyee refresh."
+
+                    )
+
+                elif (
+
+                    waf_recover_status
+
+                    == BUYEE_AUTHENTICATION_REQUIRED_EXIT_CODE
+
+                ):
+
+                    sign_in_message = (
+
+                        "Buyee needs you to sign in. "
+
+                        "Use the opened Buyee browser window "
+
+                        "(about 8 minutes)."
+
+                    )
+
+                    status["phase"] = (
+
+                        "Sign in to Buyee"
+
+                    )
+
+                    status["message"] = (
+
+                        sign_in_message
+
+                    )
+
+                    write_json_atomic(
+
+                        status_file,
+
+                        status,
+
+                    )
+
+                    logger.info(
+
+                        "Buyee owner recovery needs sign-in. "
+
+                        "Opening the Buyee profile for 8 minutes."
+
+                    )
+
+                    (
+
+                        headed_status,
+
+                        _headed_output,
+
+                    ) = run_command(
+
+                        [
+
+                            sys.executable,
+
+                            "scripts/verify_buyee_session.py",
+
+                            "--storage-state",
+
+                            str(
+
+                                buyee_storage_state
+
+                            ),
+
+                            "--profile-dir",
+
+                            str(
+
+                                buyee_profile_dir
+
+                            ),
+
+                            "--skip-http-preflight",
+
+                            "--timeout-minutes",
+
+                            "8",
+
+                            "--evidence-dir",
+
+                            str(
+
+                                run_dir
+
+                                / "buyee-waf-sign-in"
+
+                            ),
+
+                        ],
+
+                        root=root,
+
+                        environment=environment,
+
+                        logger=logger,
+
+                        phase=(
+
+                            "Open Buyee so WAF recovery can complete "
+
+                            "sign-in"
+
+                        ),
+
+                        status_file=status_file,
+
+                        status=status,
+
+                        allow_failure=True,
+
+                    )
+
+                    status[
+
+                        "buyee_sign_in_exit_code"
+
+                    ] = headed_status
+
+                    if headed_status == 0:
+
+                        auth_status = 0
+
+                        status[
+
+                            "buyee_verifier_exit_code"
+
+                        ] = 0
+
+                        status["message"] = (
+
+                            "Buyee sign-in after WAF recovery was saved. "
+
+                            "Continuing the Buyee crawl."
+
+                        )
+
+                    else:
+
+                        auth_status = (
+
+                            BUYEE_AUTHENTICATION_REQUIRED_EXIT_CODE
+
+                        )
+
+
+
             buyee_available = auth_status == 0
 
 
@@ -3734,12 +4068,160 @@ def main() -> int:
 
                 if buyee_watchlist_status != 0 or buyee_watchlist_empty:
 
+                    # HTTPS watchlist can still hit WAF even after a fresh
+
+                    # verifier pass. Prefer the headed owner crawl before
+
+                    # soft-failing Buyee.
+
+                    logger.info(
+
+                        "Buyee HTTPS closed-watchlist crawl failed; "
+
+                        "retrying through the headed Buyee owner."
+
+                    )
+
+                    (
+
+                        owner_watchlist_status,
+
+                        owner_watchlist_output,
+
+                    ) = run_command(
+
+                        [
+
+                            sys.executable,
+
+                            "scripts/run_buyee_owner_job.py",
+
+                            "crawl_closed_watchlist",
+
+                            "--socket-path",
+
+                            str(
+
+                                buyee_owner_socket
+
+                            ),
+
+                            "--timeout-seconds",
+
+                            "300",
+
+                            "--",
+
+                            "crawl",
+
+                            "url",
+
+                            BUYEE_URL,
+
+                            "--profile",
+
+                            buyee_profile_dir.name,
+
+                        ],
+
+                        root=root,
+
+                        environment=environment,
+
+                        logger=logger,
+
+                        phase=(
+
+                            "Crawl authenticated Buyee closed watchlist "
+
+                            "through headed owner"
+
+                        ),
+
+                        status_file=status_file,
+
+                        status=status,
+
+                        allow_failure=True,
+
+                    )
+
+                    owner_fetched_match = re.search(
+
+                        r"Fetched\s+(\d+)\s+page",
+
+                        owner_watchlist_output,
+
+                        re.IGNORECASE,
+
+                    )
+
+                    owner_watchlist_ok = (
+
+                        owner_watchlist_status == 0
+
+                        and owner_fetched_match is not None
+
+                        and int(
+
+                            owner_fetched_match.group(1)
+
+                        )
+
+                        >= 1
+
+                    )
+
+                    if owner_watchlist_ok:
+
+                        buyee_watchlist_status = 0
+
+                        buyee_crawl_output = (
+
+                            owner_watchlist_output
+
+                        )
+
+                        buyee_watchlist_empty = False
+
+                        status["message"] = (
+
+                            "Buyee closed watchlist recovered via "
+
+                            "headed owner crawl."
+
+                        )
+
+                    else:
+
+                        buyee_watchlist_status = (
+
+                            owner_watchlist_status
+
+                            or buyee_watchlist_status
+
+                        )
+
+                        buyee_crawl_output = (
+
+                            buyee_crawl_output
+
+                            + "\n"
+
+                            + owner_watchlist_output
+
+                        )
+
+
+
+                if buyee_watchlist_status != 0 or buyee_watchlist_empty:
+
                     # Buyee is optional/legacy. Empty watchlist or WAF HTML
                     # must not abort eBay / Gripsweat / Yahoo.
 
                     watchlist_failure_message = (
 
-                        "Buyee authenticated watchlist crawl degraded; "
+                        "Buyee authenticated watchlist crawl unavailable; "
 
                         "continuing with remaining marketplaces."
 
@@ -3769,7 +4251,7 @@ def main() -> int:
 
                         )
 
-                    status["buyee_source_state"] = "degraded"
+                    status["buyee_source_state"] = "unavailable"
 
                     status["buyee_runtime_semantics"] = (
 
@@ -3815,7 +4297,7 @@ def main() -> int:
 
                         "Buyee",
 
-                        "degraded",
+                        "unavailable",
 
                         status_file=status_file,
 

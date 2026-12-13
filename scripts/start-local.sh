@@ -86,6 +86,53 @@ port_busy() {
   lsof -nP -iTCP:"$APP_PORT" -sTCP:LISTEN >/dev/null 2>&1
 }
 
+# True when the listener on APP_PORT is Streamlit with local OIDC env.
+# A bare `streamlit run` without AUCTION_ENV defaults OIDC to production and
+# shows "OIDC_REDIRECT_URI is required…" even though /_stcore/health is 200.
+local_streamlit_env_ok() {
+  local pid env_blob
+  pid="$(lsof -nP -iTCP:"$APP_PORT" -sTCP:LISTEN -t 2>/dev/null | head -1 || true)"
+  [[ -n "$pid" ]] || return 1
+  # macOS: ps -E -ww prints argv then KEY=value pairs. Do not use -o command=
+  # alone — long env blocks get truncated before AUCTION_ENV appears.
+  env_blob="$(ps -E -ww -p "$pid" 2>/dev/null || true)"
+  [[ "$env_blob" == *"AUCTION_ENV=development"* ]] || return 1
+  [[ "$env_blob" == *"OIDC_REDIRECT_URI="* ]] || return 1
+  return 0
+}
+
+_is_collector_streamlit_cmd() {
+  case "$1" in
+    *streamlit*collector_review*|*streamlit*app/collector_review*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# Drop a Streamlit on APP_PORT that is missing local OIDC env so start-local
+# can replace it. Foreign non-Streamlit listeners are left alone.
+replace_broken_local_streamlit() {
+  local pid cmd
+  pid="$(lsof -nP -iTCP:"$APP_PORT" -sTCP:LISTEN -t 2>/dev/null | head -1 || true)"
+  [[ -n "$pid" ]] || return 0
+  if local_streamlit_env_ok; then
+    return 0
+  fi
+  cmd="$(ps -ww -p "$pid" -o command= 2>/dev/null || true)"
+  if _is_collector_streamlit_cmd "$cmd"; then
+      echo "Replacing Streamlit pid ${pid} on :${APP_PORT} (missing local OIDC env)."
+      kill "$pid" 2>/dev/null || true
+      sleep 1
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -9 "$pid" 2>/dev/null || true
+        sleep 1
+      fi
+      return 0
+  fi
+  echo "Port ${APP_PORT} is busy (pid ${pid}) without local OIDC env; leaving it alone."
+}
+
 docker_cmd() {
   docker --context "$DOCKER_CONTEXT_NAME" "$@"
 }
@@ -314,15 +361,18 @@ supervise() {
       fi
     fi
 
-    if app_ready; then
+    if app_ready && local_streamlit_env_ok; then
       sleep 5
       continue
     fi
 
     if port_busy; then
-      echo "$(date -Iseconds) Port ${APP_PORT} is busy and the app is not healthy. Leaving that process alone."
-      sleep 5
-      continue
+      replace_broken_local_streamlit
+      if port_busy; then
+        echo "$(date -Iseconds) Port ${APP_PORT} is busy and the app is not healthy. Leaving that process alone."
+        sleep 5
+        continue
+      fi
     fi
 
     echo "$(date -Iseconds) Starting Collector Review at ${APP_URL}"
@@ -353,6 +403,7 @@ echo "App:      ${APP_URL}"
 ensure_postgres || exit 1
 verify_identity
 ensure_certs
+replace_broken_local_streamlit
 
 if [[ "$FOREGROUND" -eq 1 ]]; then
   echo "Watching in the foreground. Ctrl-C stops the watcher."
@@ -362,6 +413,8 @@ fi
 
 if supervisor_alive; then
   echo "Watcher is already running (pid $(cat "$PID_PATH"))."
+  # Watcher may be looping on a bad listener; nudge a replace now.
+  replace_broken_local_streamlit
 else
   nohup "$0" --foreground >>"$LOG_PATH" 2>&1 &
   echo $! >"$PID_PATH"
@@ -371,7 +424,7 @@ fi
 
 ready=0
 for _ in $(seq 1 90); do
-  if app_ready; then
+  if app_ready && local_streamlit_env_ok; then
     ready=1
     break
   fi
@@ -379,7 +432,7 @@ for _ in $(seq 1 90); do
 done
 
 if [[ "$ready" -ne 1 ]]; then
-  echo "Collector Review did not answer ${HEALTH_URL}." >&2
+  echo "Collector Review did not answer ${HEALTH_URL} with local OIDC env." >&2
   echo "Log: ${LOG_PATH}" >&2
   tail -80 "$LOG_PATH" >&2 || true
   exit 1

@@ -125,7 +125,9 @@ def crawl_closed_watchlist(
 
     if not result.auction_links:
         raise BuyeeHttpCrawlError(
-            "Buyee authenticated watchlist contained zero auction links."
+            "Buyee authenticated closed watchlist contained zero auction "
+            "links (ended/relist tab only; active 'Non end' items are "
+            "not crawled for comps)."
         )
 
     pages = [result]

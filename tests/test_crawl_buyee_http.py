@@ -228,7 +228,7 @@ def test_crawl_closed_watchlist_rejects_unusable_session(
 def test_crawl_closed_watchlist_rejects_zero_auction_links(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An authenticated-looking empty watchlist is not a valid crawl."""
+    """An authenticated-looking empty closed watchlist is not a valid crawl."""
     monkeypatch.setattr(
         "scripts.crawl_buyee_http.fetch_closed_watchlist",
         lambda **kwargs: authenticated_result(
@@ -238,7 +238,7 @@ def test_crawl_closed_watchlist_rejects_zero_auction_links(
 
     with pytest.raises(
         BuyeeHttpCrawlError,
-        match="zero auction links",
+        match="closed watchlist contained zero auction links",
     ):
         crawl_closed_watchlist(
             session=MagicMock(),

@@ -51,15 +51,14 @@ def test_owner_server_uses_persistent_cdp_chrome() -> None:
         encoding="utf-8"
     )
 
-    assert "connect_over_cdp" not in source
+    assert "launch_system_chrome" in source
+    assert 'open",' in source or '"open"' in source
+    assert "Google Chrome" in source
+    assert "connect_over_cdp" in source
     assert "--remote-debugging-port=" in source
-    assert "launch_persistent_context" in source
-    assert 'channel="chrome"' in source
-    assert "headless=False" in source
+    assert "launch_persistent_context" not in source
+    assert "chrome_window_position_arg" in source
     assert '"cdp": True' in source or "EBAY_OWNER_CDP=true" in source
-    assert "ignore_default_args" in source
-    assert "LOCAL_CHROME_IGNORE_DEFAULT_ARGS" in source
-    assert "chrome_launch_window_args" in source
     assert "--window-position=80,80" not in source
     assert "--window-position=-32000,-32000" not in source
     assert "browser.new_context(" not in source

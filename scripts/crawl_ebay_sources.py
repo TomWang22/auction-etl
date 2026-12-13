@@ -770,12 +770,15 @@ def load_ebay_results_page(
 
 def page_payload(
     url: str,
-    status: int,
+    status: int | None,
     html: str,
 ) -> dict[str, Any]:
+    # SPA next-page clicks often return no Response (status=None) even when
+    # listings rendered; raw.page.http_status is NOT NULL.
+    persist_status = 200 if status is None else status
     return {
         "url": url,
-        "status": status,
+        "status": persist_status,
         "html": html,
         "sha256": hashlib.sha256(
             html.encode("utf-8")
