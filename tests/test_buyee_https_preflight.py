@@ -77,7 +77,7 @@ def test_buyee_production_details_use_https_first_with_waf_fallback() -> None:
     source = runner_source()
 
     production_detail_start = source.index(
-        "if buyee_new_listing_ids:"
+        "buyee_new_listing_ids or buyee_retry_detail_ids:"
     )
 
     production_detail_end = source.index(

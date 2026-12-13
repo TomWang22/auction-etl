@@ -21,15 +21,7 @@ from typing import Any
 import psycopg
 from psycopg.rows import dict_row
 
-from auction_etl.browser.buyee_owner import (
-    BuyeeOwnerError,
-    request as request_buyee_owner,
-)
-from auction_etl.browser.ebay_owner import (
-    EbayOwnerError,
-    owner_socket_path,
-    request as request_ebay_owner,
-)
+from auction_etl.browser.ebay_owner import owner_socket_path
 from auction_etl.database.session import engine as warehouse_engine
 from auction_etl.runtime_authority import cloud_runtime_detected
 from auction_etl.services.discogs_fill import fill_unmatched_identities
@@ -75,18 +67,17 @@ class CommandFailure(RuntimeError):
 
 
 def close_marketplace_browsers() -> None:
-    """Close the headed Buyee and eBay windows after a finished refresh."""
+    """Leave persistent headed owners running after a finished refresh.
+
+    eBay (and Buyee) recovery depends on a long-lived CDP Chrome profile.
+    Shutting those owners down at the end of every refresh forced a cold
+    Playwright relaunch next time, which re-triggers Akamai 403s and undoes
+    any human challenge clearing in the owned window.
+    """
     log = logging.getLogger("latest-auction-refresh")
-    for ask, error_type, label in (
-        (request_ebay_owner, EbayOwnerError, "eBay"),
-        (request_buyee_owner, BuyeeOwnerError, "Buyee"),
-    ):
-        try:
-            ask("shutdown", timeout_seconds=5.0)
-        except error_type:
-            log.info("%s browser was already closed.", label)
-        except Exception:
-            log.info("%s browser window could not be closed.", label)
+    log.info(
+        "Leaving eBay and Buyee browser owners running for the next refresh."
+    )
 
 
 BUYEE_PUBLIC_AUTHENTICATION_REDIRECT_MARKER = (
@@ -3668,7 +3659,10 @@ def main() -> int:
 
             if buyee_available:
 
-                _, buyee_crawl_output = run_command(
+                (
+                    buyee_watchlist_status,
+                    buyee_crawl_output,
+                ) = run_command(
 
                     [
 
@@ -3704,6 +3698,8 @@ def main() -> int:
 
                     status=status,
 
+                    allow_failure=True,
+
                 )
 
 
@@ -3720,25 +3716,126 @@ def main() -> int:
 
 
 
-                if (
+                buyee_watchlist_empty = (
 
                     fetched_match is not None
 
                     and int(fetched_match.group(1)) < 1
 
-                ):
+                ) or (
 
-                    status["authentication_required"] = True
+                    "zero auction links"
 
-                    raise RuntimeError(
+                    in buyee_crawl_output.casefold()
 
-                        "Buyee returned zero fetched pages."
+                )
+
+
+
+                if buyee_watchlist_status != 0 or buyee_watchlist_empty:
+
+                    # Buyee is optional/legacy. Empty watchlist or WAF HTML
+                    # must not abort eBay / Gripsweat / Yahoo.
+
+                    watchlist_failure_message = (
+
+                        "Buyee authenticated watchlist crawl degraded; "
+
+                        "continuing with remaining marketplaces."
 
                     )
 
+                    if buyee_watchlist_status != 0:
+
+                        watchlist_failure_message = (
+
+                            "Buyee authenticated watchlist failed "
+
+                            f"(status {buyee_watchlist_status}); "
+
+                            "continuing with remaining marketplaces."
+
+                        )
+
+                    elif buyee_watchlist_empty:
+
+                        watchlist_failure_message = (
+
+                            "Buyee authenticated watchlist returned "
+
+                            "zero auction links; continuing with "
+
+                            "remaining marketplaces."
+
+                        )
+
+                    status["buyee_source_state"] = "degraded"
+
+                    status["buyee_runtime_semantics"] = (
+
+                        "BUYEE_WATCHLIST_UNAVAILABLE"
+
+                    )
+
+                    status["message"] = watchlist_failure_message
+
+                    set_marketplace_diagnostic(
+
+                        status,
+
+                        "buyee",
+
+                        message=watchlist_failure_message,
+
+                        return_code=buyee_watchlist_status,
+
+                        command_output_tail=(
+
+                            bounded_command_output(
+
+                                buyee_crawl_output
+
+                            )
+
+                        ),
+
+                    )
+
+                    write_json_atomic(
+
+                        status_file,
+
+                        status,
+
+                    )
+
+                    emit_source_state(
+
+                        logger,
+
+                        "Buyee",
+
+                        "degraded",
+
+                        status_file=status_file,
+
+                        status=status,
+
+                    )
+
+                    logger.warning(
+
+                        watchlist_failure_message
+
+                    )
+
+                    buyee_available = False
 
 
-                run_command(
+
+                if buyee_available:
+
+                    run_command(
 
                     [
 
@@ -3770,249 +3867,113 @@ def main() -> int:
 
 
 
-                run_command(
+                    run_command(
 
-                    [
+                        [
 
-                        sys.executable,
+                            sys.executable,
 
-                        "-m",
+                            "-m",
 
-                        "auction_etl.cli.main",
+                            "auction_etl.cli.main",
 
-                        "normalize",
+                            "normalize",
 
-                        "staging",
+                            "staging",
 
-                    ],
+                        ],
 
-                    root=root,
+                        root=root,
 
-                    environment=environment,
+                        environment=environment,
 
-                    logger=logger,
+                        logger=logger,
 
-                    phase="Normalize Buyee staging",
+                        phase="Normalize Buyee staging",
 
-                    status_file=status_file,
+                        status_file=status_file,
 
-                    status=status,
-
-                )
-
-
-
-                with psycopg.connect(
-
-                    psql_url,
-
-                    row_factory=dict_row,
-
-                ) as connection:
-
-                    buyee_staged = staging_count(
-
-                        connection,
-
-                        "buyee",
+                        status=status,
 
                     )
 
 
 
+                    with psycopg.connect(
 
+                        psql_url,
 
-                    run_started = str(
+                        row_factory=dict_row,
 
-                        status[
+                    ) as connection:
 
-                            "started_at"
-
-                        ]
-
-                    )
-
-                    buyee_discovery_pages = int(
-
-                        scalar(
+                        buyee_staged = staging_count(
 
                             connection,
 
-                            """
-
-                            SELECT COUNT(*)
-
-                            FROM raw.page
-
-                            WHERE source = 'buyee'
-
-                              AND downloaded_at
-
-                                  >= %s::timestamptz
-
-                            """,
-
-                            (
-
-                                run_started,
-
-                            ),
+                            "buyee",
 
                         )
 
-                    )
 
-                    buyee_discovered_count = int(
 
-                        scalar(
 
-                            connection,
 
-                            """
+                        run_started = str(
 
-                            SELECT COUNT(
+                            status[
 
-                                DISTINCT listing.listing_id
+                                "started_at"
 
-                            )
-
-                            FROM staging.listing AS listing
-
-                            JOIN raw.page AS page
-
-                              ON page.id
-
-                                 = listing.raw_page_id
-
-                            WHERE page.source = 'buyee'
-
-                              AND page.downloaded_at
-
-                                  >= %s::timestamptz
-
-                            """,
-
-                            (
-
-                                run_started,
-
-                            ),
+                            ]
 
                         )
 
-                    )
+                        buyee_discovery_pages = int(
 
+                            scalar(
 
-
-                if buyee_staged < 1:
-
-                    raise RuntimeError(
-
-                        "No Buyee identities exist in staging."
-
-                    )
-
-
-
-                run_command(
-
-                    [
-
-                        sys.executable,
-
-                        "-m",
-
-                        "auction_etl.cli.main",
-
-                        "sync",
-
-                        "warehouse",
-
-                        "--marketplace",
-
-                        "buyee",
-
-                        "--no-prune",
-
-                    ],
-
-                    root=root,
-
-                    environment=environment,
-
-                    logger=logger,
-
-                    phase=(
-
-                        "Safely synchronize Buyee without pruning"
-
-                    ),
-
-                    status_file=status_file,
-
-                    status=status,
-
-                )
-
-
-
-                with psycopg.connect(
-
-                    psql_url,
-
-                    row_factory=dict_row,
-
-                ) as connection:
-
-                    buyee_listing_ids_after = {
-
-                        str(row["listing_id"])
-
-                        for row in connection.execute(
-
-                            """
-
-                            SELECT listing_id
-
-                            FROM warehouse.auction
-
-                            WHERE marketplace = %s
-
-                            """,
-
-                            ("buyee",),
-
-                        ).fetchall()
-
-                    }
-
-                    buyee_retry_detail_ids = sorted(
-
-                        {
-
-                            str(row["listing_id"])
-
-                            for row in connection.execute(
+                                connection,
 
                                 """
 
-                                SELECT auction.listing_id
+                                SELECT COUNT(*)
 
-                                FROM warehouse.auction
+                                FROM raw.page
 
-                                    AS auction
+                                WHERE source = 'buyee'
 
-                                JOIN staging.listing
+                                  AND downloaded_at
 
-                                    AS listing
+                                      >= %s::timestamptz
 
-                                  ON listing.marketplace
+                                """,
 
-                                     = auction.marketplace
+                                (
 
-                                 AND listing.listing_id
+                                    run_started,
 
-                                     = auction.listing_id
+                                ),
+
+                            )
+
+                        )
+
+                        buyee_discovered_count = int(
+
+                            scalar(
+
+                                connection,
+
+                                """
+
+                                SELECT COUNT(
+
+                                    DISTINCT listing.listing_id
+
+                                )
+
+                                FROM staging.listing AS listing
 
                                 JOIN raw.page AS page
 
@@ -4020,421 +3981,57 @@ def main() -> int:
 
                                      = listing.raw_page_id
 
-                                LEFT JOIN warehouse.auction_detail
-
-                                    AS detail
-
-                                  ON detail.marketplace
-
-                                     = auction.marketplace
-
-                                 AND detail.listing_id
-
-                                     = auction.listing_id
-
-                                WHERE auction.marketplace = %s
+                                WHERE page.source = 'buyee'
 
                                   AND page.downloaded_at
 
                                       >= %s::timestamptz
 
-                                  AND (
-
-                                    (
-
-                                      auction.ended_at IS NULL
-
-                                      AND auction.closing_at
-
-                                          IS NULL
-
-                                    )
-
-                                    OR detail.listing_id IS NULL
-
-                                    OR detail.detail_status
-
-                                       IS DISTINCT FROM
-
-                                       'complete'
-
-                                  )
-
                                 """,
 
                                 (
 
-                                    "buyee",
-
-                                    str(
-
-                                        status[
-
-                                            "started_at"
-
-                                        ]
-
-                                    ),
+                                    run_started,
 
                                 ),
 
-                            ).fetchall()
-
-                        }
-
-                    )
-
-
-
-                buyee_new_listing_ids = sorted(
-
-                    buyee_listing_ids_after
-
-                    - buyee_listing_ids_before
-
-                )
-
-                buyee_detail_listing_ids = sorted(
-
-                    set(buyee_new_listing_ids)
-
-                    | set(buyee_retry_detail_ids)
-
-                )
-
-
-
-
-
-                buyee_new_count = len(
-
-                    buyee_new_listing_ids
-
-                )
-
-
-
-                buyee_already_known = max(
-
-                    0,
-
-                    buyee_discovered_count
-
-                    - buyee_new_count,
-
-                )
-
-
-
-                _set_incremental_progress(
-
-                    status,
-
-                    status_file,
-
-                    "buyee",
-
-                    {
-
-                        "discovered":
-
-                            buyee_discovered_count,
-
-                        "already_known":
-
-                            buyee_already_known,
-
-                        "new":
-
-                            buyee_new_count,
-
-                        "detail_scraped":
-
-                            0,
-
-                        "detail_skipped":
-
-                            buyee_already_known,
-
-                        "discovery_pages":
-
-                            buyee_discovery_pages,
-
-                        "consecutive_known_at_stop":
-
-                            0,
-
-                    },
-
-                )
-
-
-
-                publish_source_visibility(
-
-                    database_url=psql_url,
-
-                    logger=logger,
-
-                    source="Buyee",
-
-                )
-
-
-
-                status[
-
-                    "buyee_new_listing_count"
-
-                ] = len(
-
-                    buyee_new_listing_ids
-
-                )
-
-                status[
-
-                    "buyee_detail_candidate_count"
-
-                ] = len(
-
-                    buyee_detail_listing_ids
-
-                )
-
-                status[
-
-                    "buyee_existing_listing_count"
-
-                ] = len(
-
-                    buyee_listing_ids_before
-
-                )
-
-                status["message"] = (
-
-                    "Buyee identity synchronization complete: "
-
-                    f"{len(buyee_new_listing_ids)} new listing(s) "
-
-                    "require detail enrichment."
-
-                )
-
-                status["updated_at"] = datetime.now(
-
-                    timezone.utc
-
-                ).isoformat()
-
-
-
-                write_json_atomic(
-
-                    status_file,
-
-                    status,
-
-                )
-
-
-
-                logger.info("")
-
-                logger.info(
-
-                    "Buyee new-only detail enrichment"
-
-                )
-
-                logger.debug(
-
-                    "Buyee internal-owner compatibility: %s %s",
-
-                    "scripts/run_buyee_owner_job.py",
-
-                    "crawl_live_details",
-
-                )
-
-                logger.info(
-
-                    "--------------------------------"
-
-                )
-
-                logger.info(
-
-                    "Existing before refresh : %s",
-
-                    len(
-
-                        buyee_listing_ids_before
-
-                    ),
-
-                )
-
-                logger.info(
-
-                    "Warehouse after refresh : %s",
-
-                    len(
-
-                        buyee_listing_ids_after
-
-                    ),
-
-                )
-
-                logger.info(
-
-                    "New detail candidates   : %s",
-
-                    len(
-
-                        buyee_new_listing_ids
-
-                    ),
-
-                )
-
-                logger.info(
-
-                    "Retry incomplete details: %s",
-
-                    len(
-
-                        buyee_retry_detail_ids
-
-                    ),
-
-                )
-
-                logger.info(
-
-                    "Complete existing listing details are not "
-
-                    "revisited by the normal latest refresh."
-
-                )
-
-
-
-                if (
-
-                    (
-
-                        buyee_new_listing_ids
-
-                        or buyee_retry_detail_ids
-
-                    )
-
-                    and arguments.skip_buyee_detail
-
-                ):
-
-                    logger.info(
-
-                        "Skipping Buyee HTTPS detail and WAF fallback "
-
-                        "for %d listing(s) (--skip-buyee-detail); "
-
-                        "watchlist identities already upserted.",
-
-                        len(
-
-                            buyee_detail_listing_ids
-
-                        ),
-
-                    )
-
-                    status["degraded"] = True
-
-                    status[
-
-                        "buyee_runtime_semantics"
-
-                    ] = (
-
-                        "BUYEE_DETAIL_SKIPPED"
-
-                    )
-
-                    write_json_atomic(
-
-                        status_file,
-
-                        status,
-
-                    )
-
-                elif buyee_new_listing_ids or buyee_retry_detail_ids:
-
-                    buyee_detail_command = [
-
-                        sys.executable,
-
-                        "scripts/crawl_buyee_http_details.py",
-
-                        "--state-file",
-
-                        str(
-
-                            buyee_storage_state
-
-                        ),
-
-                        "--apply",
-
-                        "--delay",
-
-                        "2",
-
-                        "--timeout",
-
-                        "45",
-
-                        "--log-dir",
-
-                        str(
-
-                            run_dir
-
-                            / "buyee-details"
-
-                        ),
-
-                    ]
-
-
-
-                    for listing_id in (
-
-                        buyee_detail_listing_ids
-
-                    ):
-
-                        buyee_detail_command.extend(
-
-                            [
-
-                                "--listing-id",
-
-                                listing_id,
-
-                            ]
+                            )
 
                         )
 
 
 
-                    buyee_detail_status, _ = run_command(
+                    if buyee_staged < 1:
 
-                        buyee_detail_command,
+                        raise RuntimeError(
+
+                            "No Buyee identities exist in staging."
+
+                        )
+
+
+
+                    run_command(
+
+                        [
+
+                            sys.executable,
+
+                            "-m",
+
+                            "auction_etl.cli.main",
+
+                            "sync",
+
+                            "warehouse",
+
+                            "--marketplace",
+
+                            "buyee",
+
+                            "--no-prune",
+
+                        ],
 
                         root=root,
 
@@ -4444,9 +4041,7 @@ def main() -> int:
 
                         phase=(
 
-                            "Apply new-only Buyee HTTPS "
-
-                            "detail enrichment"
+                            "Safely synchronize Buyee without pruning"
 
                         ),
 
@@ -4454,219 +4049,401 @@ def main() -> int:
 
                         status=status,
 
-                        allow_failure=True,
+                    )
+
+
+
+                    with psycopg.connect(
+
+                        psql_url,
+
+                        row_factory=dict_row,
+
+                    ) as connection:
+
+                        buyee_listing_ids_after = {
+
+                            str(row["listing_id"])
+
+                            for row in connection.execute(
+
+                                """
+
+                                SELECT listing_id
+
+                                FROM warehouse.auction
+
+                                WHERE marketplace = %s
+
+                                """,
+
+                                ("buyee",),
+
+                            ).fetchall()
+
+                        }
+
+                        buyee_retry_detail_ids = sorted(
+
+                            {
+
+                                str(row["listing_id"])
+
+                                for row in connection.execute(
+
+                                    """
+
+                                    SELECT auction.listing_id
+
+                                    FROM warehouse.auction
+
+                                        AS auction
+
+                                    JOIN staging.listing
+
+                                        AS listing
+
+                                      ON listing.marketplace
+
+                                         = auction.marketplace
+
+                                     AND listing.listing_id
+
+                                         = auction.listing_id
+
+                                    JOIN raw.page AS page
+
+                                      ON page.id
+
+                                         = listing.raw_page_id
+
+                                    LEFT JOIN warehouse.auction_detail
+
+                                        AS detail
+
+                                      ON detail.marketplace
+
+                                         = auction.marketplace
+
+                                     AND detail.listing_id
+
+                                         = auction.listing_id
+
+                                    WHERE auction.marketplace = %s
+
+                                      AND page.downloaded_at
+
+                                          >= %s::timestamptz
+
+                                      AND (
+
+                                        (
+
+                                          auction.ended_at IS NULL
+
+                                          AND auction.closing_at
+
+                                              IS NULL
+
+                                        )
+
+                                        OR detail.listing_id IS NULL
+
+                                        OR detail.detail_status
+
+                                           IS DISTINCT FROM
+
+                                           'complete'
+
+                                      )
+
+                                    """,
+
+                                    (
+
+                                        "buyee",
+
+                                        str(
+
+                                            status[
+
+                                                "started_at"
+
+                                            ]
+
+                                        ),
+
+                                    ),
+
+                                ).fetchall()
+
+                            }
+
+                        )
+
+
+
+                    buyee_new_listing_ids = sorted(
+
+                        buyee_listing_ids_after
+
+                        - buyee_listing_ids_before
+
+                    )
+
+                    buyee_detail_listing_ids = sorted(
+
+                        set(buyee_new_listing_ids)
+
+                        | set(buyee_retry_detail_ids)
 
                     )
 
 
 
-                    buyee_detail_summary = (
 
-                        run_dir
 
-                        / "buyee-details"
+                    buyee_new_count = len(
 
-                        / "crawl_summary.json"
+                        buyee_new_listing_ids
 
                     )
 
 
 
-                    if not buyee_detail_summary.is_file():
+                    buyee_already_known = max(
 
-                        raise RuntimeError(
+                        0,
 
-                            "Buyee HTTPS detail crawler did not "
+                        buyee_discovered_count
 
-                            "produce crawl_summary.json."
-
-                        )
-
-
-
-                    buyee_detail_results = json.loads(
-
-                        buyee_detail_summary.read_text(
-
-                            encoding="utf-8",
-
-                        )
+                        - buyee_new_count,
 
                     )
 
 
 
-                    if not isinstance(
+                    _set_incremental_progress(
 
-                        buyee_detail_results,
+                        status,
 
-                        list,
+                        status_file,
 
-                    ):
+                        "buyee",
 
-                        raise RuntimeError(
+                        {
 
-                            "Buyee HTTPS detail summary must be an array."
+                            "discovered":
 
-                        )
+                                buyee_discovered_count,
 
+                            "already_known":
 
+                                buyee_already_known,
 
-                    buyee_waf_listing_ids: list[str] = []
+                            "new":
 
-                    buyee_non_waf_failures: list[str] = []
+                                buyee_new_count,
 
+                            "detail_scraped":
 
+                                0,
 
-                    for result in buyee_detail_results:
+                            "detail_skipped":
 
-                        if not isinstance(
+                                buyee_already_known,
 
-                            result,
+                            "discovery_pages":
 
-                            dict,
+                                buyee_discovery_pages,
 
-                        ):
+                            "consecutive_known_at_stop":
 
-                            raise RuntimeError(
+                                0,
 
-                                "Buyee HTTPS detail summary row "
+                        },
 
-                                "must be an object."
+                    )
 
-                            )
 
 
+                    publish_source_visibility(
 
-                        if (
+                        database_url=psql_url,
 
-                            str(
+                        logger=logger,
 
-                                result.get(
+                        source="Buyee",
 
-                                    "detail_status",
+                    )
 
-                                    "",
 
-                                )
 
-                            )
+                    status[
 
-                            != "error"
+                        "buyee_new_listing_count"
 
-                        ):
+                    ] = len(
 
-                            continue
+                        buyee_new_listing_ids
 
+                    )
 
+                    status[
 
-                        listing_id = str(
+                        "buyee_detail_candidate_count"
 
-                            result.get(
+                    ] = len(
 
-                                "listing_id",
+                        buyee_detail_listing_ids
 
-                                "",
+                    )
 
-                            )
+                    status[
 
-                        ).strip()
+                        "buyee_existing_listing_count"
 
+                    ] = len(
 
+                        buyee_listing_ids_before
 
-                        error_message = str(
+                    )
 
-                            result.get(
+                    status["message"] = (
 
-                                "error_message",
+                        "Buyee identity synchronization complete: "
 
-                                "",
+                        f"{len(buyee_new_listing_ids)} new listing(s) "
 
-                            )
+                        "require detail enrichment."
 
-                        )
+                    )
 
+                    status["updated_at"] = datetime.now(
 
+                        timezone.utc
 
-                        if (
+                    ).isoformat()
 
-                            listing_id
 
-                            and "AWS_WAF_CHALLENGE"
 
-                            in error_message
+                    write_json_atomic(
 
-                        ):
+                        status_file,
 
-                            buyee_waf_listing_ids.append(
+                        status,
 
-                                listing_id
+                    )
 
-                            )
 
-                        else:
 
-                            buyee_non_waf_failures.append(
+                    logger.info("")
 
-                                (
+                    logger.info(
 
-                                    listing_id
+                        "Buyee new-only detail enrichment"
 
-                                    or "<unknown>"
+                    )
 
-                                )
+                    logger.debug(
 
-                                + ": "
+                        "Buyee internal-owner compatibility: %s %s",
 
-                                + (
+                        "scripts/run_buyee_owner_job.py",
 
-                                    error_message
+                        "crawl_live_details",
 
-                                    or "<missing error>"
+                    )
 
-                                )
+                    logger.info(
 
-                            )
+                        "--------------------------------"
 
+                    )
 
+                    logger.info(
 
-                    if buyee_non_waf_failures:
+                        "Existing before refresh : %s",
 
-                        logger.warning(
+                        len(
 
-                            "Buyee HTTPS detail enrichment had "
+                            buyee_listing_ids_before
 
-                            "non-WAF failures; continuing refresh: "
+                        ),
 
-                            + " | ".join(
+                    )
 
-                                buyee_non_waf_failures
+                    logger.info(
 
-                            )
+                        "Warehouse after refresh : %s",
 
-                        )
+                        len(
 
-                        status["degraded"] = True
+                            buyee_listing_ids_after
+
+                        ),
+
+                    )
+
+                    logger.info(
+
+                        "New detail candidates   : %s",
+
+                        len(
+
+                            buyee_new_listing_ids
+
+                        ),
+
+                    )
+
+                    logger.info(
+
+                        "Retry incomplete details: %s",
+
+                        len(
+
+                            buyee_retry_detail_ids
+
+                        ),
+
+                    )
+
+                    logger.info(
+
+                        "Complete existing listing details are not "
+
+                        "revisited by the normal latest refresh."
+
+                    )
 
 
 
                     if (
 
-                        buyee_waf_listing_ids
+                        (
+
+                            buyee_new_listing_ids
+
+                            or buyee_retry_detail_ids
+
+                        )
 
                         and arguments.skip_buyee_detail
 
                     ):
 
-                        logger.warning(
+                        logger.info(
 
-                            "Skipping Buyee WAF browser detail fallback for "
+                            "Skipping Buyee HTTPS detail and WAF fallback "
 
-                            "%d listing(s) (--skip-buyee-detail).",
+                            "for %d listing(s) (--skip-buyee-detail); "
+
+                            "watchlist identities already upserted.",
 
                             len(
 
-                                buyee_waf_listing_ids
+                                buyee_detail_listing_ids
 
                             ),
 
@@ -4680,15 +4457,9 @@ def main() -> int:
 
                         ] = (
 
-                            "BUYEE_DETAIL_SKIPPED_WAF"
+                            "BUYEE_DETAIL_SKIPPED"
 
                         )
-
-                        status[
-
-                            "buyee_browser_fallback_count"
-
-                        ] = 0
 
                         write_json_atomic(
 
@@ -4698,75 +4469,27 @@ def main() -> int:
 
                         )
 
-                    elif (
+                    elif buyee_new_listing_ids or buyee_retry_detail_ids:
 
-                        buyee_waf_listing_ids
-
-                        and not arguments.skip_buyee_detail
-
-                    ):
-
-                        logger.warning(
-
-                            "Buyee HTTPS detail WAF fallback: "
-
-                            "%d listing(s) require the authenticated "
-
-                            "persistent browser owner.",
-
-                            len(
-
-                                buyee_waf_listing_ids
-
-                            ),
-
-                        )
-
-
-
-                        buyee_browser_fallback_command = [
+                        buyee_detail_command = [
 
                             sys.executable,
 
-                            "scripts/run_buyee_owner_job.py",
+                            "scripts/crawl_buyee_http_details.py",
 
-                            "crawl_live_details",
-
-                            "--socket-path",
+                            "--state-file",
 
                             str(
 
-                                buyee_owner_socket
+                                buyee_storage_state
 
                             ),
-
-                            "--timeout-seconds",
-
-                            "600",
-
-                            "--",
 
                             "--apply",
 
-                            "--refresh",
-
-                            "--headed",
-
-                            "--authentication-timeout-minutes",
-
-                            "8",
-
-                            "--profile-dir",
-
-                            str(
-
-                                buyee_profile_dir
-
-                            ),
-
                             "--delay",
 
-                            "1",
+                            "2",
 
                             "--timeout",
 
@@ -4778,7 +4501,7 @@ def main() -> int:
 
                                 run_dir
 
-                                / "buyee-details-browser-fallback"
+                                / "buyee-details"
 
                             ),
 
@@ -4788,11 +4511,11 @@ def main() -> int:
 
                         for listing_id in (
 
-                            buyee_waf_listing_ids
+                            buyee_detail_listing_ids
 
                         ):
 
-                            buyee_browser_fallback_command.extend(
+                            buyee_detail_command.extend(
 
                                 [
 
@@ -4806,15 +4529,9 @@ def main() -> int:
 
 
 
-                        (
+                        buyee_detail_status, _ = run_command(
 
-                            buyee_browser_fallback_status,
-
-                            buyee_browser_fallback_output,
-
-                        ) = run_command(
-
-                            buyee_browser_fallback_command,
+                            buyee_detail_command,
 
                             root=root,
 
@@ -4824,9 +4541,9 @@ def main() -> int:
 
                             phase=(
 
-                                "Apply WAF-only Buyee browser "
+                                "Apply new-only Buyee HTTPS "
 
-                                "detail fallback"
+                                "detail enrichment"
 
                             ),
 
@@ -4840,27 +4557,219 @@ def main() -> int:
 
 
 
-                        if (
+                        buyee_detail_summary = (
 
-                            buyee_browser_fallback_status
+                            run_dir
 
-                            != 0
+                            / "buyee-details"
 
-                        ):
+                            / "crawl_summary.json"
 
-                            partial_message = (
+                        )
 
-                                "Buyee sales were added successfully, "
 
-                                "but some protected listing details "
 
-                                "could not be enriched. "
+                        if not buyee_detail_summary.is_file():
 
-                                "Continuing eBay and Gripsweat."
+                            raise RuntimeError(
+
+                                "Buyee HTTPS detail crawler did not "
+
+                                "produce crawl_summary.json."
 
                             )
 
 
+
+                        buyee_detail_results = json.loads(
+
+                            buyee_detail_summary.read_text(
+
+                                encoding="utf-8",
+
+                            )
+
+                        )
+
+
+
+                        if not isinstance(
+
+                            buyee_detail_results,
+
+                            list,
+
+                        ):
+
+                            raise RuntimeError(
+
+                                "Buyee HTTPS detail summary must be an array."
+
+                            )
+
+
+
+                        buyee_waf_listing_ids: list[str] = []
+
+                        buyee_non_waf_failures: list[str] = []
+
+
+
+                        for result in buyee_detail_results:
+
+                            if not isinstance(
+
+                                result,
+
+                                dict,
+
+                            ):
+
+                                raise RuntimeError(
+
+                                    "Buyee HTTPS detail summary row "
+
+                                    "must be an object."
+
+                                )
+
+
+
+                            if (
+
+                                str(
+
+                                    result.get(
+
+                                        "detail_status",
+
+                                        "",
+
+                                    )
+
+                                )
+
+                                != "error"
+
+                            ):
+
+                                continue
+
+
+
+                            listing_id = str(
+
+                                result.get(
+
+                                    "listing_id",
+
+                                    "",
+
+                                )
+
+                            ).strip()
+
+
+
+                            error_message = str(
+
+                                result.get(
+
+                                    "error_message",
+
+                                    "",
+
+                                )
+
+                            )
+
+
+
+                            if (
+
+                                listing_id
+
+                                and "AWS_WAF_CHALLENGE"
+
+                                in error_message
+
+                            ):
+
+                                buyee_waf_listing_ids.append(
+
+                                    listing_id
+
+                                )
+
+                            else:
+
+                                buyee_non_waf_failures.append(
+
+                                    (
+
+                                        listing_id
+
+                                        or "<unknown>"
+
+                                    )
+
+                                    + ": "
+
+                                    + (
+
+                                        error_message
+
+                                        or "<missing error>"
+
+                                    )
+
+                                )
+
+
+
+                        if buyee_non_waf_failures:
+
+                            logger.warning(
+
+                                "Buyee HTTPS detail enrichment had "
+
+                                "non-WAF failures; continuing refresh: "
+
+                                + " | ".join(
+
+                                    buyee_non_waf_failures
+
+                                )
+
+                            )
+
+                            status["degraded"] = True
+
+
+
+                        if (
+
+                            buyee_waf_listing_ids
+
+                            and arguments.skip_buyee_detail
+
+                        ):
+
+                            logger.warning(
+
+                                "Skipping Buyee WAF browser detail fallback for "
+
+                                "%d listing(s) (--skip-buyee-detail).",
+
+                                len(
+
+                                    buyee_waf_listing_ids
+
+                                ),
+
+                            )
+
+                            status["degraded"] = True
 
                             status[
 
@@ -4868,15 +4777,269 @@ def main() -> int:
 
                             ] = (
 
-                                "BUYEE_DETAIL_ENRICHMENT_PARTIAL"
+                                "BUYEE_DETAIL_SKIPPED_WAF"
+
+                            )
+
+                            status[
+
+                                "buyee_browser_fallback_count"
+
+                            ] = 0
+
+                            write_json_atomic(
+
+                                status_file,
+
+                                status,
+
+                            )
+
+                        elif (
+
+                            buyee_waf_listing_ids
+
+                            and not arguments.skip_buyee_detail
+
+                        ):
+
+                            logger.warning(
+
+                                "Buyee HTTPS detail WAF fallback: "
+
+                                "%d listing(s) require the authenticated "
+
+                                "persistent browser owner.",
+
+                                len(
+
+                                    buyee_waf_listing_ids
+
+                                ),
 
                             )
 
 
 
+                            buyee_browser_fallback_command = [
+
+                                sys.executable,
+
+                                "scripts/run_buyee_owner_job.py",
+
+                                "crawl_live_details",
+
+                                "--socket-path",
+
+                                str(
+
+                                    buyee_owner_socket
+
+                                ),
+
+                                "--timeout-seconds",
+
+                                "600",
+
+                                "--",
+
+                                "--apply",
+
+                                "--refresh",
+
+                                "--headed",
+
+                                "--authentication-timeout-minutes",
+
+                                "8",
+
+                                "--profile-dir",
+
+                                str(
+
+                                    buyee_profile_dir
+
+                                ),
+
+                                "--delay",
+
+                                "1",
+
+                                "--timeout",
+
+                                "45",
+
+                                "--log-dir",
+
+                                str(
+
+                                    run_dir
+
+                                    / "buyee-details-browser-fallback"
+
+                                ),
+
+                            ]
+
+
+
+                            for listing_id in (
+
+                                buyee_waf_listing_ids
+
+                            ):
+
+                                buyee_browser_fallback_command.extend(
+
+                                    [
+
+                                        "--listing-id",
+
+                                        listing_id,
+
+                                    ]
+
+                                )
+
+
+
+                            (
+
+                                buyee_browser_fallback_status,
+
+                                buyee_browser_fallback_output,
+
+                            ) = run_command(
+
+                                buyee_browser_fallback_command,
+
+                                root=root,
+
+                                environment=environment,
+
+                                logger=logger,
+
+                                phase=(
+
+                                    "Apply WAF-only Buyee browser "
+
+                                    "detail fallback"
+
+                                ),
+
+                                status_file=status_file,
+
+                                status=status,
+
+                                allow_failure=True,
+
+                            )
+
+
+
+                            if (
+
+                                buyee_browser_fallback_status
+
+                                != 0
+
+                            ):
+
+                                partial_message = (
+
+                                    "Buyee sales were added successfully, "
+
+                                    "but some protected listing details "
+
+                                    "could not be enriched. "
+
+                                    "Continuing eBay and Gripsweat."
+
+                                )
+
+
+
+                                status[
+
+                                    "buyee_runtime_semantics"
+
+                                ] = (
+
+                                    "BUYEE_DETAIL_ENRICHMENT_PARTIAL"
+
+                                )
+
+
+
+                                status[
+
+                                    "buyee_detail_incomplete"
+
+                                ] = len(
+
+                                    buyee_waf_listing_ids
+
+                                )
+
+
+
+                                status["degraded"] = True
+
+
+
+                                set_marketplace_diagnostic(
+
+                                    status,
+
+                                    "buyee",
+
+                                    message=partial_message,
+
+                                    return_code=(
+
+                                        buyee_browser_fallback_status
+
+                                    ),
+
+                                    incomplete_details=len(
+
+                                        buyee_waf_listing_ids
+
+                                    ),
+
+                                    command_output_tail=(
+
+                                        bounded_command_output(
+
+                                            buyee_browser_fallback_output
+
+                                        )
+
+                                    ),
+
+                                )
+
+
+
+                                logger.warning(
+
+                                    partial_message
+
+                                )
+
+                            else:
+
+                                status[
+
+                                    "buyee_runtime_semantics"
+
+                                ] = BUYEE_SOURCE_AVAILABLE
+
+
+
                             status[
 
-                                "buyee_detail_incomplete"
+                                "buyee_browser_fallback_count"
 
                             ] = len(
 
@@ -4886,101 +5049,35 @@ def main() -> int:
 
 
 
-                            status["degraded"] = True
+                            write_json_atomic(
 
-
-
-                            set_marketplace_diagnostic(
+                                status_file,
 
                                 status,
 
-                                "buyee",
-
-                                message=partial_message,
-
-                                return_code=(
-
-                                    buyee_browser_fallback_status
-
-                                ),
-
-                                incomplete_details=len(
-
-                                    buyee_waf_listing_ids
-
-                                ),
-
-                                command_output_tail=(
-
-                                    bounded_command_output(
-
-                                        buyee_browser_fallback_output
-
-                                    )
-
-                                ),
-
                             )
 
 
 
-                            logger.warning(
+                        elif buyee_detail_status != 0:
 
-                                partial_message
+                            raise RuntimeError(
+
+                                "Buyee HTTPS detail crawler failed "
+
+                                "without a classified WAF fallback candidate."
 
                             )
 
-                        else:
+                    else:
 
-                            status[
+                        logger.info(
 
-                                "buyee_runtime_semantics"
+                            "No new Buyee listing identities; "
 
-                            ] = BUYEE_SOURCE_AVAILABLE
-
-
-
-                        status[
-
-                            "buyee_browser_fallback_count"
-
-                        ] = len(
-
-                            buyee_waf_listing_ids
+                            "detail-page crawl skipped."
 
                         )
-
-
-
-                        write_json_atomic(
-
-                            status_file,
-
-                            status,
-
-                        )
-
-
-
-                    elif buyee_detail_status != 0:
-
-                        raise RuntimeError(
-
-                            "Buyee HTTPS detail crawler failed "
-
-                            "without a classified WAF fallback candidate."
-
-                        )
-
-                else:
-
-                    logger.info(
-
-                        "No new Buyee listing identities; "
-
-                        "detail-page crawl skipped."
-
-                    )
 
 
 
@@ -5099,190 +5196,275 @@ def main() -> int:
                 ebay_config_path
             )
 
-            crawl_status, crawl_output = run_command(
-                [
-                    sys.executable,
-                    "scripts/run_with_process_watchdog.py",
-                    "--timeout-seconds",
-                    "600",
-                    "--kill-grace-seconds",
-                    "10",
-                    "--",
-                    sys.executable,
-                    "scripts/crawl_ebay_sources.py",
-                    "--config",
-                    str(ebay_config_path),
-                    "--incremental-newest-first",
-                    "--known-stop-threshold",
-                    str(
-                        EBAY_KNOWN_STOP_THRESHOLD
-                    ),
-                    "--incremental-stats-file",
-                    str(
-                        ebay_incremental_stats
-                    ),
-                ],
+            ebay_owner_socket = owner_socket_path(
+                environment
+            )
+            ensure_ebay_command = [
+                sys.executable,
+                "scripts/ensure_ebay_owner.py",
+                "--socket-path",
+                str(ebay_owner_socket),
+                "--background",
+                "--timeout-seconds",
+                "60",
+            ]
+            configured_ebay_state = str(
+                environment.get(
+                    "AUCTION_LOCAL_EBAY_STATE_FILE",
+                    "",
+                )
+            ).strip()
+            if configured_ebay_state:
+                ensure_state_path = Path(
+                    configured_ebay_state
+                ).expanduser().resolve()
+                if ensure_state_path.is_file():
+                    ensure_ebay_command.extend(
+                        [
+                            "--storage-state",
+                            str(ensure_state_path),
+                        ]
+                    )
+
+            ensure_status, ensure_output = run_command(
+                ensure_ebay_command,
                 root=root,
                 environment=environment,
                 logger=logger,
-                phase=(
-                    "Crawl eBay tracked artists "
-                    + ", ".join(tracked_ebay_sources)
-                ),
+                phase="Ensure reusable eBay browser owner",
                 status_file=status_file,
                 status=status,
                 allow_failure=True,
             )
-
-            pages_processed_match = re.search(
-                r"Pages processed\s*:\s*(\d+)",
-                crawl_output,
-            )
-            pages_processed = (
-                int(pages_processed_match.group(1))
-                if pages_processed_match is not None
-                else 0
-            )
-            partial_ebay_crawl = (
-                crawl_status != 0
-                and pages_processed > 0
+            status["ebay_owner_socket"] = str(
+                ebay_owner_socket
             )
 
-            if crawl_status != 0 and not partial_ebay_crawl:
-                if ebay_access_blocked(
-                    crawl_status,
-                    crawl_output,
-                ):
-                    ebay_available = False
-
-                    blocked_message = (
-                        "eBay programmatic access is blocked; "
-                        "continuing Gripsweat refresh."
-                    )
-                    status["ebay_source_state"] = (
-                        "unavailable_access_blocked"
-                    )
-                    status["ebay_runtime_semantics"] = (
-                        "EBAY_SOURCE_UNAVAILABLE_ACCESS_BLOCKED"
-                    )
-                    status["degraded"] = True
-                    status["message"] = blocked_message
-                    set_marketplace_diagnostic(
-                        status,
-                        "ebay",
-                        message=blocked_message,
-                        return_code=crawl_status,
-                        command_output_tail=(
-                            bounded_command_output(
-                                crawl_output
-                            )
-                        ),
-                    )
-                    status["updated_at"] = datetime.now(
-                        timezone.utc
-                    ).isoformat()
-
-                    write_json_atomic(
-                        status_file,
-                        status,
-                    )
-
-                    logger.warning("")
-                    emit_source_state(
-                        logger,
-                        "eBay",
-                        "unavailable",
-                        status_file=status_file,
-                        status=status,
-                    )
-                    logger.warning(
-                        "eBay source unavailable: "
-                        "programmatic access block."
-                    )
-                    logger.warning(
-                        "Skipping eBay parse, normalization, "
-                        "and warehouse synchronization."
-                    )
-                    logger.warning(
-                        "Continuing Gripsweat refresh."
-                    )
-                else:
-                    ebay_available = False
-                    failure_message = (
-                        "Crawl eBay tracked artists "
-                        f"exited with status {crawl_status}."
-                    )
-                    failure_output_tail = (
-                        bounded_command_output(
-                            crawl_output
-                        )
-                    )
-                    status["ebay_source_state"] = "failed"
-                    status["ebay_runtime_semantics"] = (
-                        "EBAY_SOURCE_FAILED"
-                    )
-                    status["degraded"] = True
-                    status["message"] = failure_message
-                    set_marketplace_diagnostic(
-                        status,
-                        "ebay",
-                        message=failure_message,
-                        return_code=crawl_status,
-                        command_output_tail=(
-                            failure_output_tail
-                        ),
-                    )
-                    status["updated_at"] = datetime.now(
-                        timezone.utc
-                    ).isoformat()
-
-                    write_json_atomic(
-                        status_file,
-                        status,
-                    )
-
-                    emit_source_state(
-                        logger,
-                        "eBay",
-                        "failed",
-                        status_file=status_file,
-                        status=status,
-                    )
-                    logger.error(
-                        "%s Continuing Gripsweat refresh.",
-                        failure_message,
-                    )
-
-                    if failure_output_tail:
-                        logger.error(
-                            "eBay child output tail:\n%s",
-                            failure_output_tail,
-                        )
-            else:
-                if partial_ebay_crawl:
-                    status["degraded"] = True
-                    status["message"] = (
-                        "eBay saved the sold pages that loaded. "
-                        "A later page or one artist was blocked."
-                    )
-                _merge_incremental_progress(
+            if ensure_status != 0:
+                ebay_available = False
+                failure_message = (
+                    "Ensure reusable eBay browser owner "
+                    f"exited with status {ensure_status}."
+                )
+                status["ebay_source_state"] = "failed"
+                status["ebay_runtime_semantics"] = (
+                    "EBAY_SOURCE_FAILED"
+                )
+                status["degraded"] = True
+                status["message"] = failure_message
+                set_marketplace_diagnostic(
                     status,
-                    status_file,
                     "ebay",
-                    _read_incremental_object(
-                        ebay_incremental_stats
+                    message=failure_message,
+                    return_code=ensure_status,
+                    command_output_tail=bounded_command_output(
+                        ensure_output
                     ),
                 )
-
-                process_ebay_raw_pages(
+                status["updated_at"] = datetime.now(
+                    timezone.utc
+                ).isoformat()
+                write_json_atomic(status_file, status)
+                emit_source_state(
+                    logger,
+                    "eBay",
+                    "failed",
+                    status_file=status_file,
+                    status=status,
+                )
+                logger.warning(
+                    "%s Continuing Gripsweat refresh.",
+                    failure_message,
+                )
+            else:
+                logger.info(
+                    "eBay browser owner ready; "
+                    "live CDP mode is active."
+                )
+                crawl_status, crawl_output = run_command(
+                    [
+                        sys.executable,
+                        "scripts/run_with_process_watchdog.py",
+                        "--timeout-seconds",
+                        "600",
+                        "--kill-grace-seconds",
+                        "10",
+                        "--",
+                        sys.executable,
+                        "scripts/crawl_ebay_sources.py",
+                        "--config",
+                        str(ebay_config_path),
+                        "--incremental-newest-first",
+                        "--known-stop-threshold",
+                        str(
+                            EBAY_KNOWN_STOP_THRESHOLD
+                        ),
+                        "--incremental-stats-file",
+                        str(
+                            ebay_incremental_stats
+                        ),
+                    ],
                     root=root,
                     environment=environment,
                     logger=logger,
+                    phase=(
+                        "Crawl eBay tracked artists "
+                        + ", ".join(tracked_ebay_sources)
+                    ),
                     status_file=status_file,
                     status=status,
-                    psql_url=psql_url,
-                    phase_label="tracked artists",
+                    allow_failure=True,
                 )
+
+                pages_processed_match = re.search(
+                    r"Pages processed\s*:\s*(\d+)",
+                    crawl_output,
+                )
+                pages_processed = (
+                    int(pages_processed_match.group(1))
+                    if pages_processed_match is not None
+                    else 0
+                )
+                partial_ebay_crawl = (
+                    crawl_status != 0
+                    and pages_processed > 0
+                )
+
+                if crawl_status != 0 and not partial_ebay_crawl:
+                    if ebay_access_blocked(
+                        crawl_status,
+                        crawl_output,
+                    ):
+                        ebay_available = False
+
+                        blocked_message = (
+                            "eBay programmatic access is blocked; "
+                            "continuing Gripsweat refresh."
+                        )
+                        status["ebay_source_state"] = (
+                            "unavailable_access_blocked"
+                        )
+                        status["ebay_runtime_semantics"] = (
+                            "EBAY_SOURCE_UNAVAILABLE_ACCESS_BLOCKED"
+                        )
+                        status["degraded"] = True
+                        status["message"] = blocked_message
+                        set_marketplace_diagnostic(
+                            status,
+                            "ebay",
+                            message=blocked_message,
+                            return_code=crawl_status,
+                            command_output_tail=(
+                                bounded_command_output(
+                                    crawl_output
+                                )
+                            ),
+                        )
+                        status["updated_at"] = datetime.now(
+                            timezone.utc
+                        ).isoformat()
+
+                        write_json_atomic(
+                            status_file,
+                            status,
+                        )
+
+                        logger.warning("")
+                        emit_source_state(
+                            logger,
+                            "eBay",
+                            "unavailable",
+                            status_file=status_file,
+                            status=status,
+                        )
+                        logger.warning(
+                            "eBay source unavailable: "
+                            "programmatic access block."
+                        )
+                        logger.warning(
+                            "Skipping eBay parse, normalization, "
+                            "and warehouse synchronization."
+                        )
+                        logger.warning(
+                            "Continuing Gripsweat refresh."
+                        )
+                    else:
+                        ebay_available = False
+                        failure_message = (
+                            "Crawl eBay tracked artists "
+                            f"exited with status {crawl_status}."
+                        )
+                        failure_output_tail = (
+                            bounded_command_output(
+                                crawl_output
+                            )
+                        )
+                        status["ebay_source_state"] = "failed"
+                        status["ebay_runtime_semantics"] = (
+                            "EBAY_SOURCE_FAILED"
+                        )
+                        status["degraded"] = True
+                        status["message"] = failure_message
+                        set_marketplace_diagnostic(
+                            status,
+                            "ebay",
+                            message=failure_message,
+                            return_code=crawl_status,
+                            command_output_tail=(
+                                failure_output_tail
+                            ),
+                        )
+                        status["updated_at"] = datetime.now(
+                            timezone.utc
+                        ).isoformat()
+
+                        write_json_atomic(
+                            status_file,
+                            status,
+                        )
+
+                        emit_source_state(
+                            logger,
+                            "eBay",
+                            "failed",
+                            status_file=status_file,
+                            status=status,
+                        )
+                        logger.error(
+                            "%s Continuing Gripsweat refresh.",
+                            failure_message,
+                        )
+
+                        if failure_output_tail:
+                            logger.error(
+                                "eBay child output tail:\n%s",
+                                failure_output_tail,
+                            )
+                else:
+                    if partial_ebay_crawl:
+                        status["degraded"] = True
+                        status["message"] = (
+                            "eBay saved the sold pages that loaded. "
+                            "A later page or one artist was blocked."
+                        )
+                    _merge_incremental_progress(
+                        status,
+                        status_file,
+                        "ebay",
+                        _read_incremental_object(
+                            ebay_incremental_stats
+                        ),
+                    )
+
+                    process_ebay_raw_pages(
+                        root=root,
+                        environment=environment,
+                        logger=logger,
+                        status_file=status_file,
+                        status=status,
+                        psql_url=psql_url,
+                        phase_label="tracked artists",
+                    )
 
         if ebay_available:
             with psycopg.connect(

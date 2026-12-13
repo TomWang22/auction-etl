@@ -111,13 +111,14 @@ def test_latest_refresh_details_only_new_buyee_ids() -> None:
         "buyee_listing_ids_after"
         in main
     )
+    assert "buyee_listing_ids_after" in main
+    assert "buyee_listing_ids_before" in main
     assert (
-        "buyee_listing_ids_after\n"
-        "                - buyee_listing_ids_before"
+        "- buyee_listing_ids_before"
         in main
     )
     assert (
-        "if buyee_new_listing_ids or buyee_retry_detail_ids:"
+        "buyee_new_listing_ids or buyee_retry_detail_ids:"
         in main
     )
     assert (

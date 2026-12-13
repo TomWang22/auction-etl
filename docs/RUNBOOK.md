@@ -34,6 +34,12 @@ See also [`ENGINEERING.md`](ENGINEERING.md).
 - **Cause:** Watchlist identities upserted fine; HTTPS detail hit WAF; `--skip-buyee-detail` skipped headed fallback but the runner still treated detail status ≠ 0 as a hard stop.
 - **Fix:** With `--skip-buyee-detail`, skip HTTPS detail + WAF fallback entirely after identity sync (degraded, not failed) so later marketplaces still run. Identities already in `warehouse.auction`; detail remains optional enrichment.
 
+### Buyee zero watchlist links abort refresh (2026-12-13)
+
+- **Symptom:** UI “Latest refresh · Failed”, only Buyee red; eBay/Gripsweat/Yahoo “not run”. Log: `BuyeeHttpCrawlError: Buyee authenticated watchlist contained zero auction links.` Evidence HTML is AWS WAF challenge.
+- **Cause:** Authenticated Buyee crawl hard-failed on empty/WAF watchlist and stopped the multisource runner before later marketplaces.
+- **Fix:** Soft-fail Buyee watchlist crawl (`allow_failure=True` → `BUYEE_WATCHLIST_UNAVAILABLE` / degraded) and continue eBay → Gripsweat → Yahoo. Buyee remains optional/legacy.
+
 ### Refresh UI shows 3 of 5 / Yahoo grey while warehouse grew (2026-11-20)
 
 - **Symptom:** “Completed with issues”, Marketplaces updated 3 of 5; Yahoo Auctions / フリマ stay waiting with 0 new. Log still has `Yahoo JP yahoo_auction state=done new=…` and warehouse counts rise.
@@ -232,6 +238,9 @@ start a second owner against the same profile.
 # UI + local warehouse (creates Colima/db if missing; restores latest dump if empty)
 ./scripts/start-local.sh
 
+# Safe restart: backup first (when DB is up), then restart watcher + UI
+./scripts/restart-local.sh
+
 # Full refresh (local only)
 DATABASE_URL='postgresql+psycopg://auction:auction@127.0.0.1:5544/auction_warehouse' \
   .venv/bin/python scripts/run_latest_auction_refresh.py
@@ -239,12 +248,14 @@ DATABASE_URL='postgresql+psycopg://auction:auction@127.0.0.1:5544/auction_wareho
 # Watch scrape Chrome on-screen (debug only)
 AUCTION_CHROME_VISIBLE=1  # then ensure_*_owner / refresh
 
-# Backup (indexes.tsv + newest-only retention)
+# Backup only (RP-style: .dump + .sql.gz + metadata TSVs; newest-only retention)
 ./scripts/backup-auction-warehouse.sh
 
 # Post-restore ANALYZE / GUC snapshot
 ./scripts/enforce-local-warehouse-tuning.sh
 ```
+
+`restart-local.sh` refuses to skip the backup while Postgres answers on `:5544`, unless you explicitly set `SKIP_BACKUP=1` (emergency only).
 
 ### Colima wipe / empty warehouse
 
