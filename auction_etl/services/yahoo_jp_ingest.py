@@ -184,9 +184,14 @@ def fetch_html(url: str, *, timeout: float = 45.0) -> str:
         raise YahooFetchError(f"URL error for {url}: {exc}") from exc
 
     if response.status_code in {429, 503}:
-        raise YahooRateLimited(
-            f"HTTP {response.status_code} for {url}"
+        retry_after = (
+            response.headers.get("Retry-After")
+            or response.headers.get("retry-after")
         )
+        detail = f"HTTP {response.status_code} for {url}"
+        if retry_after:
+            detail = f"{detail} (Retry-After={retry_after})"
+        raise YahooRateLimited(detail)
     if response.status_code >= 400:
         raise YahooFetchError(
             f"HTTP {response.status_code} for {url}"
@@ -913,6 +918,7 @@ def ingest_yahoo_auctions(
     total: int | None = None
     stopped_reason = "max_pages"
     rate_limited = False
+    rate_limit_error: str | None = None
 
     try:
         for page_index in range(max(1, pages)):
@@ -964,9 +970,15 @@ def ingest_yahoo_auctions(
                 time.sleep(pause_s)
         else:
             stopped_reason = "max_pages"
-    except YahooRateLimited:
+    except YahooRateLimited as exc:
         rate_limited = True
         stopped_reason = "rate_limited"
+        rate_limit_error = str(exc)
+        print(
+            f"yahoo_auction rate_limited query={query!r} "
+            f"pages_fetched={pages_fetched} detail={rate_limit_error}",
+            flush=True,
+        )
 
     return {
         "marketplace": "yahoo_auction",
@@ -979,6 +991,7 @@ def ingest_yahoo_auctions(
         "total_results_available": total,
         "stopped_reason": stopped_reason,
         "rate_limited": rate_limited,
+        "rate_limit_error": rate_limit_error,
     }
 
 
@@ -1013,6 +1026,7 @@ def ingest_yahoo_fleamarket(
     total: int | None = None
     stopped_reason = "max_pages"
     rate_limited = False
+    rate_limit_error: str | None = None
     # Same Yahoo auction id can appear on フリマ search; auction wins.
     auction_ids = load_yahoo_auction_ids(engine)
 
@@ -1065,9 +1079,15 @@ def ingest_yahoo_fleamarket(
                 time.sleep(pause_s)
         else:
             stopped_reason = "max_pages"
-    except YahooRateLimited:
+    except YahooRateLimited as exc:
         rate_limited = True
         stopped_reason = "rate_limited"
+        rate_limit_error = str(exc)
+        print(
+            f"yahoo_fleamarket rate_limited query={query!r} "
+            f"pages_fetched={pages_fetched} detail={rate_limit_error}",
+            flush=True,
+        )
 
     return {
         "marketplace": "yahoo_fleamarket",
@@ -1080,6 +1100,7 @@ def ingest_yahoo_fleamarket(
         "total_results_available": total,
         "stopped_reason": stopped_reason,
         "rate_limited": rate_limited,
+        "rate_limit_error": rate_limit_error,
     }
 
 
@@ -1282,6 +1303,23 @@ def refresh_yahoo_marketplace_for_account(
         if seller_enrich.get("stopped_early"):
             rate_limited = True
             state = "rate_limited"
+    rate_limit_error = next(
+        (
+            str(step.get("rate_limit_error") or "").strip()
+            for step in steps
+            if str(step.get("rate_limit_error") or "").strip()
+        ),
+        None,
+    )
+    if (
+        rate_limit_error is None
+        and marketplace != "yahoo_fleamarket"
+        and seller_enrich.get("stopped_early")
+    ):
+        rate_limit_error = (
+            "Seller-detail enrich stopped early after repeated "
+            "HTTP 429/503 responses."
+        )
     return {
         "marketplace": marketplace,
         "state": state,
@@ -1305,6 +1343,7 @@ def refresh_yahoo_marketplace_for_account(
             int(step.get("discovery_pages") or 0) for step in steps
         ),
         "rate_limited": rate_limited,
+        "rate_limit_error": rate_limit_error,
         "seller_names_cleared_masked": cleared_masked,
         "seller_names_backfilled": seller_backfill,
         "seller_names_enriched": seller_enrich,

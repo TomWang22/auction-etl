@@ -1048,6 +1048,7 @@ class DurableProgress:
                     "skipped",
                     "authentication_required",
                     "awaiting_handoff",
+                    "rate_limited",
                 }
                 or bool(
                     diagnostic.get(

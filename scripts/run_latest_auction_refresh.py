@@ -7063,7 +7063,46 @@ def main() -> int:
                         "rate_limited"
                     )
                 ),
+                "rate_limit_error": yahoo_result.get(
+                    "rate_limit_error"
+                ),
             }
+            if yahoo_state == "rate_limited":
+                rate_detail = str(
+                    yahoo_result.get(
+                        "rate_limit_error"
+                    )
+                    or ""
+                ).strip()
+                if not rate_detail:
+                    rate_detail = (
+                        "Host returned HTTP 429/503 "
+                        "(temporary cooldown)."
+                    )
+                rate_message = (
+                    f"{yahoo_label} rate limited: {rate_detail}"
+                )
+                set_marketplace_diagnostic(
+                    status,
+                    yahoo_key,
+                    message=rate_message,
+                    stopped_reason=yahoo_result.get(
+                        "stopped_reason"
+                    ),
+                    discovery_pages=int(
+                        yahoo_result.get(
+                            "discovery_pages",
+                            0,
+                        )
+                        or 0
+                    ),
+                    rate_limit_error=rate_detail,
+                )
+                status["message"] = rate_message
+                write_json_atomic(
+                    status_file,
+                    status,
+                )
             if yahoo_state in {
                 "done",
                 "skipped",
@@ -7081,12 +7120,13 @@ def main() -> int:
                 status=status,
             )
             logger.info(
-                "Yahoo JP %s state=%s new=%s pages=%s reason=%s",
+                "Yahoo JP %s state=%s new=%s pages=%s reason=%s detail=%s",
                 yahoo_key,
                 yahoo_state,
                 yahoo_result.get("new_count"),
                 yahoo_result.get("discovery_pages"),
                 yahoo_result.get("stopped_reason"),
+                yahoo_result.get("rate_limit_error"),
             )
 
         run_discogs_identity_pass(
