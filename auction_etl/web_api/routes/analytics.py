@@ -5,6 +5,10 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Query
 
 from auction_etl.auth.context import AccountContext
+from auction_etl.services.discogs_identity import (
+    canonical_artist_display,
+    canonical_artist_key,
+)
 from auction_etl.services.pressing_analytics import (
     load_catalog_options,
     load_sales_for_catalog,
@@ -15,6 +19,21 @@ from auction_etl.services.tracked_listing_scope import (
 )
 from auction_etl.web_api.auth_oidc import require_account
 from auction_etl.web_api.db import get_engine
+
+
+def _collapse_artist_names(*groups: list[str] | tuple[str, ...]) -> list[str]:
+    """One option per artist family (EN / kana / Hanzi aliases → one label)."""
+    preferred: dict[str, str] = {}
+    for group in groups:
+        for raw in group:
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            display = canonical_artist_display(text) or text
+            # Key off the resolved display so slash/paren credits collapse too.
+            key = canonical_artist_key(display) or display.casefold()
+            preferred.setdefault(key, display)
+    return sorted(preferred.values(), key=lambda value: value.casefold())
 
 router = APIRouter(prefix="/api/analytics", tags=["analytics"])
 
@@ -45,22 +64,14 @@ def catalog_options(
             )
         ]
 
-    artist_names: list[str] = []
-    seen_artists: set[str] = set()
-    for row in rows:
-        name = str(row.get("artist_name") or "").strip()
-        if not name:
-            continue
-        key = name.casefold()
-        if key in seen_artists:
-            continue
-        seen_artists.add(key)
-        artist_names.append(name)
-    artist_names.sort(key=lambda value: value.casefold())
-
-    # Artist-first: do not return a mixed multi-artist pressing list.
-    artist_choices = list(dict.fromkeys([*(tracked or ()), *artist_names]))
-    artist_choices.sort(key=lambda value: str(value).casefold())
+    artist_names = [
+        str(row.get("artist_name") or "").strip()
+        for row in rows
+        if str(row.get("artist_name") or "").strip()
+    ]
+    # Artist-first: collapse EN/JP aliases so the picker is not a duplicate soup.
+    artist_choices = _collapse_artist_names(list(tracked or ()), artist_names)
+    tracked_labels = _collapse_artist_names(list(tracked or ()))
 
     artist_filter = artist.strip()
     if not artist_filter:
@@ -68,12 +79,13 @@ def catalog_options(
             "rows": [],
             "total": 0,
             "artists": artist_choices,
-            "tracked_artists": list(tracked),
+            "tracked_artists": tracked_labels,
             "tracked_only": bool(tracked_only and tracked),
             "artist": None,
             "requires_artist": True,
         }
 
+    filter_key = canonical_artist_key(artist_filter) or artist_filter.casefold()
     needle = artist_filter.casefold()
     rows = [
         row
@@ -83,6 +95,7 @@ def catalog_options(
             artist=row.get("artist_name"),
             tracked_names=(artist_filter,),
         )
+        or (canonical_artist_key(str(row.get("artist_name") or "")) == filter_key)
         or needle == str(row.get("artist_name") or "").casefold()
         or needle in str(row.get("artist_name") or "").casefold()
     ]
@@ -92,11 +105,11 @@ def catalog_options(
         "rows": rows,
         "total": len(rows),
         "artists": artist_choices,
-        "tracked_artists": list(tracked),
-        "tracked_only": bool(tracked_only and tracked),
-        "artist": artist_filter,
-        "requires_artist": False,
-    }
+            "tracked_artists": tracked_labels,
+            "tracked_only": bool(tracked_only and tracked),
+            "artist": artist_filter,
+            "requires_artist": False,
+        }
 
 
 @router.get("/pressings/sales")

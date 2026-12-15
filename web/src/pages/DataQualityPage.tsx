@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
 import type { ColDef } from 'ag-grid-community'
+import BarChart from '../components/BarChart'
+import type { BarDatum } from '../components/BarChart'
 import DataGrid from '../components/DataGrid'
 import { fetchJson, qs } from '../lib/api'
 import type { Row } from '../lib/api'
@@ -11,11 +13,11 @@ const columns: ColDef[] = [
   { field: 'marketplace', headerName: 'Marketplace', width: 120 },
   { field: 'listing_id', headerName: 'Listing', width: 130 },
   { field: 'artist', headerName: 'Artist', width: 150 },
-  { field: 'title', headerName: 'Title', width: 260, tooltipValueGetter: (p) => formatCell(p.value) },
+  { field: 'title', headerName: 'Title', flex: 1, minWidth: 220, tooltipValueGetter: (p) => formatCell(p.value) },
   { field: 'catalog_number', headerName: 'Catalog #', width: 120 },
   { field: 'media_type', headerName: 'Media', width: 90 },
   { field: 'pressing_id', headerName: 'Pressing', width: 90 },
-  { field: 'reference_status', headerName: 'Reference', width: 120 },
+  { field: 'reference_status', headerName: 'Reference', width: 140 },
   {
     field: 'selected_price_usd',
     headerName: 'USD',
@@ -29,7 +31,10 @@ const columns: ColDef[] = [
   {
     field: 'blockers',
     headerName: 'Blockers',
-    width: 240,
+    flex: 1.2,
+    minWidth: 280,
+    tooltipValueGetter: (p) =>
+      Array.isArray(p.value) ? p.value.join('\n') : formatCell(p.value),
     valueFormatter: (p) =>
       Array.isArray(p.value) ? p.value.join('; ') : formatCell(p.value),
   },
@@ -76,12 +81,29 @@ export default function DataQualityPage() {
     [stats],
   )
 
+  const blockerBars: BarDatum[] = useMemo(() => {
+    const raw = stats.top_blockers
+    if (!Array.isArray(raw)) return []
+    return raw.slice(0, 8).map((item) => {
+      const row = item as { reason?: string; count?: number }
+      const reason = String(row.reason || 'Unknown')
+      return {
+        label: reason.length > 42 ? `${reason.slice(0, 40)}…` : reason,
+        value: Number(row.count || 0),
+      }
+    })
+  }, [stats])
+
+  const referenceConfigured = Number(stats.reference_configured || 0)
+  const blocked = Number(stats.blocked || 0)
+
   return (
     <div className="page">
       <header className="page-head">
         <h1>Data quality & readiness</h1>
         <p className="muted">
-          See which listings contain enough reviewed data for reliable comparisons.
+          Normalization gates for exact-pressing comparables. A listing stays blocked until every
+          gate passes — especially a configured pressing completeness reference.
         </p>
       </header>
 
@@ -92,6 +114,31 @@ export default function DataQualityPage() {
             <strong>{formatCell(item.value)}</strong>
           </div>
         ))}
+      </div>
+
+      {blocked > 0 && referenceConfigured === 0 && (
+        <div className="status-banner tone-warn">
+          Almost every row is blocked because pressing completeness references are not configured
+          yet (`warehouse.pressing_component_expectation` is nearly empty). Assigning a pressing is
+          not enough — configure expected components for that pressing in Reference Record Admin /
+          Guided workflow before rows can become Ready.
+        </div>
+      )}
+
+      <div className="refresh-chart-grid">
+        <BarChart title="Top blocker reasons" data={blockerBars} horizontal height={240} />
+        <div className="chart-card">
+          <h3>What “Blocked” means</h3>
+          <p className="muted small">
+            Six gates: exact pressing assigned, completeness reference configured, condition market
+            factor, completeness market factor, selected USD price, and enough exact-pressing
+            comparables. Any missing gate keeps the row blocked.
+          </p>
+          <p className="muted small">
+            `NOT_CONFIGURED` on Reference means that pressing has no expected components yet — the
+            dominant reason in this warehouse.
+          </p>
+        </div>
       </div>
 
       <form className="toolbar" onSubmit={onSearch}>
@@ -108,7 +155,7 @@ export default function DataQualityPage() {
       </form>
 
       {error && <p className="error">{error}</p>}
-      <DataGrid rows={rows} columns={columns} height={520} />
+      <DataGrid rows={rows} columns={columns} height={480} />
     </div>
   )
 }

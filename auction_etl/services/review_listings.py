@@ -17,8 +17,10 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from auction_etl.services.account_scope import account_transaction
+from auction_etl.services.discogs_identity import canonical_artist_display
 from auction_etl.services.tracked_listing_scope import (
     enabled_tracked_artist_names,
+    listing_belongs_to_tracked_artists,
     tracked_artist_sql_presence_clause,
 )
 
@@ -59,6 +61,29 @@ def _quote_ident(name: str) -> str:
     if not _SAFE_IDENT.fullmatch(name):
         raise ValueError(f"Unsafe SQL identifier: {name!r}")
     return f'"{name}"'
+
+
+def _display_artist_for_row(
+    *,
+    title: object,
+    artist: object,
+    tracked_names: tuple[str, ...],
+) -> str:
+    """Prefer stored artist, then Streamlit-style tracked alias from the title."""
+    stored = canonical_artist_display(artist) or str(artist or "").strip()
+    if stored:
+        return stored
+    title_text = str(title or "").strip()
+    if not title_text or not tracked_names:
+        return ""
+    for name in tracked_names:
+        if listing_belongs_to_tracked_artists(
+            title=title_text,
+            artist="",
+            tracked_names=(name,),
+        ):
+            return canonical_artist_display(name) or name
+    return ""
 
 
 def _jsonable(value: Any) -> Any:
@@ -497,6 +522,29 @@ def load_review_listings(
     review_cols = set(relation_columns(engine, schema_name, relation_name))
     select_parts: list[str] = []
     for column_name in LIST_GRID_COLUMNS:
+        if column_name == "artist":
+            # Streamlit Review coalesces effective_artist → artist for display.
+            if "effective_artist" in review_cols and "artist" in review_cols:
+                select_parts.append(
+                    """
+                    NULLIF(
+                      btrim(
+                        COALESCE(
+                          NULLIF(btrim(COALESCE(r.effective_artist::text, '')), ''),
+                          NULLIF(btrim(COALESCE(r.artist::text, '')), '')
+                        )
+                      ),
+                      ''
+                    ) AS artist
+                    """
+                )
+            elif "effective_artist" in review_cols:
+                select_parts.append(
+                    "NULLIF(btrim(COALESCE(r.effective_artist::text, '')), '') AS artist"
+                )
+            elif "artist" in review_cols:
+                select_parts.append(f"r.{_quote_ident(column_name)}")
+            continue
         if column_name in review_cols:
             select_parts.append(f"r.{_quote_ident(column_name)}")
     if not select_parts:
@@ -516,12 +564,17 @@ def load_review_listings(
     }
     if q.strip():
         seller_search = " OR COALESCE(r.seller, '') ILIKE :q " if "seller" in review_cols else ""
+        artist_search = ""
+        if "artist" in review_cols:
+            artist_search += " OR COALESCE(r.artist::text, '') ILIKE :q "
+        if "effective_artist" in review_cols:
+            artist_search += " OR COALESCE(r.effective_artist::text, '') ILIKE :q "
         search_sql = f"""
           AND (
             COALESCE(r.title, '') ILIKE :q
-            OR COALESCE(r.artist, '') ILIKE :q
             OR COALESCE(r.catalog_number, '') ILIKE :q
             OR COALESCE(r.listing_id, '') ILIKE :q
+            {artist_search}
             {seller_search}
           )
         """
@@ -603,6 +656,13 @@ def load_review_listings(
             {key: _jsonable(value) for key, value in dict(row).items()}
             for row in connection.execute(data_sql, params).mappings()
         ]
+
+    for row in rows:
+        row["artist"] = _display_artist_for_row(
+            title=row.get("title"),
+            artist=row.get("artist"),
+            tracked_names=tracked_names,
+        )
 
     return {"rows": rows, "total": total, "limit": limit, "offset": offset}
 

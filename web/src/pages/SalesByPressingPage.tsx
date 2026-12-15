@@ -193,15 +193,19 @@ export default function SalesByPressingPage() {
     }
   }, [selected])
 
+  // API already collapses EN/JP aliases; keep order stable and prefer tracked labels.
   const artistOptions = useMemo(() => {
-    const names = new Set<string>()
-    for (const name of trackedArtists) {
-      if (name.trim()) names.add(name.trim())
+    const names: string[] = []
+    const seen = new Set<string>()
+    for (const name of [...trackedArtists, ...artists]) {
+      const label = name.trim()
+      if (!label) continue
+      const key = label.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      names.push(label)
     }
-    for (const name of artists) {
-      if (name.trim()) names.add(name.trim())
-    }
-    return [...names].sort((a, b) => a.localeCompare(b))
+    return names.sort((a, b) => a.localeCompare(b))
   }, [artists, trackedArtists])
 
   const catalogOptions = useMemo(

@@ -377,39 +377,35 @@ def get_readiness(
 
 def readiness_summary(
     rows: list[dict[str, Any]],
-) -> dict[str, int]:
-    """Summarize deterministic readiness states."""
+) -> dict[str, Any]:
+    """Summarize deterministic readiness states + top blocker reasons."""
+    blocker_counts: dict[str, int] = {}
+    for row in rows:
+        for blocker in row.get("blockers") or []:
+            text = str(blocker).strip()
+            if not text:
+                continue
+            blocker_counts[text] = blocker_counts.get(text, 0) + 1
+    top_blockers = [
+        {"reason": reason, "count": count}
+        for reason, count in sorted(
+            blocker_counts.items(),
+            key=lambda item: (-item[1], item[0]),
+        )
+    ]
     return {
-        "total":
-            len(rows),
-        "ready":
-            sum(
-                row["readiness_status"] == "READY"
-                for row in rows
-            ),
-        "blocked":
-            sum(
-                row["readiness_status"] == "BLOCKED"
-                for row in rows
-            ),
-        "pressing_assigned":
-            sum(
-                row["pressing_id"] is not None
-                for row in rows
-            ),
-        "reference_configured":
-            sum(
-                row["reference_status"] == "CONFIGURED"
-                for row in rows
-            ),
-        "condition_normalized":
-            sum(
-                row["condition_market_factor"] is not None
-                for row in rows
-            ),
-        "completeness_normalized":
-            sum(
-                row["completeness_market_factor"] is not None
-                for row in rows
-            ),
+        "total": len(rows),
+        "ready": sum(row["readiness_status"] == "READY" for row in rows),
+        "blocked": sum(row["readiness_status"] == "BLOCKED" for row in rows),
+        "pressing_assigned": sum(row["pressing_id"] is not None for row in rows),
+        "reference_configured": sum(
+            row["reference_status"] == "CONFIGURED" for row in rows
+        ),
+        "condition_normalized": sum(
+            row["condition_market_factor"] is not None for row in rows
+        ),
+        "completeness_normalized": sum(
+            row["completeness_market_factor"] is not None for row in rows
+        ),
+        "top_blockers": top_blockers,
     }
