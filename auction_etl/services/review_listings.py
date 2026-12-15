@@ -348,6 +348,100 @@ def _identity_pile_predicate(pile: str, review_cols: set[str]) -> str:
     return ""
 
 
+# Columns review_progress / lot_fields_still_open read (Streamlit parity).
+_LOT_PROGRESS_COLUMNS = (
+    "title",
+    "identity_status",
+    "media_type",
+    "manual_media_type",
+    "manual_disc_count",
+    "manual_condition_media",
+    "manual_verdict",
+    "manual_bulk_lot",
+    "manual_lot_piece_count",
+    "lot_piece_count",
+    "effective_media_type",
+    "effective_disc_count",
+    "effective_condition_media",
+    "effective_verdict",
+    "effective_bulk_lot",
+    "bulk_lot",
+    "condition_media",
+    "seller_report_text",
+    "collector_updated_at",
+    "identity_status_changed_at",
+    "identity_filled_at",
+    "seller_report_updated_at",
+)
+
+_LOT_PROGRESS_HELPER_KEYS = frozenset(_LOT_PROGRESS_COLUMNS) - {
+    "title",
+    "identity_status",
+    "media_type",
+    "condition_media",
+}
+
+
+def _normalize_lot_progress(value: str) -> str:
+    """Map API / UI ids onto Streamlit progress labels."""
+    raw = (value or "").strip()
+    lowered = raw.casefold()
+    if lowered in {"", "all", "all lots", "lot_progress_all"}:
+        return "All"
+    if lowered in {"not_done", "not done", "not-done"}:
+        return "Not done"
+    if lowered in {"processed", "touched"}:
+        return "Processed"
+    if lowered == "adjusted":
+        return "All"
+    return raw
+
+
+def _row_lot_progress_label(row: dict[str, Any]) -> str:
+    """Streamlit review_progress label for a bulk lot row."""
+    from app.collector_review_support import (
+        PROGRESS_NOT_DONE,
+        PROGRESS_PROCESSED,
+        PROGRESS_TOUCHED,
+        review_progress,
+    )
+
+    payload = dict(row)
+    payload["job_lot"] = True
+    _glyph, label, _detail = review_progress(payload)
+    if label == PROGRESS_TOUCHED:
+        return PROGRESS_PROCESSED
+    if label:
+        return str(label)
+    return PROGRESS_NOT_DONE
+
+
+def _lot_progress_matches(label: str, wanted: str) -> bool:
+    if wanted in {"", "All"}:
+        return True
+    if wanted == "Processed":
+        return label in {"Processed", "Touched"}
+    return label == wanted
+
+
+def _append_progress_select(
+    select_parts: list[str],
+    review_cols: set[str],
+) -> None:
+    """Ensure lot-progress helper columns are present on the SELECT list."""
+    already = {part.strip().split()[-1].strip('"') for part in select_parts}
+    # crude: also catch bare r.col references
+    joined = "\n".join(select_parts)
+    for column_name in _LOT_PROGRESS_COLUMNS:
+        if column_name not in review_cols:
+            continue
+        if f"r.{column_name}" in joined or f'r."{column_name}"' in joined:
+            continue
+        if column_name in already:
+            continue
+        select_parts.append(f"r.{_quote_ident(column_name)}")
+
+
 _LOT_FORMAT_MEDIA = {
     "LP": "LP_BULK_LOT",
     "CD": "CD_BULK_LOT",
@@ -598,6 +692,7 @@ def load_review_listings(
     media_type: str = "",
     media_group: str = "",
     lot_format: str = "",
+    lot_progress: str = "",
     sale_type: str = "",
     verdict: str = "",
     purchase: str = "",
@@ -614,6 +709,11 @@ def load_review_listings(
     cap = 5000 if export else 500
     limit = max(1, min(int(limit), cap))
     offset = max(0, int(offset))
+    progress_wanted = _normalize_lot_progress(lot_progress)
+    progress_filter = progress_wanted not in {"", "All"}
+    # Lot-progress piles only apply inside the Lots media view.
+    if progress_filter and (media_group or "").strip().lower() not in {"lots", "lot"}:
+        media_group = "Lots"
     relation = resolve_review_relation(engine)
     collector_columns = set(relation_columns(engine, "warehouse", "auction_collector"))
     if "account_id" not in collector_columns:
@@ -665,6 +765,8 @@ def load_review_listings(
             select_parts.append(f"r.{_quote_ident(column_name)}")
     if not select_parts:
         select_parts = ["r.marketplace", "r.listing_id", "r.title"]
+    if progress_filter or (media_group or "").strip().lower() in {"lots", "lot"}:
+        _append_progress_select(select_parts, review_cols)
     select_sql = ",\n            ".join(select_parts)
 
     tracked_names = enabled_tracked_artist_names(engine, account_id=account_id)
@@ -672,10 +774,13 @@ def load_review_listings(
 
     search_sql = ""
     marketplace_sql = ""
+    # Progress filter needs the full candidate set before LIMIT/OFFSET.
+    fetch_limit = 5000 if progress_filter else limit
+    fetch_offset = 0 if progress_filter else offset
     params: dict[str, Any] = {
         "account_id": account_id,
-        "limit": limit,
-        "offset": offset,
+        "limit": fetch_limit,
+        "offset": fetch_offset,
         **tracked_params,
     }
     if q.strip():
@@ -773,6 +878,19 @@ def load_review_listings(
             for row in connection.execute(data_sql, params).mappings()
         ]
 
+    if progress_filter:
+        matched: list[dict[str, Any]] = []
+        for row in rows:
+            label = _row_lot_progress_label(row)
+            row["review_progress"] = label
+            if _lot_progress_matches(label, progress_wanted):
+                matched.append(row)
+        total = len(matched)
+        rows = matched[offset : offset + limit]
+    elif (media_group or "").strip().lower() in {"lots", "lot"}:
+        for row in rows:
+            row["review_progress"] = _row_lot_progress_label(row)
+
     for row in rows:
         row["artist"] = _display_artist_for_row(
             title=row.get("title"),
@@ -788,6 +906,7 @@ def load_review_listings(
             "effective_bulk_lot",
             "bulk_lot",
             "manual_bulk_lot",
+            *_LOT_PROGRESS_HELPER_KEYS,
         ):
             row.pop(key, None)
 
@@ -1107,11 +1226,79 @@ def load_review_facets(
             else:
                 lot_quality_counts["Other / odd"] += count
 
+    lot_progress_counts: dict[str, int] = {}
+    if active_group.lower() in {"lots", "lot"}:
+        progress_names = ["marketplace", "listing_id", *_LOT_PROGRESS_COLUMNS]
+        seen: set[str] = set()
+        progress_parts: list[str] = []
+        for name in progress_names:
+            if name not in review_cols or name in seen:
+                continue
+            seen.add(name)
+            progress_parts.append(f"r.{_quote_ident(name)}")
+        if not progress_parts:
+            progress_parts = ["r.marketplace", "r.listing_id", "r.title"]
+        # Lots view only — reuse media_group=Lots filter for progress piles.
+        lot_params = dict(params)
+        lot_extra = _extra_filter_sql(
+            review_cols=review_cols,
+            params=lot_params,
+            seller=seller,
+            media_type="",
+            media_group="Lots",
+            lot_format="",
+            sale_type=sale_type,
+            verdict=verdict,
+            purchase=purchase,
+            recent_only=recent_only,
+            activity_from=activity_from,
+            activity_through=activity_through,
+        )
+        progress_sql = text(
+            f"""
+            SELECT
+                {", ".join(progress_parts)}
+            FROM {relation} AS r
+            WHERE EXISTS (
+                SELECT 1
+                FROM account.auction_listing AS visible
+                WHERE visible.account_id = CAST(:account_id AS uuid)
+                  AND visible.marketplace = r.marketplace
+                  AND visible.listing_id = r.listing_id
+            )
+              AND ({tracked_sql})
+            {search_sql}
+            {marketplace_sql}
+            {lot_extra}
+            {tab_sql}
+            LIMIT 5000
+            """
+        )
+        with engine.connect() as connection:
+            progress_rows = [
+                {key: _jsonable(value) for key, value in dict(row).items()}
+                for row in connection.execute(progress_sql, lot_params).mappings()
+            ]
+        not_done = 0
+        processed = 0
+        for row in progress_rows:
+            label = _row_lot_progress_label(row)
+            if label == "Not done":
+                not_done += 1
+            else:
+                processed += 1
+        lot_progress_counts = {
+            "all": len(progress_rows),
+            "not_done": not_done,
+            "processed": processed,
+        }
+
     return {
         "media_groups": media_counts,
         "identity_piles": identity_counts,
         "lot_formats": lot_format_counts if active_group.lower() in {"lots", "lot"} else {},
         "lot_quality": lot_quality_counts if active_group.lower() in {"lots", "lot"} else {},
+        "lot_progress": lot_progress_counts,
     }
 
 

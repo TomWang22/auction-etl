@@ -7,7 +7,7 @@ All **20** Streamlit nav items have React routes. React is still a thin shell fo
 | Page | Missing in React |
 |---|---|
 | **Refresh marketplace sales** | Progress bars, marketplace cards, status banners, “What came in”, hover stacked charts, additions CSV export, and per-job JSON run-log download landed. Still missing: Streamlit’s advanced formatted CSV column picker. |
-| **Review marketplace sales** | Filters, media/lot chips, lot media-mix note, title-inferred lot Media, Discogs editor, Insights charts, and filtered CSV export landed. Still missing: lot-progress piles, admin Insights editor. |
+| **Review marketplace sales** | Filters, media/lot chips, lot media-mix note, title-inferred lot Media, lot-progress piles (All/Not done/Processed), Discogs editor, Insights charts, and filtered CSV export landed. Still missing: admin Insights editor. |
 | **Match new listings** | Queue + Discogs + Completeness Alerts / Cohort Reporting / Assignment Audit tabs landed. |
 | **My collection** | Spend/shelf charts, Acquisition paste-import, classify/land ready + `new_copy` owned_copy landing, headed Buyee/eBay sync, and multi-pressing Discogs pick landing. |
 

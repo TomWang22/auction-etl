@@ -35,6 +35,12 @@ const IDENTITY_PILES = [
   { id: 'lots', label: 'Lots' },
 ] as const
 
+const LOT_PROGRESS_PILES = [
+  { id: 'all', label: 'All lots' },
+  { id: 'not_done', label: 'Not done' },
+  { id: 'processed', label: 'Processed' },
+] as const
+
 const MEDIA_GROUPS = [
   { id: 'All music', label: 'All music' },
   { id: 'LP', label: 'LP' },
@@ -63,6 +69,7 @@ type FacetPayload = {
   identity_piles?: Record<string, number>
   lot_formats?: Record<string, number>
   lot_quality?: Record<string, number>
+  lot_progress?: Record<string, number>
 }
 
 const PRICE_BASES = [
@@ -96,6 +103,7 @@ export default function ReviewPage() {
   const [maxPrice, setMaxPrice] = useState(0)
   const [pageSize, setPageSize] = useState<(typeof PAGE_SIZE_OPTIONS)[number]>(100)
   const [identityPile, setIdentityPile] = useState<(typeof IDENTITY_PILES)[number]['id']>('all')
+  const [lotProgress, setLotProgress] = useState<(typeof LOT_PROGRESS_PILES)[number]['id']>('all')
   const [offset, setOffset] = useState(0)
   const [payload, setPayload] = useState<unknown>(null)
   const [facets, setFacets] = useState<FacetPayload | null>(null)
@@ -112,11 +120,12 @@ export default function ReviewPage() {
       tab,
       q: query,
       marketplace,
-      identity_pile: identityPile,
+      identity_pile: mediaGroup === 'Lots' ? 'all' : identityPile,
       seller: sellerQuery,
       media_type: mediaType === 'all' ? '' : mediaType,
       media_group: mediaGroup,
       lot_format: mediaGroup === 'Lots' && lotFormat !== 'All' ? lotFormat : '',
+      lot_progress: mediaGroup === 'Lots' && lotProgress !== 'all' ? lotProgress : '',
       sale_type: saleType === 'all' ? '' : saleType,
       verdict: verdict === 'all' ? '' : verdict,
       purchase: purchase === 'all' ? '' : purchase,
@@ -133,6 +142,7 @@ export default function ReviewPage() {
       query,
       marketplace,
       identityPile,
+      lotProgress,
       sellerQuery,
       mediaType,
       mediaGroup,
@@ -299,16 +309,24 @@ export default function ReviewPage() {
     if (pile === 'lots') {
       setMediaGroup('Lots')
       setLotFormat('All')
+      setLotProgress('all')
     } else if (mediaGroup === 'Lots') {
       setMediaGroup('All music')
       setLotFormat('All')
+      setLotProgress('all')
     }
+  }
+
+  function applyLotProgress(pile: (typeof LOT_PROGRESS_PILES)[number]['id']) {
+    setLotProgress(pile)
+    setOffset(0)
   }
 
   function applyMediaGroup(group: (typeof MEDIA_GROUPS)[number]['id']) {
     setMediaGroup(group)
     setOffset(0)
     setLotFormat('All')
+    setLotProgress('all')
     if (group === 'Lots') {
       setIdentityPile('lots')
       setMediaType('all')
@@ -331,6 +349,7 @@ export default function ReviewPage() {
   const identityCounts = facets?.identity_piles || {}
   const lotFormatCounts = facets?.lot_formats || {}
   const lotQuality = facets?.lot_quality || {}
+  const lotProgressCounts = facets?.lot_progress || {}
   const matched = identityCounts.matched ?? undefined
   const needDecision = identityCounts.need_decision ?? undefined
   const unmatched = identityCounts.unmatched ?? undefined
@@ -340,30 +359,35 @@ export default function ReviewPage() {
     hasFacetCounts && matched != null && needDecision != null && unmatched != null
       ? matched + needDecision + unmatched
       : undefined
-  const mixCaption = !hasFacetCounts
-    ? total != null
-      ? `${total.toLocaleString()} listings in this view`
-      : 'Loading counts…'
-    : musicTotal != null && musicTotal <= 0 && (lotsCount || 0) <= 0
-      ? total != null && total > 0
-        ? `${total.toLocaleString()} listings in this view`
-        : 'No listings in this view.'
-      : musicTotal != null && musicTotal <= 0
-        ? `${formatCount(lotsCount)} bulk lots ready for review`
-        : [
-            matched != null
-              ? `${formatCount(matched)} matched (${Math.round((matched * 100) / (musicTotal || 1))}%)`
-              : '',
-            needDecision != null
-              ? `${formatCount(needDecision)} need a decision (${Math.round((needDecision * 100) / (musicTotal || 1))}%)`
-              : '',
-            unmatched != null
-              ? `${formatCount(unmatched)} unmatched (${Math.round((unmatched * 100) / (musicTotal || 1))}%)`
-              : '',
-            lotsCount ? `${formatCount(lotsCount)} lots parked` : '',
-          ]
-            .filter(Boolean)
-            .join(' · ')
+  const mixCaption =
+    mediaGroup === 'Lots'
+      ? lotProgress === 'all'
+        ? 'Not done is still missing a media type, a piece count, a condition, or a verdict. ✓ means those four are filled.'
+        : `Listings table is showing ${lotProgress === 'not_done' ? 'not done' : 'processed'} lots.`
+      : !hasFacetCounts
+        ? total != null
+          ? `${total.toLocaleString()} listings in this view`
+          : 'Loading counts…'
+        : musicTotal != null && musicTotal <= 0 && (lotsCount || 0) <= 0
+          ? total != null && total > 0
+            ? `${total.toLocaleString()} listings in this view`
+            : 'No listings in this view.'
+          : musicTotal != null && musicTotal <= 0
+            ? `${formatCount(lotsCount)} bulk lots ready for review`
+            : [
+                matched != null
+                  ? `${formatCount(matched)} matched (${Math.round((matched * 100) / (musicTotal || 1))}%)`
+                  : '',
+                needDecision != null
+                  ? `${formatCount(needDecision)} need a decision (${Math.round((needDecision * 100) / (musicTotal || 1))}%)`
+                  : '',
+                unmatched != null
+                  ? `${formatCount(unmatched)} unmatched (${Math.round((unmatched * 100) / (musicTotal || 1))}%)`
+                  : '',
+                lotsCount ? `${formatCount(lotsCount)} lots parked` : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')
 
   const activeFilterCount = [
     marketplace,
@@ -702,29 +726,52 @@ export default function ReviewPage() {
                 )}
               </>
             )}
-            <div className="identity-pill-row" role="tablist" aria-label="Identity pile">
-              {IDENTITY_PILES.map((pile) => {
-                const count =
-                  pile.id === 'all'
-                    ? identityCounts.all ?? musicTotal ?? total ?? undefined
-                    : identityCounts[pile.id]
-                const showing = pile.id === identityPile
-                return (
-                  <button
-                    key={pile.id}
-                    type="button"
-                    className={showing ? 'identity-chip active' : 'identity-chip'}
-                    onClick={() => applyIdentityPile(pile.id)}
-                    aria-pressed={showing}
-                  >
-                    <span className="identity-chip-label">{pile.label}</span>
-                    {count != null && (
-                      <span className="identity-chip-count">{formatCount(count)}</span>
-                    )}
-                  </button>
-                )
-              })}
-            </div>
+            {mediaGroup === 'Lots' ? (
+              <div className="identity-pill-row" role="tablist" aria-label="Lot progress">
+                {LOT_PROGRESS_PILES.map((pile) => {
+                  const count = lotProgressCounts[pile.id]
+                  const showing = pile.id === lotProgress
+                  return (
+                    <button
+                      key={pile.id}
+                      type="button"
+                      className={showing ? 'identity-chip active' : 'identity-chip'}
+                      onClick={() => applyLotProgress(pile.id)}
+                      aria-pressed={showing}
+                    >
+                      <span className="identity-chip-label">{pile.label}</span>
+                      {count != null && (
+                        <span className="identity-chip-count">{formatCount(count)}</span>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            ) : (
+              <div className="identity-pill-row" role="tablist" aria-label="Identity pile">
+                {IDENTITY_PILES.map((pile) => {
+                  const count =
+                    pile.id === 'all'
+                      ? identityCounts.all ?? musicTotal ?? total ?? undefined
+                      : identityCounts[pile.id]
+                  const showing = pile.id === identityPile
+                  return (
+                    <button
+                      key={pile.id}
+                      type="button"
+                      className={showing ? 'identity-chip active' : 'identity-chip'}
+                      onClick={() => applyIdentityPile(pile.id)}
+                      aria-pressed={showing}
+                    >
+                      <span className="identity-chip-label">{pile.label}</span>
+                      {count != null && (
+                        <span className="identity-chip-count">{formatCount(count)}</span>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
             <p className="muted small review-mix">{mixCaption}</p>
           </section>
 
