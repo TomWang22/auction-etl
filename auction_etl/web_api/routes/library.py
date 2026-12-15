@@ -1,0 +1,339 @@
+"""Pressing library + completeness / readiness list APIs."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+
+from auction_etl.auth.context import AccountContext
+from auction_etl.services.cohort_curation_wizard import list_cohorts
+from auction_etl.services.completeness_history import (
+    list_assigned_listings as list_history_assignments,
+    list_snapshots,
+    snapshot_coverage,
+)
+from auction_etl.services.completeness_reference import (
+    load_pressing_reference_rows,
+    load_pressing_reference_summary,
+)
+from auction_etl.services.deterministic_verdicts import list_rules
+from auction_etl.services.evidence_intake import list_active_sources
+from auction_etl.services.media_profile_admin import (
+    list_media_types,
+    load_profile_editor,
+)
+from auction_etl.services.normalization_readiness import (
+    list_readiness,
+    readiness_summary,
+)
+from auction_etl.services.normalization_workbench import (
+    list_queue,
+    list_work_batches,
+)
+from auction_etl.services.pressing_reference_admin import list_component_types
+from auction_etl.services.pressing_reference_catalog import list_pressing_references
+from auction_etl.services.reference_record_admin import (
+    list_audit_events,
+    list_bulk_batches,
+)
+from auction_etl.services.state_safe_completeness import (
+    evaluate_listing,
+    list_assigned_listings,
+)
+from auction_etl.web_api.auth_oidc import require_account
+from auction_etl.web_api.db import get_engine
+from auction_etl.web_api.serialize import jsonable
+
+router = APIRouter(prefix="/api/library", tags=["library"])
+
+
+@router.get("/pressings")
+def pressings(
+    q: str = Query(default=""),
+    limit: int = Query(default=200, ge=1, le=2000),
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    rows = list_pressing_references(get_engine(), search=q, limit=limit)
+    # Keep grid payload lean.
+    slim = []
+    for row in rows:
+        slim.append(
+            jsonable(
+                {
+                    "pressing_reference_id": row.get("pressing_reference_id"),
+                    "artist": row.get("artist"),
+                    "canonical_title": row.get("canonical_title"),
+                    "catalog_number": row.get("catalog_number"),
+                    "label": row.get("label"),
+                    "release_year": row.get("release_year"),
+                    "release_country": row.get("release_country"),
+                    "release_format": row.get("release_format"),
+                    "release_type": row.get("release_type"),
+                    "matrices": row.get("matrices"),
+                }
+            )
+        )
+    return {"rows": slim, "total": len(slim)}
+
+
+@router.get("/completeness/listings")
+def completeness_listings(
+    q: str = Query(default=""),
+    limit: int = Query(default=300, ge=1, le=2000),
+    account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    rows = list_assigned_listings(
+        get_engine(),
+        search=q or None,
+        account_id=str(account.account_id),
+    )
+    return {"rows": [jsonable(row) for row in rows[:limit]], "total": len(rows)}
+
+
+@router.get("/completeness/evaluate")
+def completeness_evaluate(
+    marketplace: str = Query(..., min_length=1),
+    listing_id: str = Query(..., min_length=1),
+    account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    """Evaluate one assigned listing against its pressing master (Streamlit parity)."""
+    _ = account
+    try:
+        result = evaluate_listing(
+            get_engine(),
+            marketplace=marketplace,
+            listing_id=listing_id,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return jsonable(result.to_dict())
+
+
+@router.get("/completeness/history")
+def completeness_history_overview(
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    coverage = snapshot_coverage(get_engine())
+    return {"stats": jsonable(coverage)}
+
+
+@router.get("/completeness/history/snapshots")
+def completeness_snapshots(
+    marketplace: str = Query(..., min_length=1),
+    listing_id: str = Query(..., min_length=1),
+    limit: int = Query(default=50, ge=1, le=500),
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    rows = list_snapshots(
+        get_engine(),
+        marketplace=marketplace,
+        listing_id=listing_id,
+        limit=limit,
+    )
+    return {"rows": [jsonable(row) for row in rows], "total": len(rows)}
+
+
+@router.get("/pressing-contents/{pressing_id}")
+def pressing_contents(
+    pressing_id: int,
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    engine = get_engine()
+    try:
+        summary = load_pressing_reference_summary(engine, pressing_id)
+        rows = load_pressing_reference_rows(engine, pressing_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {
+        "pressing_id": pressing_id,
+        "summary": jsonable(summary),
+        "rows": [jsonable(row) for row in rows],
+    }
+
+
+@router.get("/readiness")
+def data_quality(
+    q: str = Query(default=""),
+    limit: int = Query(default=300, ge=1, le=2000),
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    rows = list_readiness(
+        get_engine(),
+        search=q or None,
+        limit=limit,
+    )
+    stats = readiness_summary(rows)
+    # Drop heavy nested objects for the grid.
+    slim = []
+    for row in rows:
+        slim.append(
+            jsonable(
+                {
+                    "marketplace": row.get("marketplace"),
+                    "listing_id": row.get("listing_id"),
+                    "title": row.get("title"),
+                    "artist": row.get("artist"),
+                    "catalog_number": row.get("catalog_number"),
+                    "media_type": row.get("media_type"),
+                    "pressing_id": row.get("pressing_id"),
+                    "readiness_status": row.get("readiness_status"),
+                    "normalization_ready": row.get("normalization_ready"),
+                    "selected_price_usd": row.get("selected_price_usd"),
+                    "match_basis": row.get("match_basis"),
+                    "match_confidence": row.get("match_confidence"),
+                    "blockers": row.get("blockers"),
+                    "reference_status": row.get("reference_status"),
+                }
+            )
+        )
+    return {
+        "rows": slim,
+        "total": len(slim),
+        "stats": stats,
+    }
+
+
+@router.get("/evidence/sources")
+def evidence_sources(
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    try:
+        sources = list_active_sources(get_engine())
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    rows = [
+        {
+            "source_key": source.source_key,
+            "display_name": source.display_name,
+            "source_type": source.source_type,
+            "label": source.label,
+        }
+        for source in sources
+    ]
+    return {"rows": rows, "total": len(rows)}
+
+
+@router.get("/completeness/history/assignments")
+def history_assignments(
+    limit: int = Query(default=300, ge=1, le=2000),
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    rows = list_history_assignments(get_engine())
+    return {"rows": [jsonable(row) for row in rows[:limit]], "total": len(rows)}
+
+
+@router.get("/scoring-rules")
+def scoring_rules(
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    try:
+        rows = list_rules(get_engine())
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"rows": [jsonable(row) for row in rows], "total": len(rows)}
+
+
+@router.get("/media-types")
+def media_types(
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    try:
+        values = list_media_types(get_engine())
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"rows": [{"media_type": value} for value in values], "total": len(values)}
+
+
+@router.get("/media-profiles/{media_type}")
+def media_profile(
+    media_type: str,
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    try:
+        rows = load_profile_editor(get_engine(), media_type)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "media_type": media_type,
+        "rows": [jsonable(row) for row in rows],
+        "total": len(rows),
+    }
+
+
+@router.get("/components")
+def components(
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    try:
+        rows = list_component_types(get_engine())
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"rows": [jsonable(row) for row in rows], "total": len(rows)}
+
+
+@router.get("/cohorts")
+def cohorts(
+    q: str = Query(default=""),
+    limit: int = Query(default=300, ge=1, le=2000),
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    try:
+        rows = list_cohorts(get_engine(), search=q or None)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    slim = [jsonable(row) for row in rows[:limit]]
+    return {"rows": slim, "total": len(rows)}
+
+
+@router.get("/normalize/queue")
+def normalize_queue(
+    q: str = Query(default=""),
+    limit: int = Query(default=300, ge=1, le=2000),
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    try:
+        rows = list_queue(get_engine(), search=q or None, limit=limit)
+        batches = list_work_batches(get_engine(), limit=50)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {
+        "rows": [jsonable(row) for row in rows],
+        "batches": [jsonable(row) for row in batches],
+        "total": len(rows),
+    }
+
+
+@router.get("/record-maintenance")
+def record_maintenance(
+    limit: int = Query(default=100, ge=1, le=500),
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    try:
+        batches = list_bulk_batches(get_engine(), limit=limit)
+        events = list_audit_events(get_engine(), limit=limit)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    # Drop heavy before/after payloads from the grid.
+    slim_events = []
+    for row in events:
+        slim_events.append(
+            jsonable(
+                {
+                    "id": row.get("id"),
+                    "entity_type": row.get("entity_type"),
+                    "action": row.get("action"),
+                    "reason": row.get("reason"),
+                    "actor": row.get("actor"),
+                    "batch_id": row.get("batch_id"),
+                    "created_at": row.get("created_at"),
+                }
+            )
+        )
+    return {
+        "batches": [jsonable(row) for row in batches],
+        "events": slim_events,
+        "stats": {
+            "bulk_batches": len(batches),
+            "audit_events": len(events),
+        },
+    }
+

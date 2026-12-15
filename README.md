@@ -17,7 +17,7 @@ Auction ETL is the local workspace for **one collector** reviewing completed sal
 
 There is no outside client list. Sign-in only identifies the collector. The warehouse stays on this machine.
 
-The local loop is that one collector's **Yahoo Auctions, Yahoo フリマ, eBay, and Gripsweat** sales in PostgreSQL at `127.0.0.1:5544/auction_warehouse`, with Collector Review on HTTPS `localhost:8501`. eBay is acquired from a persistent browser profile; Yahoo JP from public HTTPS + `__NEXT_DATA__` novelty ingest; Gripsweat from probe/import; Buyee from the headed owner when explicitly enabled. GitHub is the source boundary. Vercel and Railway must not point at the local database.
+The local loop is that one collector's **Yahoo Auctions, Yahoo フリマ, eBay, and Gripsweat** sales in PostgreSQL at `127.0.0.1:5544/auction_warehouse`, with Collector Review on HTTPS `localhost:8501` (React SPA + FastAPI by default; Streamlit available as dual-run sidecar). eBay is acquired from a persistent browser profile; Yahoo JP from public HTTPS + `__NEXT_DATA__` novelty ingest; Gripsweat from probe/import; Buyee from the headed owner when explicitly enabled. GitHub is the source boundary. Vercel and Railway must not point at the local database.
 
 ## Requirements
 
@@ -68,7 +68,7 @@ C4Context
 
     Person(collector, "Collector / operator", "Reviews comps; triggers refresh")
 
-    System(etl, "Auction ETL", "Local Streamlit + refresh + PostgreSQL warehouse")
+    System(etl, "Auction ETL", "Local React/FastAPI (+ Streamlit dual-run) + refresh + PostgreSQL warehouse")
 
     System_Ext(ebay, "eBay", "Completed/sold")
     System_Ext(grip, "Gripsweat", "Archive / official USD")
@@ -230,9 +230,22 @@ Commands are in **Start the application** and **Local marketplace ingest** below
 
 ## Collector Review web UI
 
-`app/collector_review.py` provides the main Streamlit interface for
-searching auction history, comparing pressing identities, and editing
-collector metadata.
+Default UI is the **React + Vite SPA** served by FastAPI under TLS at
+`https://localhost:8501` (`web/`, `auction_etl/web_api/`). The legacy Streamlit
+app (`app/collector_review.py`) remains available for parity checks and admin
+write paths under dual-run.
+
+### React surface (default)
+
+| Area | What it covers |
+| --- | --- |
+| Review marketplace sales | Find-listings sidebar, media chips (All music / LP / CD / Cassette / 7″ / Lots / Magazines / Everything) with live counts, lot-format chips when Lots is selected, identity pile cards (Matched / Need a decision / Unmatched / Lots), AG Grid, bottom Discogs + completeness editor (region/condition autofill from Discogs) |
+| Refresh marketplace sales | Marketplace status cards, What came in (window pills + activity), start/cancel jobs |
+| Match new listings | Queue + warehouse pressing search, Discogs seed search, auction_intake preview/apply |
+| Sales by pressing | Artist-first picker, then pressings; Analysis tabs for distribution charts |
+| My collection / Completeness / Artists / … | Routed HCI nav with Streamlit-style emoji role cues; deeper admin write work still dual-run on Streamlit |
+
+Gap tracker: [docs/superpowers/specs/2026-12-14-react-streamlit-gap.md](docs/superpowers/specs/2026-12-14-react-streamlit-gap.md). Dual-run backup notes: [docs/REACT_DUAL_RUN_BACKUP.md](docs/REACT_DUAL_RUN_BACKUP.md).
 
 ### Data shown
 
@@ -255,13 +268,17 @@ The table exposes `Opened`, `Closed`, `Added`, `Activity`, and
 
 ### Start the application
 
-One command brings up Postgres on port 5544 and Collector Review at
-`https://localhost:8501`. If Colima or the db container is missing, it creates
-them. If the volume is empty, it restores the latest dump under
-`output/backups/` (never boots an empty warehouse). If either Postgres or
-Streamlit stops, the watcher starts it again.
+One command brings up Postgres on port 5544 and the React UI (FastAPI + Vite SPA)
+at `https://localhost:8501`. Before the first dual-run / proxy cutover, snapshot
+the warehouse — see [docs/REACT_DUAL_RUN_BACKUP.md](docs/REACT_DUAL_RUN_BACKUP.md).
+If Colima or the db container is missing, it creates them. If the volume is empty,
+it restores the latest dump under `output/backups/` (never boots an empty warehouse).
+Default `AUCTION_UI_MODE=react` (Streamlit retired from local start). Use
+`AUCTION_UI_MODE=dual` for FastAPI on 8501 + Streamlit sidecar on 8502, or
+`AUCTION_UI_MODE=streamlit` for the legacy TLS Streamlit app on 8501.
 
 ```bash
+./scripts/backup-auction-warehouse.sh   # before proxy cutover
 ./scripts/start-local.sh
 ```
 

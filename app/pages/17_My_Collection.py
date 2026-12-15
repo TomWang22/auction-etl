@@ -16,6 +16,9 @@ from st_aggrid import AgGrid, JsCode
 
 import app.collector_review_support as collector_review_support
 import app.navigation as app_navigation
+import auction_etl.browser.ebay_cdp as ebay_cdp
+import auction_etl.browser.ebay_owner as ebay_owner
+import auction_etl.browser.manager as browser_manager
 import auction_etl.services.collection_acquisition as collection_acquisition
 import auction_etl.services.collection_billing as collection_billing
 import auction_etl.services.collection_import as collection_import
@@ -55,6 +58,11 @@ reload_modules_if_changed(
         collection_import,
         collection_shelf,
         purchase_ingest_buyee,
+        # ebay_owner before ebay_cdp before purchase_ingest_ebay: a stale owner
+        # module lacks cdp_endpoint_is_ready and breaks My Collection reload.
+        ebay_owner,
+        ebay_cdp,
+        browser_manager,
         purchase_ingest_ebay,
         purchase_ingest_queue,
         purchase_ingest_state,
@@ -63,7 +71,7 @@ reload_modules_if_changed(
         collector_review_support,
         app_navigation,
     ),
-    cache_key="_auction_etl_collection_reload_v2",
+    cache_key="_auction_etl_collection_reload_v3",
 )
 
 rate_on = fx.rate_on

@@ -24,8 +24,18 @@ fi
 
 APP_HOST="127.0.0.1"
 APP_PORT="8501"
+STREAMLIT_PORT="${AUCTION_STREAMLIT_PORT:-8502}"
+# react = FastAPI+SPA on 8501 (Streamlit retired)
+# dual  = FastAPI on 8501 + Streamlit HTTP on 8502 (proxy leftovers)
+# streamlit = legacy Streamlit TLS on 8501
+# react = FastAPI+SPA on 8501. Use AUCTION_UI_MODE=streamlit for the legacy UI.
+UI_MODE="${AUCTION_UI_MODE:-react}"
 APP_URL="https://localhost:${APP_PORT}"
-HEALTH_URL="${APP_URL}/_stcore/health"
+if [[ "$UI_MODE" == "streamlit" ]]; then
+  HEALTH_URL="${APP_URL}/_stcore/health"
+else
+  HEALTH_URL="${APP_URL}/api/health"
+fi
 
 DB_HOST="127.0.0.1"
 DB_PORT="${AUCTION_DB_PORT:-5544}"
@@ -56,6 +66,13 @@ export OIDC_ENV="${OIDC_ENV:-development}"
 export OIDC_REDIRECT_URI="${OIDC_REDIRECT_URI:-https://localhost:8501/oauth2callback}"
 export PGPASSWORD="${DB_PASSWORD}"
 export PYTHONUNBUFFERED=1
+# Local smoke/browser testing without Yahoo; ignored unless AUCTION_ENV=development.
+export AUCTION_ALLOW_DEV_LOGIN="${AUCTION_ALLOW_DEV_LOGIN:-1}"
+if [[ "$UI_MODE" == "dual" ]]; then
+  export AUCTION_STREAMLIT_UPSTREAM="${AUCTION_STREAMLIT_UPSTREAM:-http://127.0.0.1:${STREAMLIT_PORT}}"
+else
+  unset AUCTION_STREAMLIT_UPSTREAM || true
+fi
 
 FOREGROUND=0
 if [[ "${1:-}" == "--foreground" ]]; then
@@ -86,19 +103,35 @@ port_busy() {
   lsof -nP -iTCP:"$APP_PORT" -sTCP:LISTEN >/dev/null 2>&1
 }
 
-# True when the listener on APP_PORT is Streamlit with local OIDC env.
+# True when the listener on APP_PORT is our local UI with OIDC env.
 # A bare `streamlit run` without AUCTION_ENV defaults OIDC to production and
 # shows "OIDC_REDIRECT_URI is required…" even though /_stcore/health is 200.
 local_streamlit_env_ok() {
-  local pid env_blob
+  local pid env_blob cmd body
   pid="$(lsof -nP -iTCP:"$APP_PORT" -sTCP:LISTEN -t 2>/dev/null | head -1 || true)"
   [[ -n "$pid" ]] || return 1
+
+  if [[ "$UI_MODE" != "streamlit" ]]; then
+    # Prefer the React health payload — works even when ps cannot read argv/env
+    # (sandboxed callers) and distinguishes FastAPI from a leftover Streamlit.
+    body="$(curl --silent --max-time 3 --insecure "$HEALTH_URL" 2>/dev/null || true)"
+    [[ "$body" == *"auction-etl-web-api"* ]] || return 1
+    return 0
+  fi
+
   # macOS: ps -E -ww prints argv then KEY=value pairs. Do not use -o command=
   # alone — long env blocks get truncated before AUCTION_ENV appears.
   env_blob="$(ps -E -ww -p "$pid" 2>/dev/null || true)"
   [[ "$env_blob" == *"AUCTION_ENV=development"* ]] || return 1
   [[ "$env_blob" == *"OIDC_REDIRECT_URI="* ]] || return 1
+  cmd="$(ps -ww -p "$pid" -o command= 2>/dev/null || true)"
+  _is_collector_streamlit_cmd "$cmd" || return 1
   return 0
+}
+
+streamlit_sidecar_ready() {
+  curl --silent --fail --max-time 3 \
+    "http://127.0.0.1:${STREAMLIT_PORT}/_stcore/health" >/dev/null 2>&1
 }
 
 _is_collector_streamlit_cmd() {
@@ -333,7 +366,7 @@ ensure_certs() {
     localhost 127.0.0.1 ::1
 }
 
-run_streamlit() {
+run_streamlit_legacy() {
   set +u
   # shellcheck disable=SC1091
   source "${REPO_ROOT}/.venv/bin/activate"
@@ -347,17 +380,64 @@ run_streamlit() {
     --browser.gatherUsageStats false
 }
 
+run_streamlit_sidecar() {
+  set +u
+  # shellcheck disable=SC1091
+  source "${REPO_ROOT}/.venv/bin/activate"
+  set -u
+  python -m streamlit run app/collector_review.py \
+    --server.address "127.0.0.1" \
+    --server.port "$STREAMLIT_PORT" \
+    --server.headless true \
+    --browser.gatherUsageStats false
+}
+
+run_web_api() {
+  set +u
+  # shellcheck disable=SC1091
+  source "${REPO_ROOT}/.venv/bin/activate"
+  set -u
+  python "${REPO_ROOT}/scripts/run_web_api.py" \
+    --host "$APP_HOST" \
+    --port "$APP_PORT"
+}
+
+ensure_web_dist() {
+  if [[ -f "${REPO_ROOT}/web/dist/index.html" ]]; then
+    return 0
+  fi
+  command -v npm >/dev/null 2>&1 ||
+    fail "web/dist is missing and npm is not installed."
+  echo "Building React SPA (web/dist)..."
+  (cd "${REPO_ROOT}/web" && npm install && npm run build)
+}
+
 # Stay up. If Postgres drops, recreate/start it (and restore if empty).
-# If Streamlit exits and port 8501 is free, start it again.
+# If the UI exits and port 8501 is free, start it again.
 # A foreign process already bound to 8501 is not killed.
 supervise() {
   cd "$REPO_ROOT"
+  local streamlit_pid=""
   while true; do
     if ! postgres_ready; then
       echo "$(date -Iseconds) Postgres is down. Bringing the local warehouse back."
       if ! ensure_postgres; then
         sleep 5
         continue
+      fi
+    fi
+
+    if [[ "$UI_MODE" == "dual" ]]; then
+      if ! streamlit_sidecar_ready; then
+        if [[ -n "$streamlit_pid" ]] && kill -0 "$streamlit_pid" 2>/dev/null; then
+          :
+        else
+          echo "$(date -Iseconds) Starting Streamlit sidecar on :${STREAMLIT_PORT}"
+          set +e
+          run_streamlit_sidecar &
+          streamlit_pid=$!
+          set -e
+        fi
       fi
     fi
 
@@ -375,12 +455,17 @@ supervise() {
       fi
     fi
 
-    echo "$(date -Iseconds) Starting Collector Review at ${APP_URL}"
+    echo "$(date -Iseconds) Starting UI (${UI_MODE}) at ${APP_URL}"
     set +e
-    run_streamlit
+    if [[ "$UI_MODE" == "streamlit" ]]; then
+      run_streamlit_legacy
+    else
+      ensure_web_dist
+      run_web_api
+    fi
     local status=$?
     set -e
-    echo "$(date -Iseconds) Collector Review exited (${status}). Starting it again."
+    echo "$(date -Iseconds) UI exited (${status}). Starting it again."
     sleep 2
   done
 }
@@ -399,10 +484,18 @@ mkdir -p "$LOG_DIR"
 echo "Auction ETL local start"
 echo "Database: ${DB_HOST}:${DB_PORT}/${DB_NAME}"
 echo "App:      ${APP_URL}"
+echo "UI mode:  ${UI_MODE}"
+case "$UI_MODE" in
+  react|dual|streamlit) ;;
+  *) fail "AUCTION_UI_MODE must be react, dual, or streamlit (got ${UI_MODE})" ;;
+esac
 
 ensure_postgres || exit 1
 verify_identity
 ensure_certs
+if [[ "$UI_MODE" != "streamlit" ]]; then
+  ensure_web_dist
+fi
 replace_broken_local_streamlit
 
 if [[ "$FOREGROUND" -eq 1 ]]; then
@@ -432,11 +525,12 @@ for _ in $(seq 1 90); do
 done
 
 if [[ "$ready" -ne 1 ]]; then
-  echo "Collector Review did not answer ${HEALTH_URL} with local OIDC env." >&2
+  echo "UI did not answer ${HEALTH_URL} with local OIDC env." >&2
   echo "Log: ${LOG_PATH}" >&2
   tail -80 "$LOG_PATH" >&2 || true
   exit 1
 fi
 
-echo "Collector Review is up: ${APP_URL}"
-echo "If Streamlit or Postgres stops, the watcher starts them again."
+echo "UI is up (${UI_MODE}): ${APP_URL}"
+echo "Health: ${HEALTH_URL}"
+echo "If the UI or Postgres stops, the watcher starts them again."

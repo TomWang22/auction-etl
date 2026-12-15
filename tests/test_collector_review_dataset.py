@@ -1696,7 +1696,8 @@ def test_use_this_keeps_the_editor_open_for_condition() -> None:
     assert not listing_stays_open(None, in_filter=False, in_sales=True)
     source = REVIEW.read_text(encoding="utf-8")
     assert "open_records=records" in source
-    assert "render_listing_editor(\n            records," in source
+    assert "_render_listings_workspace(" in source
+    assert "render_listing_editor(records, account_context)" in source
     condition = source.index("Condition and assessment")
     sale = source.index("Sale and collection")
     assert condition < sale

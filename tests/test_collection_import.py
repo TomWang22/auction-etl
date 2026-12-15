@@ -6340,7 +6340,7 @@ def test_collection_page_reloads_identity_before_acquisition() -> None:
     block = source.split("reload_modules_if_changed(", 1)[1].split(
         "cache_key=", 1
     )[0]
-    assert "_auction_etl_collection_reload_v2" in source
+    assert "_auction_etl_collection_reload_v3" in source
     identity = block.index("discogs_identity")
     fill = block.index("discogs_fill")
     acquisition = block.index("collection_acquisition")
@@ -6348,6 +6348,11 @@ def test_collection_page_reloads_identity_before_acquisition() -> None:
     imported = block.index("collection_import")
     shelf = block.index("collection_shelf")
     assert identity < fill < acquisition < informal < imported < shelf
+    owner = block.index("\n        ebay_owner,")
+    cdp = block.index("\n        ebay_cdp,")
+    browser = block.index("\n        browser_manager,")
+    ebay_ingest = block.index("\n        purchase_ingest_ebay,")
+    assert owner < cdp < browser < ebay_ingest
 
 
 def test_shelf_update_message_prefers_catalog_over_listing_id() -> None:

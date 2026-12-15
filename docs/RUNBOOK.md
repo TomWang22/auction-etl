@@ -238,9 +238,16 @@ start a second owner against the same profile.
 
 ---
 
+## React dual-run cutover (port 8501)
+
+Before enabling the Vite+FastAPI TLS proxy on **8501** (Streamlit on **8502**), snapshot the warehouse. Checklist and Neon notes: [REACT_DUAL_RUN_BACKUP.md](REACT_DUAL_RUN_BACKUP.md). Default local start uses React dual-run when the scaffold is present; set `AUCTION_UI_MODE=streamlit` to force legacy Streamlit-on-8501.
+
 ## Safe commands
 
 ```bash
+# Snapshot before proxy cutover (required once per cutover session)
+./scripts/backup-auction-warehouse.sh
+
 # UI + local warehouse (creates Colima/db if missing; restores latest dump if empty)
 ./scripts/start-local.sh
 

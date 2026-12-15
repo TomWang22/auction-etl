@@ -1,0 +1,260 @@
+"""JSON-friendly collection shelf / acquisition / spend loaders."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import is_dataclass
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import text
+from sqlalchemy.engine import Engine
+
+from auction_etl.services.collection_acquisition import (
+    acquisition_breakdown,
+    collection_artist_label,
+    collection_package_label,
+)
+from auction_etl.services.collection_spend import load_shelf_spend_rows
+from auction_etl.services.purchase_ingest_queue import (
+    encode_purchase,
+    load_pending_purchases,
+)
+from auction_etl.services.tracked_listing_scope import (
+    enabled_tracked_artist_names,
+    listing_belongs_to_tracked_artists,
+)
+
+
+def _jsonable(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+            return None
+        return value
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    return str(value)
+
+
+def _shelf_query_rows(engine: Engine, account_id: str) -> list[dict[str, Any]]:
+    """Raw owned-copy rows with pressing identity when available."""
+    with engine.connect() as connection:
+        rows = list(
+            connection.execute(
+                text(
+                    """
+                    SELECT
+                        o.source AS marketplace,
+                        o.external_id AS listing_id,
+                        o.title,
+                        o.seller,
+                        o.catalog_number,
+                        o.pressing_id,
+                        o.paid_amount,
+                        o.paid_currency,
+                        o.paid_on,
+                        o.delivered_on,
+                        o.billing_note,
+                        o.media_type,
+                        o.sale_type,
+                        NULLIF(BTRIM(family.display_artist), '') AS artist_name,
+                        NULLIF(BTRIM(family.display_title), '') AS album_title,
+                        COALESCE(
+                            pressing.release_year,
+                            family.original_release_year
+                        ) AS release_year,
+                        pressing.format_detail,
+                        pressing.disc_count
+                    FROM warehouse.owned_copy o
+                    LEFT JOIN warehouse.pressing_identity pressing
+                      ON pressing.id = o.pressing_id
+                    LEFT JOIN warehouse.release_family family
+                      ON family.id = pressing.release_family_id
+                    WHERE o.account_id = CAST(:account_id AS uuid)
+                    ORDER BY o.paid_on DESC NULLS LAST, o.external_id
+                    """
+                ),
+                {"account_id": account_id},
+            ).mappings()
+        )
+    return [dict(row) for row in rows]
+
+
+def _filter_tracked_shelf(
+    rows: list[dict[str, Any]],
+    *,
+    tracked_names: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    if not tracked_names:
+        return rows
+    kept: list[dict[str, Any]] = []
+    for row in rows:
+        artist = row.get("artist_name") or collection_artist_label(
+            {
+                "artist_name": row.get("artist_name"),
+                "album_title": row.get("album_title") or row.get("title"),
+                "listing_title": row.get("title"),
+            }
+        )
+        if listing_belongs_to_tracked_artists(
+            title=row.get("title") or row.get("album_title"),
+            artist=artist,
+            tracked_names=tracked_names,
+        ):
+            kept.append(row)
+    return kept
+
+
+def _decade_label(year: object) -> str | None:
+    try:
+        value = int(year)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if value < 1900 or value > 2100:
+        return None
+    start = (value // 10) * 10
+    return f"{start}s"
+
+
+def load_shelf_rows(engine: Engine, account_id: str) -> dict[str, Any]:
+    """Owned copies on the shelf for the React Collection page."""
+    tracked = enabled_tracked_artist_names(engine, account_id=account_id)
+    rows = _filter_tracked_shelf(_shelf_query_rows(engine, account_id), tracked_names=tracked)
+    payload = [_jsonable(row) for row in rows]
+    return {"rows": payload, "total": len(payload), "tracked_artists": list(tracked)}
+
+
+def load_shelf_stats(
+    engine: Engine,
+    account_id: str,
+    *,
+    grain: str = "year",
+) -> dict[str, Any]:
+    """LP/EP/artist/decade tallies for the collection shelf."""
+    tracked = enabled_tracked_artist_names(engine, account_id=account_id)
+    rows = _filter_tracked_shelf(_shelf_query_rows(engine, account_id), tracked_names=tracked)
+    enriched: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        item["artist_section"] = item.get("artist_name")
+        item["listing_title"] = item.get("title")
+        item["stored_sale_type"] = item.get("sale_type")
+        enriched.append(item)
+
+    breakdown = acquisition_breakdown(enriched, grain=grain or "year")
+    decades: dict[str, int] = {}
+    years: list[int] = []
+    lp = ep = other = 0
+    for row in enriched:
+        package = collection_package_label(row)
+        if package == "EP":
+            ep += 1
+        elif (
+            "LP" in package
+            or package in {"Trifold", "Box set", "Single gatefold"}
+        ):
+            lp += 1
+        else:
+            other += 1
+        year = row.get("release_year")
+        try:
+            year_int = int(year) if year is not None else None
+        except (TypeError, ValueError):
+            year_int = None
+        if year_int is not None and 1900 <= year_int <= 2100:
+            years.append(year_int)
+            label = _decade_label(year_int)
+            if label:
+                decades[label] = decades.get(label, 0) + 1
+
+    decade_rows = sorted(decades.items(), key=lambda item: item[0])
+    return {
+        "total": len(enriched),
+        "tracked_artists": list(tracked),
+        "format_counts": {
+            "lp": lp,
+            "ep": ep,
+            "other": other,
+        },
+        "year_span": {
+            "min": min(years) if years else None,
+            "max": max(years) if years else None,
+            "with_year": len(years),
+        },
+        "breakdown": {
+            "types": breakdown["types"],
+            "shops": breakdown["shops"],
+            "packages": breakdown["packages"],
+            "periods": breakdown["periods"],
+            "artists": breakdown["artists"],
+            "undated": breakdown["undated"],
+            "decades": decade_rows,
+        },
+    }
+
+
+def load_acquisition_rows(engine: Engine, account_id: str) -> dict[str, Any]:
+    """Pending purchase confirm queue + recent purchased marks."""
+    pending = load_pending_purchases(account_id)
+    pending_rows: list[dict[str, Any]] = []
+    for item in pending:
+        if is_dataclass(item) and not isinstance(item, type):
+            raw = encode_purchase(item)
+        elif isinstance(item, dict):
+            raw = item
+        else:
+            raw = {"value": str(item)}
+        pending_rows.append(_jsonable({**raw, "queue": "pending"}))
+
+    with engine.connect() as connection:
+        purchased = list(
+            connection.execute(
+                text(
+                    """
+                    SELECT
+                        marketplace,
+                        listing_id,
+                        manual_purchased,
+                        manual_purchase_date,
+                        manual_purchase_price,
+                        manual_purchase_currency,
+                        manual_purchase_notes,
+                        manual_collector_notes
+                    FROM warehouse.auction_collector
+                    WHERE account_id = CAST(:account_id AS uuid)
+                      AND COALESCE(manual_purchased, false) = true
+                    ORDER BY manual_purchase_date DESC NULLS LAST
+                    LIMIT 500
+                    """
+                ),
+                {"account_id": account_id},
+            ).mappings()
+        )
+    purchased_rows = [
+        _jsonable({**dict(row), "queue": "purchased"}) for row in purchased
+    ]
+    rows = pending_rows + purchased_rows
+    return {
+        "rows": rows,
+        "total": len(rows),
+        "stats": {
+            "pending": len(pending_rows),
+            "purchased_marks": len(purchased_rows),
+        },
+    }
+
+
+def load_spend_rows(engine: Engine, account_id: str) -> dict[str, Any]:
+    """Spend chart/table rows from the existing spend service."""
+    rows = [_jsonable(row) for row in load_shelf_spend_rows(engine, account_id)]
+    return {"rows": rows, "total": len(rows)}

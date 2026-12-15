@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 from typing import Any
 
 from playwright.sync_api import Browser, BrowserContext, Playwright
 
-from auction_etl.browser.ebay_owner import (
-    OWNER_PROTOCOL_VERSION,
-    EbayOwnerError,
-    cdp_endpoint_is_ready,
-    health,
-)
+from auction_etl.browser import ebay_owner as _ebay_owner
+
+# Streamlit keeps modules in sys.modules across script reruns. If ebay_owner was
+# loaded before cdp_endpoint_is_ready existed, a plain from-import keeps failing
+# until the process restarts — reload once when the symbol is missing.
+if not hasattr(_ebay_owner, "cdp_endpoint_is_ready"):
+    _ebay_owner = importlib.reload(_ebay_owner)
+
+OWNER_PROTOCOL_VERSION = _ebay_owner.OWNER_PROTOCOL_VERSION
+EbayOwnerError = _ebay_owner.EbayOwnerError
+cdp_endpoint_is_ready = _ebay_owner.cdp_endpoint_is_ready
+health = _ebay_owner.health
 
 
 CDP_URL_ENV = "AUCTION_EBAY_CDP_URL"

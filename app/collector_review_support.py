@@ -2361,6 +2361,16 @@ _CD_LETTERS = frozenset({"S", "A", "B", "C", "D"})
 _SELLER_COMMENT = re.compile(
     r"(?is)(?:seller\s+notes|comments?|コメント)\s*[:：]\s*(.+?)(?=(?:商品番号|jan)\s*[:：]|$)"
 )
+# Cheap gate before the full regex suite. Most marketplace titles have no
+# grade / accessory language; skipping them cuts Review cold-open parse cost.
+_SELLER_REPORT_HINT = re.compile(
+    r"(?i)帯|obi|insert|lyric|歌詞|ポスター|ピンナップ|pin-?up|jacket|sleeve|"
+    r"cover|ジャケ|盤質|盤面|盤\s*[:：]|record\s+grading|sleeve\s+grading|"
+    r"ケース\s*[:：]|disc\s*[:：]|ディスク\s*[:：]|side\s*[ab12]\s*[:：]|"
+    r"booklet|leaflet|インサート|ブックレット|リーフレット|コメント|"
+    r"seller\s+notes|without obi|no obi|sealed|シュリンク|レンタル|rental|"
+    r"matrix|run-?out|dead\s*wax|VG\+?\+?|NM|EX[+\-]?|\bM-\b"
+)
 
 
 # A trailing comma is a pressing note (E-,ST), not part of the grade.
@@ -2399,6 +2409,8 @@ def parse_seller_report(text: Any) -> dict[str, Any]:
     """
     body = clean_text(text)
     if not body:
+        return {}
+    if not _SELLER_REPORT_HINT.search(body):
         return {}
     found: dict[str, Any] = {}
     obi = _OBI_VALUE.search(body)

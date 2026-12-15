@@ -809,6 +809,23 @@ def load_records(account_id: str) -> pd.DataFrame:
         **tracked_params,
     }
 
+    load_timing = os.environ.get(
+        "AUCTION_REVIEW_LOAD_TIMING",
+        "",
+    ).strip() in {"1", "true", "yes"}
+    phase_started = time.monotonic()
+
+    def _mark_load_phase(name: str) -> None:
+        nonlocal phase_started
+        if not load_timing:
+            return
+        elapsed_ms = int((time.monotonic() - phase_started) * 1000)
+        print(
+            f"REVIEW_LOAD_TIMING phase={name} ms={elapsed_ms} account={account_id}",
+            flush=True,
+        )
+        phase_started = time.monotonic()
+
     with get_engine().connect() as connection:
         native_records = pd.read_sql_query(
             query,
@@ -828,6 +845,7 @@ def load_records(account_id: str) -> pd.DataFrame:
             """,
             connection,
         )
+    _mark_load_phase("sql_review_join")
 
     # Warehouse already stores Gripsweat-only sales. Concatenating the
     # archive again invented a second ID for the same eBay sale.
@@ -846,6 +864,7 @@ def load_records(account_id: str) -> pd.DataFrame:
         combined,
         official_usd_index,
     )
+    _mark_load_phase("dedupe_usd")
 
     # SQL already coarse-filtered; Python refine removes family-name false hits.
     if tracked_names and not combined.empty:
@@ -860,6 +879,7 @@ def load_records(account_id: str) -> pd.DataFrame:
             tracked_names=tracked_names,
         )
         combined = combined.loc[keep].reset_index(drop=True)
+    _mark_load_phase("tracked_filter")
 
     # Seller reports only for rows that survived the tracked filter.
     if not combined.empty and {"marketplace", "listing_id"} <= set(
@@ -907,6 +927,7 @@ def load_records(account_id: str) -> pd.DataFrame:
                     on=["marketplace", "listing_id"],
                     how="left",
                 )
+    _mark_load_phase("seller_reports")
     records = prepare_records(
         apply_pressing_copy_facts(
             combined,
@@ -931,11 +952,13 @@ def load_records(account_id: str) -> pd.DataFrame:
             ),
         )
     )
+    _mark_load_phase("prepare_pressing")
     # Media chips + progress after the tracked filter. Cached for 180s so
     # chip clicks do not redo this work on every Streamlit rerun.
     records = complete_review_records(records)
     records = apply_local_identity(records)
     records = integrate_recent_activity(records)
+    _mark_load_phase("complete_identity_activity")
     return records
 
 
@@ -2925,11 +2948,14 @@ def apply_filters(
         page_size = st.selectbox(
             "Rows per page",
             PAGE_SIZE_OPTIONS,
-            index=2,
+            index=0,
             key=FILTER_WIDGET_KEYS[
                 "page_size"
             ],
             on_change=_reset_listing_results,
+            help=(
+                "50 keeps AgGrid light. Raise only when you need a denser page."
+            ),
         )
 
         if st.button(
@@ -4570,8 +4596,20 @@ def render_listing_table(
         synchronize_jump=True,
     )
 
-    st.rerun()
+    _listing_workspace_rerun()
 
+
+
+def _listing_workspace_rerun() -> None:
+    """Rerun the listings fragment when present; otherwise the full app."""
+    scope = st.session_state.get(
+        "_listing_table_rerun_scope",
+        "app",
+    )
+    if scope == "fragment":
+        st.rerun(scope="fragment")
+    else:
+        st.rerun()
 
 
 def render_pagination(
@@ -4598,7 +4636,7 @@ def render_pagination(
             st.session_state[
                 "_listing_page"
             ] = page_number - 1
-            st.rerun()
+            _listing_workspace_rerun()
 
     visible_pages = list(
         range(
@@ -4629,7 +4667,7 @@ def render_pagination(
                 st.session_state[
                     "_listing_page"
                 ] = candidate
-                st.rerun()
+                _listing_workspace_rerun()
 
     with columns[-1]:
         if st.button(
@@ -4641,7 +4679,7 @@ def render_pagination(
             st.session_state[
                 "_listing_page"
             ] = page_number + 1
-            st.rerun()
+            _listing_workspace_rerun()
 
 
 
@@ -5815,6 +5853,58 @@ def render_listing_editor(
 
 
 @st.fragment
+def _render_listings_workspace(
+    filtered_records: pd.DataFrame,
+    records: pd.DataFrame,
+    account_context: AccountContext,
+    *,
+    page_size: int,
+    page_count: int,
+) -> None:
+    """Paginate, grid, and editor — fragment so row clicks skip sidebar reload."""
+    page_number = int(st.session_state.get("_listing_page") or 1)
+    page_number = min(max(1, page_number), max(1, page_count))
+    start_index = (page_number - 1) * page_size
+    end_index = start_index + page_size
+    page_rows = (
+        filtered_records.iloc[start_index:end_index]
+        .copy()
+        .reset_index(drop=True)
+    )
+    filter_revision = int(st.session_state.get("_filter_revision", 0))
+    row_signature = int(
+        pd.util.hash_pandas_object(
+            page_rows[["marketplace", "listing_id"]],
+            index=False,
+        ).sum()
+    )
+    table_selection_revision = int(
+        st.session_state.get(TABLE_SELECTION_REVISION_KEY, 0)
+    )
+    st.session_state["_listing_table_rerun_scope"] = "fragment"
+    try:
+        render_pagination(
+            page_number,
+            page_count,
+            key_prefix=f"collector_pagination:{filter_revision}",
+        )
+        render_listing_table(
+            page_rows,
+            key=(
+                "listings:"
+                f"{filter_revision}:"
+                f"{page_number}:"
+                f"{row_signature}:"
+                f"{table_selection_revision}"
+            ),
+        )
+        render_listing_editor(records, account_context)
+    finally:
+        st.session_state.pop("_listing_table_rerun_scope", None)
+
+
+
+@st.fragment
 def _render_listing_editor_body(
     dataframe: pd.DataFrame,
     account_context: AccountContext,
@@ -5928,7 +6018,7 @@ def _render_listing_editor_body(
             help="Close this listing. The match and saved grades stay.",
         ):
             _request_clear_listing_identity()
-            st.rerun(scope="fragment")
+            st.rerun(scope="app")
 
     summary_columns = st.columns(6)
     offer_sale = (
@@ -8340,77 +8430,15 @@ if active_review_tab == "Listings":
             filtered_records,
             records,
         )
-
-        start_index = (
-            page_number - 1
-        ) * page_size
-
-        end_index = (
-            start_index
-            + page_size
-        )
-
-        page_rows = (
-            filtered_records.iloc[
-                start_index:end_index
-            ]
-            .copy()
-            .reset_index(
-                drop=True
-            )
-        )
-
-        filter_revision = int(
-            st.session_state.get(
-                "_filter_revision",
-                0,
-            )
-        )
-
-        row_signature = int(
-            pd.util.hash_pandas_object(
-                page_rows[
-                    [
-                        "marketplace",
-                        "listing_id",
-                    ]
-                ],
-                index=False,
-            ).sum()
-        )
-
-        table_selection_revision = int(
-            st.session_state.get(
-                TABLE_SELECTION_REVISION_KEY,
-                0,
-            )
-        )
-
-        render_pagination(
-            page_number,
-            page_count,
-            key_prefix=(
-                "collector_pagination:"
-                f"{filter_revision}"
-            ),
-        )
-
-        # Do not put selection revision in the AgGrid key: remounting the grid
-        # on every click is the main Review lag. Filter / page / row set only.
-        _ = table_selection_revision
-        render_listing_table(
-            page_rows,
-            key=(
-                "listings:"
-                f"{filter_revision}:"
-                f"{page_number}:"
-                f"{row_signature}"
-            ),
-        )
-
-        render_listing_editor(
+        # Pagination + AgGrid + editor stay in one fragment so a row click
+        # does not rebuild the sidebar / load_records path. Save still
+        # uses scope="app" so Status ✓ patches paint on the table.
+        _render_listings_workspace(
+            filtered_records,
             records,
             ACCOUNT_CONTEXT,
+            page_size=page_size,
+            page_count=page_count,
         )
 
 elif active_review_tab == "Recent":

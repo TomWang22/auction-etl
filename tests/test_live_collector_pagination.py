@@ -139,8 +139,12 @@ def test_listing_table_uses_single_row_selection() -> None:
     for fragment in required_fragments:
         assert fragment in source
 
-    assert 'on_select="rerun"' not in source
-    assert 'selection_mode="single-row"' not in source
+    table_body = source.split("def render_listing_table(", 1)[1].split(
+        "\ndef ",
+        1,
+    )[0]
+    assert 'on_select="rerun"' not in table_body
+    assert 'selection_mode="single-row"' not in table_body
 
 
 
@@ -231,6 +235,16 @@ def test_table_key_contains_selection_revision() -> None:
     )
     assert "row_signature" in source
     assert "filter_revision" in source
+    # Listings workspace remounts AgGrid after save-hop / jump / clear.
+    assert "_render_listings_workspace(" in source
+    workspace = source.split("def _render_listings_workspace(", 1)[1].split(
+        "\ndef ",
+        1,
+    )[0]
+    assert "table_selection_revision" in workspace
+    assert 'f"{table_selection_revision}"' in workspace
+    assert "row_signature" in workspace
+    assert '_listing_table_rerun_scope"] = "fragment"' in workspace
 
 
 def test_listing_identity_is_stable() -> None:
