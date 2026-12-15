@@ -63,6 +63,14 @@ const MEDIA_LABELS: Record<string, string> = {
   MIXED_BULK_LOT: 'Mixed lot',
   MAGAZINE_BULK_LOT: 'Magazine lot',
   BULK_LOT: 'Bulk lot',
+  PRINT: 'Print lot',
+  PHOTO: 'Photo lot',
+  PHOTOBOOK: 'Photobook lot',
+  LASERDISC: 'LaserDisc lot',
+  DVD: 'DVD lot',
+  VHS: 'VHS lot',
+  STAMP: 'Stamp lot',
+  SHEET_MUSIC: 'Sheet music lot',
 }
 
 function moneyFormatter(params: ValueFormatterParams): string {

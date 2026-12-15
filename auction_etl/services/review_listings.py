@@ -66,6 +66,61 @@ def _quote_ident(name: str) -> str:
     return f'"{name}"'
 
 
+_LOT_DISPLAY_FROM_BASE = {
+    "LP": "LP_BULK_LOT",
+    "LP_BOX_SET": "LP_BULK_LOT",
+    "SINGLE_12_INCH": "LP_BULK_LOT",
+    "12_INCH_SINGLE": "LP_BULK_LOT",
+    "VINYL": "LP_BULK_LOT",
+    "CD": "CD_BULK_LOT",
+    "CD_BOX_SET": "CD_BULK_LOT",
+    "CD_SINGLE_8CM": "CD_BULK_LOT",
+    "SHM_CD": "CD_BULK_LOT",
+    "SACD": "CD_BULK_LOT",
+    "BLU_SPEC_CD": "CD_BULK_LOT",
+    "EP_7_INCH": "EP_BULK_LOT",
+    "EP": "EP_BULK_LOT",
+    "CASSETTE": "CASSETTE_BULK_LOT",
+    "CASSETTE_BOX_SET": "CASSETTE_BULK_LOT",
+    "MAGAZINE": "MAGAZINE_BULK_LOT",
+    "MIXED_MEDIA": "MIXED_BULK_LOT",
+}
+
+
+def _coalesce_media_type(row: dict[str, Any]) -> str:
+    for key in ("manual_media_type", "effective_media_type", "media_type"):
+        text = str(row.get(key) or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _row_is_lot(row: dict[str, Any]) -> bool:
+    for key in ("effective_bulk_lot", "bulk_lot", "manual_bulk_lot"):
+        value = row.get(key)
+        if value is True or str(value).strip().lower() in {"true", "t", "1", "yes"}:
+            return True
+    media = _coalesce_media_type(row).upper()
+    return "LOT" in media or "BULK" in media
+
+
+def _display_media_for_row(row: dict[str, Any]) -> str:
+    """Streamlit-ish media_display: lot-flagged singles show as * lot codes."""
+    media = _coalesce_media_type(row)
+    upper = media.upper().replace(" ", "_").replace("-", "_")
+    if not _row_is_lot(row):
+        return media
+    if "LOT" in upper or "BULK" in upper:
+        return upper or "BULK_LOT"
+    mapped = _LOT_DISPLAY_FROM_BASE.get(upper)
+    if mapped:
+        return mapped
+    if not upper:
+        return "BULK_LOT"
+    # Paper / odd formats stay readable but keep the raw code for labels.
+    return upper
+
+
 def _display_artist_for_row(
     *,
     title: object,
@@ -562,6 +617,18 @@ def load_review_listings(
             elif "artist" in review_cols:
                 select_parts.append(f"r.{_quote_ident(column_name)}")
             continue
+        if column_name == "media_type":
+            # Keep raw + effective fields so lot-aware display can rewrite media_type.
+            if "media_type" in review_cols:
+                select_parts.append("r.media_type")
+            if "effective_media_type" in review_cols:
+                select_parts.append("r.effective_media_type")
+            if "manual_media_type" in review_cols:
+                select_parts.append("r.manual_media_type")
+            for flag in ("effective_bulk_lot", "bulk_lot", "manual_bulk_lot"):
+                if flag in review_cols:
+                    select_parts.append(f"r.{_quote_ident(flag)}")
+            continue
         if column_name in review_cols:
             select_parts.append(f"r.{_quote_ident(column_name)}")
     if not select_parts:
@@ -680,6 +747,17 @@ def load_review_listings(
             artist=row.get("artist"),
             tracked_names=tracked_names,
         )
+        row["media_type"] = _display_media_for_row(row)
+        row["is_lot"] = _row_is_lot(row)
+        # Drop helper columns from the grid payload.
+        for key in (
+            "effective_media_type",
+            "manual_media_type",
+            "effective_bulk_lot",
+            "bulk_lot",
+            "manual_bulk_lot",
+        ):
+            row.pop(key, None)
 
     return {"rows": rows, "total": total, "limit": limit, "offset": offset}
 
@@ -871,7 +949,26 @@ def load_review_facets(
         "Magazine": 0,
         "Mixed": 0,
     }
+    lot_quality_counts = {
+        "Music formats": 0,
+        "Magazines": 0,
+        "Print / photo": 0,
+        "Blank media": 0,
+        "Other / odd": 0,
+    }
     active_group = (media_group or "Everything").strip() or "Everything"
+    _PAPER = {"PRINT", "PHOTO", "PHOTOBOOK", "STAMP", "SHEET_MUSIC"}
+    _MUSIC_LOT = _LP_MEDIA | _CD_MEDIA | _CASSETTE_MEDIA | _SEVEN_MEDIA | {
+        "VINYL",
+        "EP",
+        "MIXED_MEDIA",
+        "LP_BULK_LOT",
+        "CD_BULK_LOT",
+        "EP_BULK_LOT",
+        "CASSETTE_BULK_LOT",
+        "MIXED_BULK_LOT",
+        "BULK_LOT",
+    }
 
     with engine.connect() as connection:
         rows = connection.execute(facet_sql, params).mappings().all()
@@ -915,11 +1012,23 @@ def load_review_facets(
                     lot_format_counts["Magazine"] += count
                 else:
                     lot_format_counts["Mixed"] += count
+            upper = media.upper()
+            if not upper:
+                lot_quality_counts["Blank media"] += count
+            elif upper == "MAGAZINE" or upper == "MAGAZINE_BULK_LOT":
+                lot_quality_counts["Magazines"] += count
+            elif upper in _PAPER:
+                lot_quality_counts["Print / photo"] += count
+            elif upper in _MUSIC_LOT:
+                lot_quality_counts["Music formats"] += count
+            else:
+                lot_quality_counts["Other / odd"] += count
 
     return {
         "media_groups": media_counts,
         "identity_piles": identity_counts,
         "lot_formats": lot_format_counts if active_group.lower() in {"lots", "lot"} else {},
+        "lot_quality": lot_quality_counts if active_group.lower() in {"lots", "lot"} else {},
     }
 
 

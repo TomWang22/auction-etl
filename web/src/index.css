@@ -457,23 +457,54 @@ input[readonly] { color: var(--muted); background: var(--panel); }
   stroke-width: 2.5;
 }
 .chart-card {
-  background: var(--bg);
+  position: relative;
+  background: linear-gradient(180deg, #fff 0%, #fafbfc 100%);
   border: 1px solid var(--border);
-  border-radius: 0.75rem;
-  padding: 0.75rem 0.85rem 0.9rem;
+  border-radius: 0.85rem;
+  padding: 0.8rem 0.9rem 0.95rem;
   min-height: 220px;
+  box-shadow: 0 1px 0 rgba(15, 23, 42, 0.03);
 }
 .chart-card h3 {
   margin: 0 0 0.55rem;
   font-size: 0.95rem;
   font-weight: 600;
 }
+.chart-card-interactive {
+  overflow: hidden;
+}
+.chart-tooltip {
+  position: absolute;
+  top: 0.55rem;
+  right: 0.55rem;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 7.5rem;
+  padding: 0.45rem 0.6rem;
+  border-radius: 0.4rem;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.97);
+  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.12);
+  pointer-events: none;
+  font-size: 0.8rem;
+}
+.vbar-wrap { position: relative; }
+.vbar-group { cursor: pointer; }
 .hbar-list { display: flex; flex-direction: column; gap: 0.35rem; }
 .hbar-row {
   display: grid;
   grid-template-columns: minmax(72px, 28%) 1fr auto;
   gap: 0.45rem;
   align-items: center;
+  cursor: pointer;
+  border-radius: 0.35rem;
+  padding: 0.1rem 0.15rem;
+  transition: background 0.12s ease;
+}
+.hbar-row.is-hover {
+  background: rgba(49, 51, 63, 0.04);
 }
 .hbar-label {
   font-size: 0.8rem;

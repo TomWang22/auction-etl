@@ -61,6 +61,7 @@ type FacetPayload = {
   media_groups?: Record<string, number>
   identity_piles?: Record<string, number>
   lot_formats?: Record<string, number>
+  lot_quality?: Record<string, number>
 }
 
 const PRICE_BASES = [
@@ -260,6 +261,7 @@ export default function ReviewPage() {
   const mediaCounts = facets?.media_groups || {}
   const identityCounts = facets?.identity_piles || {}
   const lotFormatCounts = facets?.lot_formats || {}
+  const lotQuality = facets?.lot_quality || {}
   const matched = identityCounts.matched ?? undefined
   const needDecision = identityCounts.need_decision ?? undefined
   const unmatched = identityCounts.unmatched ?? undefined
@@ -601,22 +603,35 @@ export default function ReviewPage() {
               })}
             </div>
             {mediaGroup === 'Lots' && (
-              <div className="pill-row" role="tablist" aria-label="Lot format">
-                {LOT_FORMATS.map((kind) => {
-                  const count = lotFormatCounts[kind.id]
-                  return (
-                    <button
-                      key={kind.id}
-                      type="button"
-                      className={kind.id === lotFormat ? 'pill active' : 'pill'}
-                      onClick={() => applyLotFormat(kind.id)}
-                    >
-                      {kind.label}
-                      {count != null && <span className="pill-count">{formatCount(count)}</span>}
-                    </button>
-                  )
-                })}
-              </div>
+              <>
+                <div className="pill-row" role="tablist" aria-label="Lot format">
+                  {LOT_FORMATS.map((kind) => {
+                    const count = lotFormatCounts[kind.id]
+                    return (
+                      <button
+                        key={kind.id}
+                        type="button"
+                        className={kind.id === lotFormat ? 'pill active' : 'pill'}
+                        onClick={() => applyLotFormat(kind.id)}
+                      >
+                        {kind.label}
+                        {count != null && <span className="pill-count">{formatCount(count)}</span>}
+                      </button>
+                    )
+                  })}
+                </div>
+                {Object.keys(lotQuality).length > 0 && (
+                  <p className="muted small lot-quality-note">
+                    Lot media mix:{' '}
+                    {Object.entries(lotQuality)
+                      .filter(([, n]) => Number(n) > 0)
+                      .map(([label, n]) => `${label} ${Number(n).toLocaleString()}`)
+                      .join(' · ')}
+                    . Blank/print rows are still bulk lots — Media now labels them as lots instead of
+                    empty cells.
+                  </p>
+                )}
+              </>
             )}
             <div className="identity-pill-row" role="tablist" aria-label="Identity pile">
               {IDENTITY_PILES.map((pile) => {
