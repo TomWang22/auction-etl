@@ -572,6 +572,72 @@ def load_review_listings(
     return {"rows": rows, "total": total, "limit": limit, "offset": offset}
 
 
+_LP_MEDIA = frozenset({"LP", "LP_BOX_SET", "SINGLE_12_INCH", "12_INCH_SINGLE"})
+_CD_MEDIA = frozenset(
+    {"CD", "CD_BOX_SET", "CD_SINGLE_8CM", "SHM_CD", "SACD", "BLU_SPEC_CD"}
+)
+_CASSETTE_MEDIA = frozenset({"CASSETTE", "CASSETTE_BOX_SET"})
+_SEVEN_MEDIA = frozenset({"EP_7_INCH"})
+_MUSIC_MEDIA = frozenset(
+    {
+        *_LP_MEDIA,
+        *_CD_MEDIA,
+        *_CASSETTE_MEDIA,
+        *_SEVEN_MEDIA,
+        "REEL_TO_REEL",
+        "MIXED_MEDIA",
+        "VINYL",
+    }
+)
+_LOT_FORMAT_FROM_MEDIA = {
+    "LP_BULK_LOT": "LP",
+    "CD_BULK_LOT": "CD",
+    "EP_BULK_LOT": "EP",
+    "CASSETTE_BULK_LOT": "Cassette",
+    "MAGAZINE_BULK_LOT": "Magazine",
+    "MIXED_BULK_LOT": "Mixed",
+}
+
+
+def _is_lot_media(media: str) -> bool:
+    upper = media.upper()
+    return "LOT" in upper or "BULK" in upper
+
+
+def _media_group_membership(media: str) -> set[str]:
+    """Which media chips a raw media_type value belongs on."""
+    upper = (media or "").strip().upper()
+    groups = {"Everything"}
+    if _is_lot_media(upper):
+        groups.add("Lots")
+        return groups
+    if upper == "MAGAZINE":
+        groups.add("Magazines")
+        return groups
+    if not upper or upper in _MUSIC_MEDIA:
+        groups.add("All music")
+    if upper in _LP_MEDIA:
+        groups.add("LP")
+    if upper in _CD_MEDIA:
+        groups.add("CD")
+    if upper in _CASSETTE_MEDIA:
+        groups.add("Cassette")
+    if upper in _SEVEN_MEDIA:
+        groups.add('7"')
+    return groups
+
+
+def _identity_bucket(status: str, *, is_lot: bool) -> str:
+    if is_lot:
+        return "lots"
+    normalized = (status or "").strip().lower()
+    if normalized in {"matched", "filled_auto", "filled_manual", "confirmed"}:
+        return "matched"
+    if normalized in {"need_decision", "needs_decision", "review", "ambiguous"}:
+        return "need_decision"
+    return "unmatched"
+
+
 def load_review_facets(
     engine: Engine,
     *,
@@ -588,99 +654,140 @@ def load_review_facets(
     activity_through: str = "",
     media_group: str = "Everything",
 ) -> dict[str, Any]:
-    """Media-group and identity-pile counts for Streamlit-style breakdown cards."""
-    media_groups = (
-        "All music",
-        "LP",
-        "CD",
-        "Cassette",
-        '7"',
-        "Lots",
-        "Magazines",
-        "Everything",
+    """One-pass media + identity counts (avoids N COUNT queries that time out)."""
+    relation = resolve_review_relation(engine)
+    schema_name, relation_name = relation.split(".", 1)
+    review_cols = set(relation_columns(engine, schema_name, relation_name))
+    tracked_names = enabled_tracked_artist_names(engine, account_id=account_id)
+    tracked_sql, tracked_params = tracked_artist_sql_presence_clause(tracked_names)
+
+    params: dict[str, Any] = {"account_id": account_id, **tracked_params}
+    search_sql = ""
+    marketplace_sql = ""
+    if q.strip():
+        seller_search = " OR COALESCE(r.seller, '') ILIKE :q " if "seller" in review_cols else ""
+        search_sql = f"""
+          AND (
+            COALESCE(r.title, '') ILIKE :q
+            OR COALESCE(r.listing_id, '') ILIKE :q
+            OR COALESCE(r.artist, '') ILIKE :q
+            OR COALESCE(r.catalog_number, '') ILIKE :q
+            {seller_search}
+          )
+        """
+        params["q"] = f"%{q.strip()}%"
+    if marketplace.strip():
+        marketplace_sql = """
+          AND lower(btrim(COALESCE(r.marketplace::text, ''))) = lower(btrim(:marketplace))
+        """
+        params["marketplace"] = marketplace.strip()
+
+    # Facets ignore media_group / identity_pile so chips show the full breakdown.
+    extra_sql = _extra_filter_sql(
+        review_cols=review_cols,
+        params=params,
+        seller=seller,
+        media_type="",
+        media_group="",
+        lot_format="",
+        sale_type=sale_type,
+        verdict=verdict,
+        purchase=purchase,
+        recent_only=recent_only,
+        activity_from=activity_from,
+        activity_through=activity_through,
     )
-    identity_piles = (
-        "all",
-        "matched",
-        "need_decision",
-        "unmatched",
-        "lots",
+    tab_sql = _tab_predicate(tab)
+    media_select = (
+        "upper(btrim(COALESCE(r.media_type::text, '')))"
+        if "media_type" in review_cols
+        else "''"
     )
-    lot_formats = ("All", "LP", "Cassette", "CD", "EP", "Magazine", "Mixed")
-
-    media_counts: dict[str, int] = {}
-    for group in media_groups:
-        payload = load_review_listings(
-            engine,
-            account_id=account_id,
-            limit=1,
-            offset=0,
-            tab=tab,
-            q=q,
-            marketplace=marketplace,
-            seller=seller,
-            media_group=group,
-            sale_type=sale_type,
-            verdict=verdict,
-            purchase=purchase,
-            recent_only=recent_only,
-            activity_from=activity_from,
-            activity_through=activity_through,
-            identity_pile="all",
+    identity_select = (
+        "lower(btrim(COALESCE(r.identity_status::text, '')))"
+        if "identity_status" in review_cols
+        else "''"
+    )
+    facet_sql = text(
+        f"""
+        SELECT
+            {media_select} AS media,
+            {identity_select} AS identity_status,
+            COUNT(*)::bigint AS n
+        FROM {relation} AS r
+        WHERE EXISTS (
+            SELECT 1
+            FROM account.auction_listing AS visible
+            WHERE visible.account_id = CAST(:account_id AS uuid)
+              AND visible.marketplace = r.marketplace
+              AND visible.listing_id = r.listing_id
         )
-        media_counts[group] = int(payload.get("total") or 0)
+          AND ({tracked_sql})
+        {search_sql}
+        {marketplace_sql}
+        {extra_sql}
+        {tab_sql}
+        GROUP BY 1, 2
+        """
+    )
 
-    # Identity piles respect the active media chip (Streamlit behavior).
-    identity_counts: dict[str, int] = {}
-    for pile in identity_piles:
-        payload = load_review_listings(
-            engine,
-            account_id=account_id,
-            limit=1,
-            offset=0,
-            tab=tab,
-            q=q,
-            marketplace=marketplace,
-            seller=seller,
-            media_group=media_group or "Everything",
-            sale_type=sale_type,
-            verdict=verdict,
-            purchase=purchase,
-            recent_only=recent_only,
-            activity_from=activity_from,
-            activity_through=activity_through,
-            identity_pile=pile,
-        )
-        identity_counts[pile] = int(payload.get("total") or 0)
+    media_counts = {
+        "All music": 0,
+        "LP": 0,
+        "CD": 0,
+        "Cassette": 0,
+        '7"': 0,
+        "Lots": 0,
+        "Magazines": 0,
+        "Everything": 0,
+    }
+    identity_counts = {
+        "all": 0,
+        "matched": 0,
+        "need_decision": 0,
+        "unmatched": 0,
+        "lots": 0,
+    }
+    lot_format_counts = {
+        "All": 0,
+        "LP": 0,
+        "Cassette": 0,
+        "CD": 0,
+        "EP": 0,
+        "Magazine": 0,
+        "Mixed": 0,
+    }
+    active_group = (media_group or "Everything").strip() or "Everything"
 
-    lot_format_counts: dict[str, int] = {}
-    if (media_group or "").strip().lower() in {"lots", "lot"}:
-        for kind in lot_formats:
-            payload = load_review_listings(
-                engine,
-                account_id=account_id,
-                limit=1,
-                offset=0,
-                tab=tab,
-                q=q,
-                marketplace=marketplace,
-                seller=seller,
-                media_group="Lots",
-                lot_format="" if kind == "All" else kind,
-                sale_type=sale_type,
-                verdict=verdict,
-                purchase=purchase,
-                recent_only=recent_only,
-                activity_from=activity_from,
-                activity_through=activity_through,
-                identity_pile="lots",
-            )
-            lot_format_counts[kind] = int(payload.get("total") or 0)
+    with engine.connect() as connection:
+        rows = connection.execute(facet_sql, params).mappings().all()
+
+    for row in rows:
+        media = str(row.get("media") or "")
+        status = str(row.get("identity_status") or "")
+        count = int(row.get("n") or 0)
+        is_lot = _is_lot_media(media)
+        membership = _media_group_membership(media)
+        for group in membership:
+            media_counts[group] = media_counts.get(group, 0) + count
+        in_active_view = active_group in membership or active_group == "Everything"
+        if in_active_view:
+            bucket = _identity_bucket(status, is_lot=is_lot)
+            identity_counts[bucket] = identity_counts.get(bucket, 0) + count
+            identity_counts["all"] = identity_counts.get("all", 0) + count
+        elif active_group == "All music" and is_lot:
+            # Streamlit still parks lot counts beside All music.
+            identity_counts["lots"] = identity_counts.get("lots", 0) + count
+        if is_lot:
+            lot_format_counts["All"] += count
+            kind = _LOT_FORMAT_FROM_MEDIA.get(media.upper())
+            if kind:
+                lot_format_counts[kind] = lot_format_counts.get(kind, 0) + count
 
     return {
         "media_groups": media_counts,
         "identity_piles": identity_counts,
-        "lot_formats": lot_format_counts,
+        "lot_formats": lot_format_counts if active_group.lower() in {"lots", "lot"} else {},
     }
 
 

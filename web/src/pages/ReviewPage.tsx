@@ -101,6 +101,7 @@ export default function ReviewPage() {
   const [loading, setLoading] = useState(false)
   const [selected, setSelected] = useState<{ marketplace: string; listingId: string } | null>(null)
   const [reloadKey, setReloadKey] = useState(0)
+  const [filtersOpen, setFiltersOpen] = useState(false)
 
   useEffect(() => {
     let cancelled = false
@@ -252,108 +253,88 @@ export default function ReviewPage() {
   }
 
   function formatCount(value: number | undefined) {
-    if (value == null) return '—'
+    if (value == null) return ''
     return value.toLocaleString()
   }
 
   const mediaCounts = facets?.media_groups || {}
   const identityCounts = facets?.identity_piles || {}
   const lotFormatCounts = facets?.lot_formats || {}
-  const matched = identityCounts.matched || 0
-  const needDecision = identityCounts.need_decision || 0
-  const unmatched = identityCounts.unmatched || 0
-  const lotsCount = identityCounts.lots || 0
-  const musicTotal = matched + needDecision + unmatched
-  const mixCaption =
-    musicTotal <= 0 && lotsCount <= 0
-      ? 'No listings in this view.'
-      : musicTotal <= 0
+  const matched = identityCounts.matched ?? undefined
+  const needDecision = identityCounts.need_decision ?? undefined
+  const unmatched = identityCounts.unmatched ?? undefined
+  const lotsCount = identityCounts.lots ?? undefined
+  const hasFacetCounts = facets != null
+  const musicTotal =
+    hasFacetCounts && matched != null && needDecision != null && unmatched != null
+      ? matched + needDecision + unmatched
+      : undefined
+  const mixCaption = !hasFacetCounts
+    ? total != null
+      ? `${total.toLocaleString()} listings in this view`
+      : 'Loading counts…'
+    : musicTotal != null && musicTotal <= 0 && (lotsCount || 0) <= 0
+      ? total != null && total > 0
+        ? `${total.toLocaleString()} listings in this view`
+        : 'No listings in this view.'
+      : musicTotal != null && musicTotal <= 0
         ? `${formatCount(lotsCount)} bulk lots ready for review`
         : [
-            `${formatCount(matched)} matched (${Math.round((matched * 100) / musicTotal)}%)`,
-            `${formatCount(needDecision)} need a decision (${Math.round((needDecision * 100) / musicTotal)}%)`,
-            `${formatCount(unmatched)} unmatched (${Math.round((unmatched * 100) / musicTotal)}%)`,
+            matched != null
+              ? `${formatCount(matched)} matched (${Math.round((matched * 100) / (musicTotal || 1))}%)`
+              : '',
+            needDecision != null
+              ? `${formatCount(needDecision)} need a decision (${Math.round((needDecision * 100) / (musicTotal || 1))}%)`
+              : '',
+            unmatched != null
+              ? `${formatCount(unmatched)} unmatched (${Math.round((unmatched * 100) / (musicTotal || 1))}%)`
+              : '',
             lotsCount ? `${formatCount(lotsCount)} lots parked` : '',
           ]
             .filter(Boolean)
             .join(' · ')
+
+  const activeFilterCount = [
+    marketplace,
+    query,
+    sellerQuery,
+    recentOnly,
+    filterDates,
+    verdict !== 'all',
+    mediaType !== 'all',
+    purchase !== 'all',
+    saleType !== 'all',
+    enablePrice,
+  ].filter(Boolean).length
 
   const from = rows.length ? offset + 1 : 0
   const to = offset + rows.length
 
   return (
     <div className="page review-page">
-      <header className="page-head">
-        <h1>Review marketplace sales</h1>
-        <p className="muted">
-          Find a sale, then open it to check the price, the pressing, and your notes. Classify by
-          media first (LP / CD / Cassette / 7″ / Lots), then click a pile to filter the table.
-        </p>
+      <header className="page-head review-page-head">
+        <div>
+          <h1>Review marketplace sales</h1>
+          <p className="muted small">
+            Pick a media type, open a pile, then select a row to edit under the table.
+          </p>
+        </div>
       </header>
 
-      <section className="review-classify" aria-label="Media and identity breakdown">
-        <p className="muted small review-classify-hint">
-          Classify this view, then click a pile to filter the listings table
-        </p>
-        <div className="pill-row" role="tablist" aria-label="Media group">
-          {MEDIA_GROUPS.map((group) => (
-            <button
-              key={group.id}
-              type="button"
-              className={group.id === mediaGroup ? 'pill active' : 'pill'}
-              onClick={() => applyMediaGroup(group.id)}
-            >
-              {group.label}
-              <span className="pill-count">{formatCount(mediaCounts[group.id])}</span>
-            </button>
-          ))}
-        </div>
-        {mediaGroup === 'Lots' && (
-          <div className="pill-row" role="tablist" aria-label="Lot format">
-            {LOT_FORMATS.map((kind) => (
+      <div className={`review-workspace${filtersOpen ? ' filters-open' : ''}`}>
+        {filtersOpen && (
+          <aside className="review-filters" aria-label="Find listings">
+            <div className="review-filters-head">
+              <h2>Find listings</h2>
               <button
-                key={kind.id}
                 type="button"
-                className={kind.id === lotFormat ? 'pill active' : 'pill'}
-                onClick={() => applyLotFormat(kind.id)}
+                className="btn ghost"
+                onClick={() => setFiltersOpen(false)}
               >
-                {kind.label}
-                <span className="pill-count">{formatCount(lotFormatCounts[kind.id])}</span>
+                Hide
               </button>
-            ))}
-          </div>
-        )}
-        <div className="identity-pile-grid" role="tablist" aria-label="Identity pile">
-          {IDENTITY_PILES.map((pile) => {
-            const count =
-              pile.id === 'all'
-                ? mediaGroup === 'Lots'
-                  ? lotsCount
-                  : musicTotal || identityCounts.all
-                : identityCounts[pile.id]
-            const showing = pile.id === identityPile
-            return (
-              <button
-                key={pile.id}
-                type="button"
-                className={showing ? 'identity-pile-card active' : 'identity-pile-card'}
-                onClick={() => applyIdentityPile(pile.id)}
-                disabled={showing}
-              >
-                <strong>{formatCount(count)}</strong>
-                <span>{pile.label}</span>
-                {showing && <em>In the table</em>}
-              </button>
-            )
-          })}
-        </div>
-        <p className="muted small">{mixCaption}</p>
-      </section>
-
-      <div className="review-with-filters">
-        <aside className="review-filters" aria-label="Find listings">
-          <h2>Find listings</h2>
-          <form className="filter-form" onSubmit={submit}>
+            </div>
+            <form className="filter-form" onSubmit={submit}>
             <label className="field">
               <span>Marketplace</span>
               <select
@@ -594,40 +575,124 @@ export default function ReviewPage() {
                   setReloadKey((k) => k + 1)
                 }}
               >
-                Reload data
+                Reload
               </button>
             </div>
           </form>
-        </aside>
+          </aside>
+        )}
 
         <div className="review-main">
-          <Tabs tabs={[...TABS]} active={tab} onChange={changeTab} />
-          <div className="toolbar">
-            <div className="spacer" />
-            <span className="muted small">
-              {loading
-                ? 'Loading…'
-                : rows.length
-                  ? `${from}–${to}${total != null ? ` of ${total}` : ''}`
-                  : 'No rows'}
-            </span>
-            <button
-              className="btn"
-              type="button"
-              disabled={offset === 0 || loading}
-              onClick={() => setOffset(Math.max(0, offset - pageSize))}
-            >
-              Prev
-            </button>
-            <button
-              className="btn"
-              type="button"
-              disabled={loading || rows.length < pageSize || (total != null && to >= total)}
-              onClick={() => setOffset(offset + pageSize)}
-            >
-              Next
-            </button>
+          <section className="review-classify" aria-label="Media and identity breakdown">
+            <div className="pill-row media-pill-row" role="tablist" aria-label="Media group">
+              {MEDIA_GROUPS.map((group) => {
+                const count = mediaCounts[group.id]
+                return (
+                  <button
+                    key={group.id}
+                    type="button"
+                    className={group.id === mediaGroup ? 'pill active' : 'pill'}
+                    onClick={() => applyMediaGroup(group.id)}
+                  >
+                    {group.label}
+                    {count != null && <span className="pill-count">{formatCount(count)}</span>}
+                  </button>
+                )
+              })}
+            </div>
+            {mediaGroup === 'Lots' && (
+              <div className="pill-row" role="tablist" aria-label="Lot format">
+                {LOT_FORMATS.map((kind) => {
+                  const count = lotFormatCounts[kind.id]
+                  return (
+                    <button
+                      key={kind.id}
+                      type="button"
+                      className={kind.id === lotFormat ? 'pill active' : 'pill'}
+                      onClick={() => applyLotFormat(kind.id)}
+                    >
+                      {kind.label}
+                      {count != null && <span className="pill-count">{formatCount(count)}</span>}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+            <div className="identity-pill-row" role="tablist" aria-label="Identity pile">
+              {IDENTITY_PILES.map((pile) => {
+                const count =
+                  pile.id === 'all'
+                    ? identityCounts.all ?? musicTotal ?? total ?? undefined
+                    : identityCounts[pile.id]
+                const showing = pile.id === identityPile
+                return (
+                  <button
+                    key={pile.id}
+                    type="button"
+                    className={showing ? 'identity-chip active' : 'identity-chip'}
+                    onClick={() => applyIdentityPile(pile.id)}
+                    aria-pressed={showing}
+                  >
+                    <span className="identity-chip-label">{pile.label}</span>
+                    {count != null && (
+                      <span className="identity-chip-count">{formatCount(count)}</span>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+            <p className="muted small review-mix">{mixCaption}</p>
+          </section>
+
+          <div className="review-table-chrome">
+            <Tabs tabs={[...TABS]} active={tab} onChange={changeTab} />
+            <div className="toolbar review-toolbar">
+              <form className="review-quick-search" onSubmit={submit}>
+                <input
+                  type="search"
+                  placeholder="Search title, ID, seller, artist…"
+                  value={q}
+                  onChange={(e) => setQ(e.target.value)}
+                  aria-label="Search listings"
+                />
+                <button className="btn" type="submit">
+                  Search
+                </button>
+              </form>
+              <button
+                type="button"
+                className={filtersOpen ? 'btn primary' : 'btn'}
+                onClick={() => setFiltersOpen((open) => !open)}
+              >
+                Filters{activeFilterCount ? ` · ${activeFilterCount}` : ''}
+              </button>
+              <div className="spacer" />
+              <span className="muted small">
+                {loading
+                  ? 'Loading…'
+                  : rows.length
+                    ? `${from}–${to}${total != null ? ` of ${total.toLocaleString()}` : ''}`
+                    : 'No rows'}
+              </span>
+              <button
+                className="btn"
+                type="button"
+                disabled={offset === 0 || loading}
+                onClick={() => setOffset(Math.max(0, offset - pageSize))}
+              >
+                Prev
+              </button>
+              <button
+                className="btn"
+                type="button"
+                disabled={loading || rows.length < pageSize || (total != null && to >= total)}
+                onClick={() => setOffset(offset + pageSize)}
+              >
+                Next
+              </button>
+            </div>
           </div>
+
           {error && <p className="error">{error}</p>}
 
           <div className="review-stack">
@@ -636,7 +701,7 @@ export default function ReviewPage() {
                 <DataGrid
                   rows={rows}
                   columns={reviewColumnDefs(rows)}
-                  height={selected ? 340 : 'calc(100vh - 300px)'}
+                  height={selected ? 320 : 'calc(100vh - 280px)'}
                   onRowClick={openRow}
                 />
               ) : (
