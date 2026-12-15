@@ -17,10 +17,16 @@ from auction_etl.services.collection_acquisition import (
     collection_artist_label,
     collection_package_label,
 )
+from auction_etl.services.collection_import import (
+    hold_import_purchases,
+    parse_purchase_export,
+)
 from auction_etl.services.collection_spend import load_shelf_spend_rows
 from auction_etl.services.purchase_ingest_queue import (
+    clear_pending_purchases,
     encode_purchase,
     load_pending_purchases,
+    save_pending_purchases,
 )
 from auction_etl.services.tracked_listing_scope import (
     enabled_tracked_artist_names,
@@ -258,3 +264,61 @@ def load_spend_rows(engine: Engine, account_id: str) -> dict[str, Any]:
     """Spend chart/table rows from the existing spend service."""
     rows = [_jsonable(row) for row in load_shelf_spend_rows(engine, account_id)]
     return {"rows": rows, "total": len(rows)}
+
+
+def import_purchase_text(account_id: str, raw: str) -> dict[str, Any]:
+    """Parse a pasted Buyee/eBay/Record City page into the durable pending queue."""
+    text = str(raw or "").strip()
+    if not text:
+        return {
+            "ok": False,
+            "source": "",
+            "added": 0,
+            "pending": len(load_pending_purchases(account_id)),
+            "note": "Paste a purchase page or table first.",
+        }
+    parsed = parse_purchase_export(text)
+    if not parsed.purchases:
+        return {
+            "ok": False,
+            "source": parsed.source or "",
+            "added": 0,
+            "pending": len(load_pending_purchases(account_id)),
+            "note": parsed.note or "No purchases were found on that page.",
+        }
+    existing = load_pending_purchases(account_id)
+    before = {str(getattr(row, "external_id", "") or "") for row in existing}
+    merged = hold_import_purchases(parsed.purchases, existing)
+    save_pending_purchases(account_id, merged, note=parsed.note or "")
+    after = {str(getattr(row, "external_id", "") or "") for row in merged}
+    added = len(after - before) if before else len(after)
+    return {
+        "ok": True,
+        "source": parsed.source or "",
+        "added": added,
+        "pending": len(merged),
+        "note": parsed.note or f"Queued {added} purchase(s) from {parsed.source or 'page'}.",
+    }
+
+
+def dismiss_pending_purchase(account_id: str, external_id: str) -> dict[str, Any]:
+    """Remove one pending purchase from the durable queue."""
+    needle = str(external_id or "").strip()
+    if not needle:
+        return {"ok": False, "pending": len(load_pending_purchases(account_id)), "note": "Missing id."}
+    remaining = [
+        row
+        for row in load_pending_purchases(account_id)
+        if str(getattr(row, "external_id", "") or "").strip() != needle
+    ]
+    if remaining:
+        save_pending_purchases(account_id, remaining)
+    else:
+        clear_pending_purchases(account_id)
+    return {"ok": True, "pending": len(remaining), "note": f"Dismissed {needle}."}
+
+
+def clear_pending_queue(account_id: str) -> dict[str, Any]:
+    """Wipe the durable pending purchase queue."""
+    clear_pending_purchases(account_id)
+    return {"ok": True, "pending": 0, "note": "Pending queue cleared."}

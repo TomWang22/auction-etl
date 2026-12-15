@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react'
-import type { ColDef } from 'ag-grid-community'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import type { ColDef, ICellRendererParams } from 'ag-grid-community'
 import BarChart from '../components/BarChart'
 import type { BarDatum } from '../components/BarChart'
 import DataGrid from '../components/DataGrid'
@@ -31,6 +31,21 @@ const shelfColumns: ColDef[] = [
   { field: 'paid_currency', headerName: 'Cur', width: 70 },
 ]
 
+const purchasedColumns: ColDef[] = [
+  { field: 'marketplace', headerName: 'Marketplace', width: 120 },
+  { field: 'listing_id', headerName: 'Listing', width: 140 },
+  { field: 'manual_purchase_date', headerName: 'Purchase date', width: 130 },
+  { field: 'manual_purchase_price', headerName: 'Price', width: 100 },
+  { field: 'manual_purchase_currency', headerName: 'Cur', width: 70 },
+  {
+    field: 'manual_purchase_notes',
+    headerName: 'Notes',
+    flex: 1,
+    minWidth: 180,
+    tooltipValueGetter: (p) => formatCell(p.value),
+  },
+]
+
 function pairsToBars(pairs: unknown): BarDatum[] {
   if (!Array.isArray(pairs)) return []
   return pairs
@@ -46,9 +61,15 @@ function pairsToBars(pairs: unknown): BarDatum[] {
 export default function CollectionPage() {
   const [tab, setTab] = useState<TabId>('shelf')
   const [grain, setGrain] = useState<'week' | 'month' | 'year'>('year')
-  const { data, error, loading } = useApi(`/api/collection/${tab}`)
+  const [acqKey, setAcqKey] = useState(0)
+  const { data, error, loading } = useApi(
+    tab === 'acquisition' ? `/api/collection/acquisition?_=${acqKey}` : `/api/collection/${tab}`,
+  )
   const [stats, setStats] = useState<Row | null>(null)
   const [statsError, setStatsError] = useState<string | null>(null)
+  const [paste, setPaste] = useState('')
+  const [importBusy, setImportBusy] = useState(false)
+  const [importNote, setImportNote] = useState<string | null>(null)
 
   useEffect(() => {
     if (tab !== 'shelf' && tab !== 'acquisition') return
@@ -75,6 +96,110 @@ export default function CollectionPage() {
   const breakdown = (stats?.breakdown as Row) || {}
   const formatCounts = (stats?.format_counts as Row) || {}
   const yearSpan = (stats?.year_span as Row) || {}
+
+  const acquisitionRows = useMemo(() => extractRows(data).rows, [data])
+  const pendingRows = useMemo(
+    () => acquisitionRows.filter((row) => String(row.queue || '') === 'pending'),
+    [acquisitionRows],
+  )
+  const purchasedRows = useMemo(
+    () => acquisitionRows.filter((row) => String(row.queue || '') === 'purchased'),
+    [acquisitionRows],
+  )
+  const acqStats = ((data as Row | null)?.stats as Row) || {}
+
+  const refreshAcquisition = useCallback(() => setAcqKey((value) => value + 1), [])
+
+  async function runImport() {
+    setImportBusy(true)
+    setImportNote(null)
+    try {
+      const result = await fetchJson<Row>('/api/collection/import/paste', {
+        method: 'POST',
+        body: JSON.stringify({ text: paste }),
+      })
+      setImportNote(String(result.note || 'Queued.'))
+      if (result.ok) {
+        setPaste('')
+        refreshAcquisition()
+      }
+    } catch (e) {
+      setImportNote(e instanceof Error ? e.message : 'Import failed')
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
+  async function dismissPending(externalId: string) {
+    setImportBusy(true)
+    setImportNote(null)
+    try {
+      const result = await fetchJson<Row>(
+        `/api/collection/import/pending/${encodeURIComponent(externalId)}`,
+        { method: 'DELETE' },
+      )
+      setImportNote(String(result.note || 'Dismissed.'))
+      refreshAcquisition()
+    } catch (e) {
+      setImportNote(e instanceof Error ? e.message : 'Dismiss failed')
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
+  async function clearPending() {
+    setImportBusy(true)
+    setImportNote(null)
+    try {
+      const result = await fetchJson<Row>('/api/collection/import/pending', { method: 'DELETE' })
+      setImportNote(String(result.note || 'Cleared.'))
+      refreshAcquisition()
+    } catch (e) {
+      setImportNote(e instanceof Error ? e.message : 'Clear failed')
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
+  const pendingColumns: ColDef[] = useMemo(
+    () => [
+      { field: 'source', headerName: 'Source', width: 110 },
+      { field: 'external_id', headerName: 'Listing', width: 140 },
+      {
+        field: 'title',
+        headerName: 'Title',
+        flex: 1,
+        minWidth: 220,
+        tooltipValueGetter: (p) => formatCell(p.value),
+      },
+      { field: 'seller', headerName: 'Seller', width: 120 },
+      { field: 'paid_amount', headerName: 'Paid', width: 90 },
+      { field: 'paid_currency', headerName: 'Cur', width: 70 },
+      { field: 'paid_on', headerName: 'Paid on', width: 110 },
+      { field: 'catalog_number', headerName: 'Catalog', width: 110 },
+      {
+        field: 'external_id',
+        headerName: '',
+        width: 110,
+        colId: 'dismiss',
+        cellRenderer: (p: ICellRendererParams<Row>) => {
+          const id = String(p.value || '')
+          if (!id) return null
+          return (
+            <button
+              type="button"
+              className="btn"
+              disabled={importBusy}
+              onClick={() => void dismissPending(id)}
+            >
+              Dismiss
+            </button>
+          )
+        },
+      },
+    ],
+    [importBusy],
+  )
 
   return (
     <div className="page">
@@ -130,17 +255,20 @@ export default function CollectionPage() {
             {statsError && <span className="error">{statsError}</span>}
           </div>
 
-          <div className="chart-grid">
-            <BarChart title="By artist" data={pairsToBars(breakdown.artists)} horizontal />
-            <BarChart title="EPs, LPs, and packages" data={pairsToBars(breakdown.packages)} horizontal />
-            <BarChart title="Decades" data={pairsToBars(breakdown.decades)} />
-            <BarChart
-              title={`Records by ${grain}`}
-              data={pairsToBars(breakdown.periods)}
-            />
-            <BarChart title="Where they came from" data={pairsToBars(breakdown.shops)} />
-            <BarChart title="Auction / fixed / OBO" data={pairsToBars(breakdown.types)} />
-          </div>
+          {tab === 'shelf' && (
+            <div className="chart-grid">
+              <BarChart title="By artist" data={pairsToBars(breakdown.artists)} horizontal />
+              <BarChart
+                title="EPs, LPs, and packages"
+                data={pairsToBars(breakdown.packages)}
+                horizontal
+              />
+              <BarChart title="Decades" data={pairsToBars(breakdown.decades)} />
+              <BarChart title={`Records by ${grain}`} data={pairsToBars(breakdown.periods)} />
+              <BarChart title="Where they came from" data={pairsToBars(breakdown.shops)} />
+              <BarChart title="Auction / fixed / OBO" data={pairsToBars(breakdown.types)} />
+            </div>
+          )}
         </section>
       )}
 
@@ -149,7 +277,68 @@ export default function CollectionPage() {
       {tab === 'shelf' && !loading && !error && (
         <DataGrid rows={shelfRows} columns={shelfColumns} height={420} />
       )}
-      {tab !== 'shelf' && data != null && !loading && <DataView payload={data} />}
+
+      {tab === 'acquisition' && !loading && !error && (
+        <section className="stack" style={{ gap: '0.85rem' }}>
+          <div className="stat-row">
+            <div className="stat-chip">
+              <span className="muted small">Pending confirm</span>
+              <strong>{formatCell(acqStats.pending ?? pendingRows.length)}</strong>
+            </div>
+            <div className="stat-chip">
+              <span className="muted small">Purchased marks</span>
+              <strong>{formatCell(acqStats.purchased_marks ?? purchasedRows.length)}</strong>
+            </div>
+          </div>
+
+          <div className="chart-card">
+            <h3>Bring in purchases</h3>
+            <p className="muted small">
+              Paste a Buyee won list, eBay purchase history, or Record City order page. Rows land in
+              the pending queue (same durable file Streamlit uses). Landing unmatched copies onto
+              the shelf with Discogs still runs in Streamlit for now.
+            </p>
+            <textarea
+              value={paste}
+              onChange={(e) => setPaste(e.target.value)}
+              rows={8}
+              placeholder="Paste purchase page HTML / text / CSV here…"
+              aria-label="Purchase paste"
+              style={{ width: '100%', fontFamily: 'ui-monospace, monospace', fontSize: '0.85rem' }}
+            />
+            <div className="toolbar" style={{ marginTop: '0.5rem' }}>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={importBusy || !paste.trim()}
+                onClick={() => void runImport()}
+              >
+                {importBusy ? 'Working…' : 'Parse into pending'}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={importBusy || pendingRows.length === 0}
+                onClick={() => void clearPending()}
+              >
+                Clear pending
+              </button>
+              {importNote && <span className="muted small">{importNote}</span>}
+            </div>
+          </div>
+
+          <div>
+            <h3>Pending confirm ({pendingRows.length})</h3>
+            <DataGrid rows={pendingRows} columns={pendingColumns} height={280} />
+          </div>
+          <div>
+            <h3>Purchased marks ({purchasedRows.length})</h3>
+            <DataGrid rows={purchasedRows} columns={purchasedColumns} height={280} />
+          </div>
+        </section>
+      )}
+
+      {tab === 'spend' && data != null && !loading && <DataView payload={data} />}
     </div>
   )
 }
