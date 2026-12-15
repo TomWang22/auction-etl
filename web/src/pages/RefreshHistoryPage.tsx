@@ -19,6 +19,106 @@ const REPORT_PRESETS = [
   'Compact',
 ] as const
 
+const REPORT_PRESET_COLUMNS: Record<(typeof REPORT_PRESETS)[number], string[]> = {
+  'Historical sales': [
+    'marketplace',
+    'listing_id',
+    'first_seen_at',
+    'ended_at',
+    'seller',
+    'artist',
+    'title',
+    'display_media_type',
+    'effective_catalog_number',
+    'bid_count',
+    'final_price',
+    'gross_price',
+    'currency',
+    'effective_verdict',
+    'auction_url',
+  ],
+  'Recent additions': [
+    'marketplace',
+    'listing_id',
+    'first_seen_at',
+    'ended_at',
+    'seller',
+    'artist',
+    'title',
+    'display_media_type',
+    'effective_catalog_number',
+    'bid_count',
+    'final_price',
+    'gross_price',
+    'currency',
+    'effective_verdict',
+    'auction_url',
+  ],
+  'Collector review': [
+    'marketplace',
+    'listing_id',
+    'first_seen_at',
+    'ended_at',
+    'seller',
+    'artist',
+    'title',
+    'display_media_type',
+    'effective_catalog_number',
+    'effective_region',
+    'effective_disc_count',
+    'effective_bulk_lot',
+    'effective_obi',
+    'effective_insert_present',
+    'effective_poster_present',
+    'effective_promo',
+    'effective_sealed',
+    'effective_reissue',
+    'effective_first_press',
+    'effective_importance_score',
+    'effective_verdict',
+    'effective_condition_media',
+    'effective_condition_cover',
+    'manual_collector_notes',
+    'auction_url',
+  ],
+  Pricing: [
+    'marketplace',
+    'listing_id',
+    'first_seen_at',
+    'ended_at',
+    'seller',
+    'title',
+    'display_media_type',
+    'bid_count',
+    'start_price',
+    'final_price',
+    'shipping_price',
+    'tax_amount',
+    'gross_price',
+    'currency',
+    'fx_rate_to_usd',
+    'final_price_usd',
+    'shipping_price_usd',
+    'tax_usd',
+    'gross_price_usd',
+    'landed_price_usd',
+    'auction_url',
+  ],
+  Compact: [
+    'marketplace',
+    'listing_id',
+    'first_seen_at',
+    'ended_at',
+    'seller',
+    'title',
+    'display_media_type',
+    'final_price',
+    'gross_price',
+    'currency',
+    'auction_url',
+  ],
+}
+
 const REPORT_MARKETPLACES = [
   { id: 'yahoo_auction', label: 'Yahoo Auctions' },
   { id: 'yahoo_fleamarket', label: 'Yahoo フリマ' },
@@ -27,6 +127,11 @@ const REPORT_MARKETPLACES = [
   { id: 'buyee', label: 'Buyee' },
   { id: 'discogs', label: 'Discogs' },
 ] as const
+
+type ReportMeta = {
+  columns?: string[]
+  friendly_headers?: Record<string, string>
+}
 
 type ActivityPayload = {
   windows?: string[]
@@ -102,6 +207,16 @@ export default function RefreshHistoryPage() {
   const [reportLimit, setReportLimit] = useState(5000)
   const [reportBusy, setReportBusy] = useState(false)
   const [reportNote, setReportNote] = useState<string | null>(null)
+  const [reportMeta, setReportMeta] = useState<ReportMeta | null>(null)
+  const [reportColumns, setReportColumns] = useState<string[]>(
+    REPORT_PRESET_COLUMNS['Historical sales'],
+  )
+  const [reportDelimiter, setReportDelimiter] = useState(',')
+  const [reportQuoteStyle, setReportQuoteStyle] = useState('minimal')
+  const [reportDateFormat, setReportDateFormat] = useState('iso')
+  const [reportDecimalPlaces, setReportDecimalPlaces] = useState(2)
+  const [reportIncludeBom, setReportIncludeBom] = useState(true)
+  const [reportFriendlyHeaders, setReportFriendlyHeaders] = useState(true)
 
   async function exportAdditions() {
     setExporting(true)
@@ -125,18 +240,26 @@ export default function RefreshHistoryPage() {
     setReportNote(null)
     try {
       const days = Number(reportRecentDays)
+      const extension = reportDelimiter === '\t' ? 'tsv' : 'csv'
       await downloadUrl(
         `/api/refresh/report.csv${qs({
           preset: reportPreset,
+          columns: reportColumns.join(','),
           marketplaces: reportMarketplaces.join(','),
           recent_days: Number.isFinite(days) && days > 0 ? days : undefined,
           search: reportSearch.trim() || undefined,
           limit: reportLimit,
+          delimiter: reportDelimiter,
+          quote_style: reportQuoteStyle,
+          date_format: reportDateFormat,
+          decimal_places: reportDecimalPlaces,
+          include_bom: reportIncludeBom,
+          friendly_headers: reportFriendlyHeaders,
         })}`,
-        `auction-report-${reportPreset.replace(/\s+/g, '-').toLowerCase()}.csv`,
+        `auction-report-${reportPreset.replace(/\s+/g, '-').toLowerCase()}.${extension}`,
         'text/csv',
       )
-      setReportNote(`Downloaded ${reportPreset} report`)
+      setReportNote(`Downloaded ${reportPreset} report (${reportColumns.length} columns)`)
     } catch (e) {
       setReportNote(e instanceof Error ? e.message : 'Report export failed')
     } finally {
@@ -149,6 +272,20 @@ export default function RefreshHistoryPage() {
       current.includes(id)
         ? current.filter((value) => value !== id)
         : [...current, id],
+    )
+  }
+
+  function applyPreset(name: (typeof REPORT_PRESETS)[number]) {
+    setReportPreset(name)
+    setReportColumns(REPORT_PRESET_COLUMNS[name])
+  }
+
+  function toggleReportColumn(column: string) {
+    if (column === 'marketplace' || column === 'listing_id') return
+    setReportColumns((current) =>
+      current.includes(column)
+        ? current.filter((value) => value !== column)
+        : [...current, column],
     )
   }
 
@@ -173,6 +310,21 @@ export default function RefreshHistoryPage() {
       cancelled = true
     }
   }, [windowName])
+
+  useEffect(() => {
+    if (!isAdmin) return
+    let cancelled = false
+    fetchJson<ReportMeta>('/api/refresh/report/meta')
+      .then((payload) => {
+        if (!cancelled) setReportMeta(payload)
+      })
+      .catch(() => {
+        /* non-admin or unavailable — presets still work offline */
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [isAdmin])
 
   const daySeries = useMemo(() => {
     const columns = activity?.chart_columns || []
@@ -293,9 +445,7 @@ export default function RefreshHistoryPage() {
               <span>Preset</span>
               <select
                 value={reportPreset}
-                onChange={(e) =>
-                  setReportPreset(e.target.value as (typeof REPORT_PRESETS)[number])
-                }
+                onChange={(e) => applyPreset(e.target.value as (typeof REPORT_PRESETS)[number])}
               >
                 {REPORT_PRESETS.map((name) => (
                   <option key={name} value={name}>
@@ -335,10 +485,73 @@ export default function RefreshHistoryPage() {
                 style={{ width: 110 }}
               />
             </label>
+            <label className="field">
+              <span>Delimiter</span>
+              <select
+                value={reportDelimiter}
+                onChange={(e) => setReportDelimiter(e.target.value)}
+              >
+                <option value=",">Comma</option>
+                <option value={'\t'}>Tab</option>
+                <option value=";">Semicolon</option>
+                <option value="|">Pipe</option>
+              </select>
+            </label>
+            <label className="field">
+              <span>Quoting</span>
+              <select
+                value={reportQuoteStyle}
+                onChange={(e) => setReportQuoteStyle(e.target.value)}
+              >
+                <option value="minimal">Minimal</option>
+                <option value="all">All</option>
+                <option value="nonnumeric">Nonnumeric</option>
+                <option value="none">None</option>
+              </select>
+            </label>
+            <label className="field">
+              <span>Dates</span>
+              <select
+                value={reportDateFormat}
+                onChange={(e) => setReportDateFormat(e.target.value)}
+              >
+                <option value="iso">ISO</option>
+                <option value="date">Date only</option>
+                <option value="us">US</option>
+                <option value="eu">EU</option>
+              </select>
+            </label>
+            <label className="field">
+              <span>Decimals</span>
+              <input
+                type="number"
+                min={0}
+                max={8}
+                value={reportDecimalPlaces}
+                onChange={(e) => setReportDecimalPlaces(Number(e.target.value) || 0)}
+                style={{ width: 70 }}
+              />
+            </label>
+            <label className="check-inline">
+              <input
+                type="checkbox"
+                checked={reportIncludeBom}
+                onChange={(e) => setReportIncludeBom(e.target.checked)}
+              />
+              UTF-8 BOM
+            </label>
+            <label className="check-inline">
+              <input
+                type="checkbox"
+                checked={reportFriendlyHeaders}
+                onChange={(e) => setReportFriendlyHeaders(e.target.checked)}
+              />
+              Friendly headers
+            </label>
             <button
               type="button"
               className="btn primary"
-              disabled={reportBusy || reportMarketplaces.length === 0}
+              disabled={reportBusy || reportMarketplaces.length === 0 || reportColumns.length < 2}
               onClick={() => void exportWarehouseReport()}
             >
               {reportBusy ? 'Exporting…' : 'Download report CSV'}
@@ -357,6 +570,24 @@ export default function RefreshHistoryPage() {
                 >
                   {row.label}
                 </button>
+              )
+            })}
+          </div>
+          <div className="chip-row" style={{ marginTop: '0.55rem' }}>
+            {(reportMeta?.columns || REPORT_PRESET_COLUMNS[reportPreset]).map((column) => {
+              const locked = column === 'marketplace' || column === 'listing_id'
+              const on = reportColumns.includes(column)
+              const label = reportMeta?.friendly_headers?.[column] || column
+              return (
+                <label key={column} className="chip">
+                  <input
+                    type="checkbox"
+                    checked={on}
+                    disabled={locked}
+                    onChange={() => toggleReportColumn(column)}
+                  />
+                  {label}
+                </label>
               )
             })}
           </div>

@@ -26,6 +26,7 @@ from auction_etl.reporting.recent_ingestion import (
     CSVExportOptions,
     QueryFilters,
     REPORT_PRESETS,
+    available_report_columns,
     connect,
     get_report_rows,
     write_formatted_csv,
@@ -288,12 +289,29 @@ def activity_csv(
 
 @router.get("/report/meta")
 def report_meta(account: AccountContext = Depends(require_account)) -> dict[str, Any]:
-    """Presets for the admin warehouse report download."""
+    """Presets and selectable columns for the admin warehouse report."""
     _require_system_admin(account)
+    try:
+        with connect(get_settings().database_url) as connection:
+            columns = list(available_report_columns(connection))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Could not load report columns: {exc}",
+        ) from exc
     return {
-        "presets": {name: list(columns) for name, columns in REPORT_PRESETS.items()},
+        "presets": {name: list(fields) for name, fields in REPORT_PRESETS.items()},
+        "columns": columns,
         "default_marketplaces": list(_DEFAULT_REPORT_MARKETPLACES),
         "friendly_headers": dict(_REPORT_FRIENDLY_HEADERS),
+        "delimiters": [
+            {"id": ",", "label": "Comma"},
+            {"id": "\t", "label": "Tab"},
+            {"id": ";", "label": "Semicolon"},
+            {"id": "|", "label": "Pipe"},
+        ],
+        "quote_styles": ["minimal", "all", "nonnumeric", "none"],
+        "date_formats": ["iso", "date", "us", "eu"],
     }
 
 
@@ -301,6 +319,7 @@ def report_meta(account: AccountContext = Depends(require_account)) -> dict[str,
 def report_csv(
     account: AccountContext = Depends(require_account),
     preset: str = Query(default="Historical sales"),
+    columns: str = Query(default=""),
     marketplaces: str = Query(default=""),
     recent_days: int | None = Query(default=None, ge=1, le=3650),
     seller: str = Query(default=""),
@@ -310,15 +329,40 @@ def report_csv(
     ended_from: str = Query(default=""),
     ended_to: str = Query(default=""),
     limit: int = Query(default=5000, ge=1, le=100_000),
+    delimiter: str = Query(default=","),
+    quote_style: str = Query(default="minimal"),
+    date_format: str = Query(default="iso"),
+    decimal_places: int = Query(default=2, ge=0, le=8),
+    include_bom: bool = Query(default=True),
+    friendly_headers: bool = Query(default=True),
 ) -> Response:
     """Formatted warehouse collector-review CSV (system-admin only)."""
     _require_system_admin(account)
-    columns = REPORT_PRESETS.get(preset)
-    if columns is None:
+    preset_columns = REPORT_PRESETS.get(preset)
+    if preset_columns is None:
         raise HTTPException(
             status_code=400,
             detail=f"Unknown preset {preset!r}.",
         )
+    selected = [
+        part.strip()
+        for part in columns.split(",")
+        if part.strip()
+    ]
+    # Force identity columns first, then remaining selected / preset fields.
+    ordered: list[str] = []
+    for required in ("marketplace", "listing_id"):
+        if required not in ordered:
+            ordered.append(required)
+    for name in selected or list(preset_columns):
+        if name not in ordered:
+            ordered.append(name)
+    if delimiter not in {",", "\t", ";", "|"}:
+        raise HTTPException(status_code=400, detail="Unsupported delimiter.")
+    if quote_style not in {"minimal", "all", "nonnumeric", "none"}:
+        raise HTTPException(status_code=400, detail="Unsupported quote style.")
+    if date_format not in {"iso", "date", "us", "eu"}:
+        raise HTTPException(status_code=400, detail="Unsupported date format.")
     marketplace_tuple = tuple(
         part.strip()
         for part in marketplaces.split(",")
@@ -339,7 +383,7 @@ def report_csv(
         with connect(get_settings().database_url) as connection:
             rows = get_report_rows(
                 connection,
-                columns=columns,
+                columns=ordered,
                 filters=filters,
             )
     except ValueError as exc:
@@ -351,12 +395,19 @@ def report_csv(
         ) from exc
     payload = write_formatted_csv(
         rows,
-        columns=columns,
-        options=CSVExportOptions(),
-        header_aliases=_REPORT_FRIENDLY_HEADERS,
+        columns=ordered,
+        options=CSVExportOptions(
+            delimiter=delimiter,
+            quote_style=quote_style,
+            include_bom=include_bom,
+            date_format=date_format,
+            decimal_places=decimal_places,
+        ),
+        header_aliases=_REPORT_FRIENDLY_HEADERS if friendly_headers else None,
     )
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    filename = f"auction-report-{stamp}.csv"
+    extension = "tsv" if delimiter == "\t" else "csv"
+    filename = f"auction-report-{stamp}.{extension}"
     return Response(
         content=payload,
         media_type="text/csv; charset=utf-8",
@@ -364,6 +415,7 @@ def report_csv(
             "Content-Disposition": f'attachment; filename="{filename}"',
             "X-Export-Rows": str(len(rows)),
             "X-Export-Preset": preset,
+            "X-Export-Columns": str(len(ordered)),
         },
     )
 
