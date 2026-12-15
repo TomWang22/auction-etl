@@ -9,6 +9,17 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from auction_etl.auth.context import AccountContext
+from auction_etl.services.collector_curation import (
+    list_condition_grades,
+    load_analysis_input,
+    load_assignment,
+    load_behavior,
+    load_condition,
+    load_score_snapshot,
+    save_analysis_input,
+    save_behavior,
+    save_condition,
+)
 from auction_etl.services.discogs_client import DiscogsClient, DiscogsRateLimitError
 from auction_etl.services.discogs_fill import apply_release_choice
 from auction_etl.services.discogs_identity import search_user_catalog
@@ -35,6 +46,34 @@ class DiscogsSearchBody(BaseModel):
 
 class DiscogsApplyBody(BaseModel):
     release_id: int = Field(ge=1)
+
+
+class ConditionSaveBody(BaseModel):
+    media_grade_code: str | None = None
+    cover_grade_code: str | None = None
+    source_media_condition: str | None = None
+    source_cover_condition: str | None = None
+    condition_factor_override: float | str | None = None
+    confidence: float | str | None = None
+    notes: str | None = None
+
+
+class BehaviorSaveBody(BaseModel):
+    distinct_bidder_state: str | None = None
+    distinct_bidder_count: int | None = None
+    distinct_bidder_source: str | None = None
+    closing_window_minutes: int | None = None
+    closing_window_start_price: float | str | None = None
+    notes: str | None = None
+
+
+class AnalysisSaveBody(BaseModel):
+    price_basis: str | None = None
+    completeness_market_factor: float | str | None = None
+    condition_factor_override: float | str | None = None
+    title_strength_score: float | str | None = None
+    market_context_score: float | str | None = None
+    notes: str | None = None
 
 
 
@@ -349,4 +388,138 @@ def discogs_apply(
     return {
         "applied": jsonable(result),
         "listing": jsonable(listing),
+    }
+
+
+@router.get("/listings/{marketplace}/{listing_id}/insights")
+def listing_insights(
+    marketplace: str,
+    listing_id: str,
+    account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Condition / behavior / analysis / score snapshot for Insights curator."""
+    row = load_review_listing(
+        get_engine(),
+        account_id=str(account.account_id),
+        marketplace=marketplace,
+        listing_id=listing_id,
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Listing not found.")
+    engine = get_engine()
+    try:
+        assignment = load_assignment(engine, marketplace, listing_id)
+        grades = list_condition_grades(engine)
+        condition = load_condition(engine, marketplace, listing_id)
+        behavior = load_behavior(engine, marketplace, listing_id)
+        analysis = load_analysis_input(engine, marketplace, listing_id)
+        scores = load_score_snapshot(engine, marketplace, listing_id)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    pressing_id = None
+    if isinstance(assignment, dict):
+        pressing_id = assignment.get("pressing_id")
+    if pressing_id is None:
+        pressing_id = row.get("pressing_id")
+    return {
+        "listing": jsonable(row),
+        "pressing_id": pressing_id,
+        "assignment": jsonable(assignment) if assignment else None,
+        "condition_grades": [jsonable(grade) for grade in grades],
+        "condition": jsonable(condition) if condition else None,
+        "behavior": jsonable(behavior) if behavior else None,
+        "analysis": jsonable(analysis) if analysis else None,
+        "scores": jsonable(scores) if scores else None,
+    }
+
+
+@router.post("/listings/{marketplace}/{listing_id}/insights/condition")
+def listing_insights_condition(
+    marketplace: str,
+    listing_id: str,
+    body: ConditionSaveBody,
+    account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Save normalized condition for one listing (Insights Condition tab)."""
+    row = load_review_listing(
+        get_engine(),
+        account_id=str(account.account_id),
+        marketplace=marketplace,
+        listing_id=listing_id,
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Listing not found.")
+    try:
+        save_condition(
+            get_engine(),
+            marketplace,
+            listing_id,
+            body.model_dump(),
+        )
+        saved = load_condition(get_engine(), marketplace, listing_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "condition": jsonable(saved) if saved else None}
+
+
+@router.post("/listings/{marketplace}/{listing_id}/insights/behavior")
+def listing_insights_behavior(
+    marketplace: str,
+    listing_id: str,
+    body: BehaviorSaveBody,
+    account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Save auction-behavior observation (Insights Auction behavior tab)."""
+    row = load_review_listing(
+        get_engine(),
+        account_id=str(account.account_id),
+        marketplace=marketplace,
+        listing_id=listing_id,
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Listing not found.")
+    try:
+        save_behavior(
+            get_engine(),
+            marketplace,
+            listing_id,
+            body.model_dump(),
+        )
+        saved = load_behavior(get_engine(), marketplace, listing_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "behavior": jsonable(saved) if saved else None}
+
+
+@router.post("/listings/{marketplace}/{listing_id}/insights/analysis")
+def listing_insights_analysis(
+    marketplace: str,
+    listing_id: str,
+    body: AnalysisSaveBody,
+    account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Save analysis / score inputs (Insights Scores tab)."""
+    row = load_review_listing(
+        get_engine(),
+        account_id=str(account.account_id),
+        marketplace=marketplace,
+        listing_id=listing_id,
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Listing not found.")
+    try:
+        save_analysis_input(
+            get_engine(),
+            marketplace,
+            listing_id,
+            body.model_dump(),
+        )
+        saved = load_analysis_input(get_engine(), marketplace, listing_id)
+        scores = load_score_snapshot(get_engine(), marketplace, listing_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "analysis": jsonable(saved) if saved else None,
+        "scores": jsonable(scores) if scores else None,
     }

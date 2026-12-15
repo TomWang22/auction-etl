@@ -943,6 +943,40 @@ select {
   border-color: rgba(255, 75, 75, 0.4);
   color: var(--danger);
 }
+.scrape-legend {
+  margin: 0.75rem 0 0.25rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.65rem;
+  background: var(--panel);
+}
+.scrape-legend-table {
+  display: grid;
+  gap: 0.2rem;
+}
+.scrape-legend-row {
+  display: grid;
+  grid-template-columns: minmax(7rem, 1.1fr) minmax(10rem, 1.6fr) minmax(6rem, 0.9fr) minmax(10rem, 1.6fr);
+  gap: 0.55rem;
+  padding: 0.28rem 0.15rem;
+  font-size: 0.84rem;
+  border-bottom: 1px solid rgba(49, 51, 63, 0.08);
+}
+.scrape-legend-row.head {
+  font-weight: 600;
+  color: var(--muted);
+  border-bottom-color: var(--border);
+}
+@media (max-width: 820px) {
+  .scrape-legend-row {
+    grid-template-columns: 1fr;
+    gap: 0.15rem;
+    padding: 0.45rem 0.1rem;
+  }
+  .scrape-legend-row.head {
+    display: none;
+  }
+}
 .refresh-jobs-details {
   border: 1px solid var(--border);
   border-radius: 0.65rem;

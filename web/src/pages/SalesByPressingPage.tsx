@@ -692,9 +692,10 @@ export default function SalesByPressingPage() {
             )}
           </div>
           <p className="muted small">
-            One record keeps Buyee, eBay, and Gripsweat together. Charts use stored USD; each row
-            still shows the original amount. Zero-bid auctions are left out. Marketplace pills and
-            seller multi-select narrow the comparable set like Streamlit.
+            One record keeps Yahoo Auctions, Yahoo フリマ, eBay, and Gripsweat together (Buyee
+            twins collapse to Yahoo when ids match). Charts use stored USD; each row still shows the
+            original amount. Zero-bid auctions are left out. Marketplace pills and seller
+            multi-select narrow the comparable set like Streamlit.
           </p>
         </>
       )}

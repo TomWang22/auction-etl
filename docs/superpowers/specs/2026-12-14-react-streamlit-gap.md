@@ -6,8 +6,8 @@ All **20** Streamlit nav items have React routes. React is still a thin shell fo
 
 | Page | Missing in React |
 |---|---|
-| **Refresh marketplace sales** | Progress bars, marketplace cards, status banners, “What came in”, hover stacked charts, additions CSV export, per-job JSON run-log download, and admin warehouse report (presets + column picker + format chrome) landed. |
-| **Review marketplace sales** | Filters, media/lot chips, lot media-mix note, title-inferred lot Media, lot-progress piles, Discogs editor, Insights charts + admin-curator notice, and filtered CSV export landed. Full 5-tab Insights curator still Streamlit-only. |
+| **Refresh marketplace sales** | Progress bars, marketplace cards, status banners, “What came in”, hover stacked charts, scraping-modality legend, additions CSV export, per-job JSON run-log download, and admin warehouse report (presets + column picker + format chrome) landed. |
+| **Review marketplace sales** | Filters, media/lot chips, lot media-mix note, title-inferred lot Media, lot-progress piles, Discogs editor, Insights charts + scraping-modality legend, Insights curator (Condition / Behavior / Scores writes + Pressing/Components handoffs), and filtered CSV export landed. Streamlit still richer for multi-row component observation editors inside Insights. |
 | **Match new listings** | Queue + Discogs + Completeness Alerts / Cohort Reporting / Assignment Audit tabs landed. |
 | **My collection** | Spend/shelf charts, Acquisition paste-import, classify/land ready + `new_copy` owned_copy landing, headed Buyee/eBay sync, and multi-pressing Discogs pick landing. |
 
@@ -30,7 +30,7 @@ All **20** Streamlit nav items have React routes. React is still a thin shell fo
 
 ## Medium / low
 
-Artists metrics + refresh-from-here ✅; Data quality filters ✅; Completeness history ✅; Home workflow strip ✅; Scoring/Media/Record/Normalize/Guided admin writes + Guided progress/audit/evidence/observations/comparables/deep-links ✅. Remaining: full Insights curator workbench (~2.6k-line Streamlit).
+Artists metrics + Yahoo coverage columns + refresh-from-here ✅; Data quality filters ✅; Completeness history ✅; Home workflow strip ✅; Scoring/Media/Record/Normalize/Guided admin writes ✅; Insights curator Condition/Behavior/Scores + Refresh scraping-modality legend ✅. Remaining polish: Streamlit-parity multi-row component editors inside Insights.
 
 ## Nav icons
 
@@ -44,4 +44,4 @@ React nav now mirrors Streamlit `app/navigation.py` emoji role cues (🔎 Review
 4. Collection import + land ready / unambiguous new_copy ✅
 5. Headed sync + multi-pressing picks ✅
 6. Completeness deep links into Reference ✅
-7. Pressing / Scoring / Media / Record / Normalize / Guided admin writes + Guided progress/audit/evidence/observations/comparables ✅ — full Insights curator remains Streamlit-only
+7. Pressing / Scoring / Media / Record / Normalize / Guided + Insights curator MVP + Yahoo scraping-modality UI ✅ — Streamlit still richer for some multi-row Insights editors

@@ -3,7 +3,9 @@ import type { FormEvent } from 'react'
 import BarChart from '../components/BarChart'
 import type { BarDatum } from '../components/BarChart'
 import DataGrid from '../components/DataGrid'
+import InsightsCurator from '../components/InsightsCurator'
 import ReviewEditor from '../components/ReviewEditor'
+import ScrapingModalityLegend from '../components/ScrapingModalityLegend'
 import Tabs from '../components/Tabs'
 import { ApiError, fetchJson, qs } from '../lib/api'
 import type { Row } from '../lib/api'
@@ -843,16 +845,23 @@ export default function ReviewPage() {
           )}
           {tab === 'insights' && (
             <>
-              <div className="status-banner tone-info" style={{ marginBottom: '0.75rem' }}>
-                Page-level charts are live here. The five-tab admin Insights curator (Pressing /
-                Components / Condition / Auction behavior / Scores) remains on Streamlit under
-                dual-run until that workbench is ported.
-              </div>
               <section className="refresh-chart-grid" style={{ marginBottom: '0.75rem' }}>
                 <BarChart title="By marketplace (this page)" data={insightBars.marketplaces} horizontal />
                 <BarChart title="By media (this page)" data={insightBars.media} horizontal />
                 <BarChart title="By identity status (this page)" data={insightBars.status} horizontal />
               </section>
+              <ScrapingModalityLegend caption="Live comps sources for this page — Yahoo Auctions / フリマ / eBay / Gripsweat (Buyee legacy)." />
+              {selected ? (
+                <InsightsCurator
+                  marketplace={selected.marketplace}
+                  listingId={selected.listingId}
+                />
+              ) : (
+                <div className="status-banner tone-info" style={{ margin: '0.75rem 0' }}>
+                  Select a listing below to open the Insights curator (Pressing / Components /
+                  Condition / Auction behavior / Scores).
+                </div>
+              )}
             </>
           )}
 

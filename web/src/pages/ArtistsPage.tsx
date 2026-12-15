@@ -9,13 +9,21 @@ import { extractRows, formatCell } from '../lib/rows'
 
 const MARKETPLACES = ['ebay', 'gripsweat', 'yahoo_auction', 'yahoo_fleamarket'] as const
 
-const STATUS_SOURCES = ['ebay', 'buyee', 'gripsweat'] as const
+const STATUS_SOURCES = [
+  'yahoo_auction',
+  'yahoo_fleamarket',
+  'ebay',
+  'gripsweat',
+  'buyee',
+] as const
 type StatusSource = (typeof STATUS_SOURCES)[number]
 
 const SOURCE_LABELS: Record<StatusSource, string> = {
+  yahoo_auction: 'Yahoo Auctions',
+  yahoo_fleamarket: 'Yahoo フリマ',
   ebay: 'eBay',
-  buyee: 'Buyee',
   gripsweat: 'Gripsweat',
+  buyee: 'Buyee',
 }
 
 const SOURCE_ICONS: Record<string, string> = {
@@ -254,40 +262,23 @@ export default function ArtistsPage() {
       width: 280,
       valueFormatter: (p) => (Array.isArray(p.value) ? p.value.join(', ') : formatCell(p.value)),
     },
-    {
-      field: 'ebay_coverage',
-      headerName: 'eBay',
-      width: 120,
-      valueGetter: (p) => {
+    ...(['yahoo_auction', 'yahoo_fleamarket', 'ebay', 'gripsweat'] as const).map((source) => ({
+      field: `${source}_coverage`,
+      headerName: SOURCE_LABELS[source],
+      width: source.startsWith('yahoo') ? 140 : 120,
+      valueGetter: (p: { data?: Row }) => {
         const enabled = Array.isArray(p.data?.marketplaces)
-          ? (p.data?.marketplaces as string[]).includes('ebay')
+          ? (p.data?.marketplaces as string[]).includes(source)
           : false
         if (!enabled || !p.data?.enabled) return '—'
-        return states.ebay
+        return states[source]
       },
-      valueFormatter: (p) => {
+      valueFormatter: (p: { value?: unknown }) => {
         const value = String(p.value || '')
         if (!value || value === '—') return '—'
         return `${SOURCE_ICONS[value] || SOURCE_ICONS.unknown} ${value.replace(/_/g, ' ')}`
       },
-    },
-    {
-      field: 'gripsweat_coverage',
-      headerName: 'Gripsweat',
-      width: 130,
-      valueGetter: (p) => {
-        const enabled = Array.isArray(p.data?.marketplaces)
-          ? (p.data?.marketplaces as string[]).includes('gripsweat')
-          : false
-        if (!enabled || !p.data?.enabled) return '—'
-        return states.gripsweat
-      },
-      valueFormatter: (p) => {
-        const value = String(p.value || '')
-        if (!value || value === '—') return '—'
-        return `${SOURCE_ICONS[value] || SOURCE_ICONS.unknown} ${value.replace(/_/g, ' ')}`
-      },
-    },
+    })),
     {
       field: 'search_links',
       headerName: 'Search',
@@ -384,7 +375,8 @@ export default function ArtistsPage() {
         </div>
         {banner && <div className={`status-banner tone-${banner.tone}`}>{banner.text}</div>}
         <p className="muted small">
-          eBay / Gripsweat columns reflect the latest durable refresh job state for enabled targets.
+          Yahoo / eBay / Gripsweat columns reflect the latest durable refresh job state for enabled
+          targets (Buyee is legacy).
         </p>
       </section>
 

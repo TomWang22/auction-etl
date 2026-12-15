@@ -4,6 +4,7 @@ import type { ColDef, ICellRendererParams } from 'ag-grid-community'
 import BarChart from '../components/BarChart'
 import type { BarDatum } from '../components/BarChart'
 import DataGrid from '../components/DataGrid'
+import ScrapingModalityLegend from '../components/ScrapingModalityLegend'
 import StackedBarChart from '../components/StackedBarChart'
 import { colorForSeries } from '../components/StackedBarChart'
 import { downloadUrl, fetchJson } from '../lib/api'
@@ -616,13 +617,16 @@ export default function RefreshPage() {
         {identityCaption && <p className="muted small">{identityCaption}</p>}
 
         {banner && <div className={`status-banner tone-${banner.tone}`}>{banner.text}</div>}
+
+        <ScrapingModalityLegend />
       </section>
 
       <section className="refresh-status">
         <div className="refresh-status-head">
           <h2>What came in</h2>
           <p className="muted small">
-            Catalog additions by day and by marketplace — same intake view as Streamlit.
+            Catalog additions by day and by marketplace — Yahoo Auctions, Yahoo フリマ, eBay, and
+            Gripsweat (Buyee legacy only).
           </p>
         </div>
         <div className="stat-row">
