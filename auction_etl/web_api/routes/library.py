@@ -9,6 +9,7 @@ from auction_etl.services.cohort_curation_wizard import list_cohorts
 from auction_etl.services.completeness_history import (
     list_assigned_listings as list_history_assignments,
     list_snapshots,
+    list_timeline,
     snapshot_coverage,
 )
 from auction_etl.services.completeness_reference import (
@@ -124,6 +125,23 @@ def completeness_snapshots(
     _account: AccountContext = Depends(require_account),
 ) -> dict[str, object]:
     rows = list_snapshots(
+        get_engine(),
+        marketplace=marketplace,
+        listing_id=listing_id,
+        limit=limit,
+    )
+    return {"rows": [jsonable(row) for row in rows], "total": len(rows)}
+
+
+@router.get("/completeness/history/timeline")
+def completeness_timeline(
+    marketplace: str = Query(..., min_length=1),
+    listing_id: str = Query(..., min_length=1),
+    limit: int = Query(default=200, ge=1, le=2000),
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    """Chronological completeness change events for one listing."""
+    rows = list_timeline(
         get_engine(),
         marketplace=marketplace,
         listing_id=listing_id,

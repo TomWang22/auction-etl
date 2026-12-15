@@ -49,11 +49,43 @@ const snapshotColumns: ColDef[] = [
   { field: 'id', headerName: 'Snapshot', width: 100 },
 ]
 
+const timelineColumns: ColDef[] = [
+  {
+    field: 'occurred_at',
+    headerName: 'Occurred',
+    width: 180,
+    valueFormatter: (p) => formatCell(p.value),
+  },
+  { field: 'event_type', headerName: 'Event', width: 160 },
+  { field: 'status_before', headerName: 'Status before', width: 130 },
+  { field: 'status_after', headerName: 'Status after', width: 130 },
+  {
+    field: 'previous_missing_required_unit_count',
+    headerName: 'Missing before',
+    width: 120,
+  },
+  {
+    field: 'missing_required_unit_count',
+    headerName: 'Missing after',
+    width: 120,
+  },
+  { field: 'actor', headerName: 'Actor', width: 140 },
+  {
+    field: 'reason',
+    headerName: 'Reason',
+    flex: 1,
+    minWidth: 180,
+    tooltipValueGetter: (p) => formatCell(p.value),
+  },
+]
+
 export default function CompletenessHistoryPage() {
   const [stats, setStats] = useState<Row>({})
   const [assignments, setAssignments] = useState<Row[]>([])
   const [selected, setSelected] = useState<Row | null>(null)
   const [snapshots, setSnapshots] = useState<Row[]>([])
+  const [timeline, setTimeline] = useState<Row[]>([])
+  const [selectedEvent, setSelectedEvent] = useState<Row | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [loadingSnapshots, setLoadingSnapshots] = useState(false)
@@ -81,19 +113,25 @@ export default function CompletenessHistoryPage() {
   useEffect(() => {
     if (!selected?.marketplace || !selected?.listing_id) {
       setSnapshots([])
+      setTimeline([])
+      setSelectedEvent(null)
       return
     }
     let cancelled = false
     setLoadingSnapshots(true)
-    fetchJson(
-      `/api/library/completeness/history/snapshots${qs({
-        marketplace: String(selected.marketplace),
-        listing_id: String(selected.listing_id),
-        limit: 50,
-      })}`,
-    )
-      .then((payload) => {
-        if (!cancelled) setSnapshots(extractRows(payload).rows)
+    setSelectedEvent(null)
+    const params = {
+      marketplace: String(selected.marketplace),
+      listing_id: String(selected.listing_id),
+    }
+    Promise.all([
+      fetchJson(`/api/library/completeness/history/snapshots${qs({ ...params, limit: 50 })}`),
+      fetchJson(`/api/library/completeness/history/timeline${qs({ ...params, limit: 200 })}`),
+    ])
+      .then(([snapshotPayload, timelinePayload]) => {
+        if (cancelled) return
+        setSnapshots(extractRows(snapshotPayload).rows)
+        setTimeline(extractRows(timelinePayload).rows)
       })
       .catch((e: Error) => !cancelled && setError(e.message))
       .finally(() => !cancelled && setLoadingSnapshots(false))
@@ -194,6 +232,34 @@ export default function CompletenessHistoryPage() {
               </div>
               {latestDetails && (
                 <pre className="eval-json">{JSON.stringify(latestDetails, null, 2)}</pre>
+              )}
+            </>
+          )}
+        </section>
+      )}
+
+      {selected && (
+        <section className="refresh-status">
+          <div className="refresh-status-head">
+            <h2>Chronological change timeline</h2>
+            <p className="muted small">
+              Source and completeness differences for {String(selected.marketplace)} /{' '}
+              {String(selected.listing_id)}
+            </p>
+          </div>
+          {!loadingSnapshots && timeline.length === 0 && (
+            <p className="muted small">No timeline event exists for this listing.</p>
+          )}
+          {timeline.length > 0 && (
+            <>
+              <DataGrid
+                rows={timeline}
+                columns={timelineColumns}
+                height={260}
+                onRowClick={(row) => setSelectedEvent(row)}
+              />
+              {selectedEvent && (
+                <pre className="eval-json">{JSON.stringify(selectedEvent, null, 2)}</pre>
               )}
             </>
           )}
