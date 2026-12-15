@@ -9,7 +9,7 @@ All **20** Streamlit nav items have React routes. React is still a thin shell fo
 | **Refresh marketplace sales** | Progress bars, marketplace cards, status banners, “What came in”, hover stacked charts, additions CSV export, and per-job JSON run-log download landed. Still missing: Streamlit’s advanced formatted CSV column picker. |
 | **Review marketplace sales** | Filters, media/lot chips, lot media-mix note, title-inferred lot Media, Discogs editor, Insights charts, and filtered CSV export landed. Still missing: lot-progress piles, admin Insights editor. |
 | **Match new listings** | Queue + Discogs + Completeness Alerts / Cohort Reporting / Assignment Audit tabs landed. |
-| **My collection** | Spend/shelf charts, Acquisition paste-import, classify/land ready + unambiguous `new_copy` owned_copy landing. Still missing: headed Buyee/eBay sync, multi-pressing Discogs picks. |
+| **My collection** | Spend/shelf charts, Acquisition paste-import, classify/land ready + `new_copy` owned_copy landing, headed Buyee/eBay sync, and multi-pressing Discogs pick landing. |
 
 ## High
 
@@ -42,5 +42,6 @@ React nav now mirrors Streamlit `app/navigation.py` emoji role cues (🔎 Review
 2. Review filters + piles ✅
 3. Match assignment + alert/cohort/audit tabs ✅
 4. Collection import + land ready / unambiguous new_copy ✅
-5. Completeness deep links + headed sync + multi-pressing picks
-6. Keep admin write paths on Streamlit under dual-run
+5. Headed sync + multi-pressing picks ✅
+6. Completeness deep links into Reference
+7. Keep admin write paths on Streamlit under dual-run

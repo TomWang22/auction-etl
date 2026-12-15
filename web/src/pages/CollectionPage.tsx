@@ -71,6 +71,9 @@ export default function CollectionPage() {
   const [importBusy, setImportBusy] = useState(false)
   const [importNote, setImportNote] = useState<string | null>(null)
   const [classifyStats, setClassifyStats] = useState<Row>({})
+  const [pickRows, setPickRows] = useState<Row[]>([])
+  const [pickChoice, setPickChoice] = useState<Record<string, number>>({})
+  const [forceBuyee, setForceBuyee] = useState(false)
 
   useEffect(() => {
     if (tab !== 'shelf' && tab !== 'acquisition') return
@@ -169,6 +172,16 @@ export default function CollectionPage() {
     try {
       const result = await fetchJson<Row>('/api/collection/import/classify')
       setClassifyStats((result.stats as Row) || {})
+      const picks = Array.isArray(result.picks) ? (result.picks as Row[]) : []
+      setPickRows(picks)
+      const defaults: Record<string, number> = {}
+      for (const row of picks) {
+        const id = String(row.external_id || '')
+        const pressings = Array.isArray(row.pressings) ? (row.pressings as Row[]) : []
+        const first = Number(pressings[0]?.pressing_id || 0)
+        if (id && first > 0) defaults[id] = first
+      }
+      setPickChoice(defaults)
       const stats = (result.stats as Row) || {}
       const bits = Object.entries(stats)
         .filter(([, n]) => Number(n) > 0)
@@ -188,9 +201,59 @@ export default function CollectionPage() {
       const result = await fetchJson<Row>('/api/collection/import/land-ready', { method: 'POST' })
       setImportNote(String(result.note || 'Done.'))
       setClassifyStats({})
+      setPickRows([])
       refreshAcquisition()
     } catch (e) {
       setImportNote(e instanceof Error ? e.message : 'Land failed')
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
+  async function landPick(externalId: string) {
+    const pressingId = Number(pickChoice[externalId] || 0)
+    if (!pressingId) {
+      setImportNote('Pick a pressing first.')
+      return
+    }
+    setImportBusy(true)
+    setImportNote(null)
+    try {
+      const result = await fetchJson<Row>('/api/collection/import/land-pick', {
+        method: 'POST',
+        body: JSON.stringify({ external_id: externalId, pressing_id: pressingId }),
+      })
+      setImportNote(String(result.note || 'Landed pick.'))
+      setPickRows((rows) => rows.filter((row) => String(row.external_id || '') !== externalId))
+      refreshAcquisition()
+    } catch (e) {
+      setImportNote(e instanceof Error ? e.message : 'Land pick failed')
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
+  async function headedSync(source: 'ebay' | 'buyee') {
+    setImportBusy(true)
+    setImportNote(
+      source === 'ebay'
+        ? 'Opening headed eBay purchase history…'
+        : 'Opening headed Buyee packages…',
+    )
+    try {
+      const result = await fetchJson<Row>(
+        source === 'ebay'
+          ? '/api/collection/import/headed/ebay'
+          : '/api/collection/import/headed/buyee',
+        {
+          method: 'POST',
+          body: source === 'buyee' ? JSON.stringify({ force: forceBuyee }) : undefined,
+        },
+      )
+      setImportNote(String(result.note || 'Sync finished.'))
+      refreshAcquisition()
+    } catch (e) {
+      setImportNote(e instanceof Error ? e.message : 'Headed sync failed')
     } finally {
       setImportBusy(false)
     }
@@ -329,12 +392,36 @@ export default function CollectionPage() {
           <div className="chart-card">
             <h3>Bring in purchases</h3>
             <p className="muted small">
-              Paste a Buyee won list, eBay purchase history, or Record City order page. Rows land in
-              the pending queue (same durable file Streamlit uses). <strong>Land ready matches</strong>{' '}
-              marks warehouse listings as purchased and lands unambiguous{" "}
-              <code>new_copy</code> rows onto <code>owned_copy</code>. Multi-pressing / pick rows
-              still need Streamlit Bring-in.
+              Paste a Buyee/eBay/Record City page, or run headed sync (needs the owner Chrome
+              profile, same as Streamlit). Land ready matches + pick a pressing for multi-catalog
+              rows.
             </p>
+            <div className="toolbar" style={{ marginBottom: '0.45rem' }}>
+              <button
+                type="button"
+                className="btn"
+                disabled={importBusy}
+                onClick={() => void headedSync('ebay')}
+              >
+                Sync eBay (headed)
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={importBusy}
+                onClick={() => void headedSync('buyee')}
+              >
+                Sync Buyee (headed)
+              </button>
+              <label className="check-inline">
+                <input
+                  type="checkbox"
+                  checked={forceBuyee}
+                  onChange={(e) => setForceBuyee(e.target.checked)}
+                />
+                Force re-fetch Buyee packages
+              </label>
+            </div>
             <textarea
               value={paste}
               onChange={(e) => setPaste(e.target.value)}
@@ -387,6 +474,60 @@ export default function CollectionPage() {
               </p>
             )}
           </div>
+
+          {pickRows.length > 0 && (
+            <div className="chart-card">
+              <h3>Need a pressing pick ({pickRows.length})</h3>
+              <p className="muted small">
+                More than one warehouse pressing shares this catalog. Choose one, then land it.
+              </p>
+              <div className="stack" style={{ gap: '0.55rem' }}>
+                {pickRows.map((row) => {
+                  const id = String(row.external_id || '')
+                  const pressings = Array.isArray(row.pressings) ? (row.pressings as Row[]) : []
+                  return (
+                    <div key={id} className="toolbar" style={{ alignItems: 'center' }}>
+                      <div style={{ flex: 1, minWidth: 220 }}>
+                        <strong>{String(row.title || id)}</strong>
+                        <div className="muted small">
+                          {String(row.source || '')} · {id}
+                          {row.catalog_number ? ` · ${String(row.catalog_number)}` : ''}
+                        </div>
+                      </div>
+                      <select
+                        value={pickChoice[id] || ''}
+                        onChange={(e) =>
+                          setPickChoice((current) => ({
+                            ...current,
+                            [id]: Number(e.target.value),
+                          }))
+                        }
+                        style={{ minWidth: 280 }}
+                        aria-label={`Pressing for ${id}`}
+                      >
+                        {pressings.map((choice) => (
+                          <option
+                            key={String(choice.pressing_id)}
+                            value={Number(choice.pressing_id)}
+                          >
+                            {String(choice.label || choice.pressing_id)}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="btn primary"
+                        disabled={importBusy || !pickChoice[id]}
+                        onClick={() => void landPick(id)}
+                      >
+                        Land pick
+                      </button>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
 
           <div>
             <h3>Pending confirm ({pendingRows.length})</h3>

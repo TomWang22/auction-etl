@@ -12,7 +12,10 @@ from auction_etl.services.collection_api import (
     classify_pending_queue,
     clear_pending_queue,
     dismiss_pending_purchase,
+    import_headed_buyee,
+    import_headed_ebay,
     import_purchase_text,
+    land_pick_pending,
     land_ready_pending,
     load_acquisition_rows,
     load_shelf_rows,
@@ -27,6 +30,15 @@ router = APIRouter(prefix="/api/collection", tags=["collection"])
 
 class ImportPasteBody(BaseModel):
     text: str = Field(min_length=1, max_length=2_000_000)
+
+
+class LandPickBody(BaseModel):
+    external_id: str = Field(min_length=1, max_length=256)
+    pressing_id: int = Field(ge=1)
+
+
+class HeadedBuyeeBody(BaseModel):
+    force: bool = False
 
 
 @router.get("/shelf")
@@ -96,6 +108,53 @@ def import_land_ready(account: AccountContext = Depends(require_account)) -> dic
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.post("/import/land-pick")
+def import_land_pick(
+    body: LandPickBody,
+    account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Land one multi-pressing pick with the chosen warehouse pressing."""
+    result = land_pick_pending(
+        get_engine(),
+        account_id=str(account.account_id),
+        external_id=body.external_id,
+        pressing_id=body.pressing_id,
+    )
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=str(result.get("note") or "Land pick failed."))
+    return result
+
+
+@router.post("/import/headed/ebay")
+def import_headed_ebay_route(
+    account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Open headed eBay purchase history and queue parsed purchases."""
+    try:
+        return import_headed_ebay(str(account.account_id))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"eBay headed sync failed: {exc}",
+        ) from exc
+
+
+@router.post("/import/headed/buyee")
+def import_headed_buyee_route(
+    body: HeadedBuyeeBody | None = None,
+    account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Open headed Buyee mybaggages, download package PDFs, queue purchases."""
+    force = bool(body.force) if body is not None else False
+    try:
+        return import_headed_buyee(str(account.account_id), force=force)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Buyee headed sync failed: {exc}",
+        ) from exc
 
 
 @router.get("/spend")

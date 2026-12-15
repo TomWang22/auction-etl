@@ -27,11 +27,17 @@ from auction_etl.services.collection_shelf import (
     save_owned_copy,
 )
 from auction_etl.services.collection_spend import load_shelf_spend_rows
+from auction_etl.services.purchase_ingest_buyee import fetch_buyee_packages_headed
+from auction_etl.services.purchase_ingest_ebay import fetch_ebay_purchases_headed
 from auction_etl.services.purchase_ingest_queue import (
     clear_pending_purchases,
     encode_purchase,
     load_pending_purchases,
     save_pending_purchases,
+)
+from auction_etl.services.purchase_ingest_state import (
+    load_purchase_ingest_state,
+    save_purchase_ingest_state,
 )
 from auction_etl.services.tracked_listing_scope import (
     enabled_tracked_artist_names,
@@ -339,6 +345,21 @@ def classify_pending_queue(engine: Engine, account_id: str) -> dict[str, Any]:
         status = str(match.status or "")
         counts[status] = counts.get(status, 0) + 1
         purchase = match.purchase
+        pressings = [
+            {
+                "pressing_id": choice.pressing_id,
+                "catalog_number": choice.catalog_number,
+                "artist_name": choice.artist_name,
+                "album_title": choice.album_title,
+                "media_type": choice.media_type,
+                "label": (
+                    f"#{choice.pressing_id} · {choice.artist_name or '—'} · "
+                    f"{choice.album_title or '—'} · {choice.catalog_number or '—'} · "
+                    f"{choice.media_type or '—'}"
+                ),
+            }
+            for choice in (match.pressings or ())
+        ]
         rows.append(
             _jsonable(
                 {
@@ -349,9 +370,11 @@ def classify_pending_queue(engine: Engine, account_id: str) -> dict[str, Any]:
                     "source": purchase.source,
                     "external_id": purchase.external_id,
                     "title": purchase.title,
+                    "catalog_number": purchase.catalog_number,
                     "paid_amount": purchase.paid_amount,
                     "paid_currency": purchase.paid_currency,
                     "paid_on": purchase.paid_on,
+                    "pressings": pressings,
                 }
             )
         )
@@ -360,6 +383,7 @@ def classify_pending_queue(engine: Engine, account_id: str) -> dict[str, Any]:
         "total": len(rows),
         "stats": counts,
         "pending": len(pending),
+        "picks": [row for row in rows if row.get("status") == "pick"],
     }
 
 
@@ -459,4 +483,137 @@ def land_ready_pending(
             + (f", cleared {cleared} already-owned" if cleared else "")
             + f". {len(remaining)} still pending (need catalog / Discogs pick)."
         ),
+    }
+
+
+def land_pick_pending(
+    engine: Engine,
+    *,
+    account_id: str,
+    external_id: str,
+    pressing_id: int,
+) -> dict[str, Any]:
+    """Land one multi-pressing pick onto owned_copy with the chosen pressing."""
+    needle = str(external_id or "").strip()
+    if not needle:
+        return {"ok": False, "pending": len(load_pending_purchases(account_id)), "note": "Missing id."}
+    pending = load_pending_purchases(account_id)
+    purchase = next(
+        (
+            row
+            for row in pending
+            if str(getattr(row, "external_id", "") or "").strip() == needle
+        ),
+        None,
+    )
+    if purchase is None:
+        return {
+            "ok": False,
+            "pending": len(pending),
+            "note": f"Pending purchase {needle} was not found.",
+        }
+    matches = classify_purchases(engine, account_id, [purchase])
+    match = matches[0] if matches else None
+    if match is None or match.status != "pick":
+        return {
+            "ok": False,
+            "pending": len(pending),
+            "note": "That row is not a multi-pressing pick anymore — classify again.",
+        }
+    choice = next(
+        (item for item in (match.pressings or ()) if int(item.pressing_id) == int(pressing_id)),
+        None,
+    )
+    if choice is None:
+        return {
+            "ok": False,
+            "pending": len(pending),
+            "note": f"Pressing {pressing_id} is not a choice for this purchase.",
+        }
+    catalog_number = (
+        str(choice.catalog_number or "").strip()
+        or str(purchase.catalog_number or "").strip()
+    )
+    save_owned_copy(
+        engine,
+        account_id=account_id,
+        purchase=purchase,
+        catalog_number=catalog_number,
+        pressing_id=int(choice.pressing_id),
+        paid_amount=purchase.paid_amount,
+        paid_currency=purchase.paid_currency or "USD",
+        paid_on=purchase.paid_on,
+    )
+    remaining = [
+        row
+        for row in pending
+        if str(getattr(row, "external_id", "") or "").strip() != needle
+    ]
+    if remaining:
+        save_pending_purchases(account_id, remaining)
+    else:
+        clear_pending_purchases(account_id)
+    return {
+        "ok": True,
+        "pending": len(remaining),
+        "pressing_id": int(choice.pressing_id),
+        "note": f"Landed {needle} on pressing #{choice.pressing_id}.",
+    }
+
+
+def import_headed_ebay(account_id: str) -> dict[str, Any]:
+    """Run headed eBay purchase history ingest into the pending queue."""
+    state = load_purchase_ingest_state(account_id)
+    result = fetch_ebay_purchases_headed(state=state)
+    purchases = list(result.parsed.purchases or ())
+    if purchases:
+        existing = load_pending_purchases(account_id)
+        merged = hold_import_purchases(purchases, existing)
+        save_pending_purchases(account_id, merged, note=result.note or "")
+        save_purchase_ingest_state(account_id, state)
+    return {
+        "ok": True,
+        "source": "ebay",
+        "added": len(purchases),
+        "pending": len(load_pending_purchases(account_id)),
+        "note": result.note
+        or (
+            f"Queued {len(purchases)} eBay purchases."
+            if purchases
+            else "No eBay purchases to queue."
+        ),
+    }
+
+
+def import_headed_buyee(account_id: str, *, force: bool = False) -> dict[str, Any]:
+    """Run headed Buyee package-PDF ingest into the pending queue."""
+    state = load_purchase_ingest_state(account_id)
+    result = fetch_buyee_packages_headed(state=state, force=force)
+    purchases = list(result.parsed.purchases or ())
+    if purchases:
+        existing = load_pending_purchases(account_id)
+        merged = hold_import_purchases(purchases, existing)
+        save_pending_purchases(account_id, merged, note=result.note or "")
+    if result.packages_fetched:
+        updated = set(state.ingested_package_ids)
+        updated.update(result.packages_fetched)
+        state.ingested_package_ids = updated
+        save_purchase_ingest_state(account_id, state)
+    failed = list(result.packages_failed or ())
+    note = result.note or (
+        f"Queued {len(purchases)} Buyee purchases from "
+        f"{len(result.packages_fetched)} package PDF(s)."
+        if purchases
+        else "No new Buyee package purchases to queue."
+    )
+    if failed:
+        note = f"{note} Failed PDFs: {', '.join(failed)}."
+    return {
+        "ok": True,
+        "source": "buyee",
+        "added": len(purchases),
+        "fetched_packages": len(result.packages_fetched or ()),
+        "failed_packages": failed,
+        "pending": len(load_pending_purchases(account_id)),
+        "note": note,
     }
