@@ -105,11 +105,11 @@ def catalog_options(
         "rows": rows,
         "total": len(rows),
         "artists": artist_choices,
-            "tracked_artists": tracked_labels,
-            "tracked_only": bool(tracked_only and tracked),
-            "artist": artist_filter,
-            "requires_artist": False,
-        }
+        "tracked_artists": tracked_labels,
+        "tracked_only": bool(tracked_only and tracked),
+        "artist": artist_filter,
+        "requires_artist": False,
+    }
 
 
 @router.get("/pressings/sales")
