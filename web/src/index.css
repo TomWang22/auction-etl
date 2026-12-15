@@ -1104,6 +1104,19 @@ select {
   background: rgba(49, 51, 63, 0.08);
   color: rgba(49, 51, 63, 0.72);
 }
+.status-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.25rem;
+  font-size: 1rem;
+  font-weight: 700;
+  line-height: 1;
+}
+.status-glyph.muted::before {
+  content: '·';
+  color: rgba(49, 51, 63, 0.28);
+}
 .thumb-cell {
   width: 40px;
   height: 40px;

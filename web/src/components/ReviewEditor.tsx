@@ -129,18 +129,33 @@ export default function ReviewEditor({
       .then((row) => {
         if (cancelled) return
         setDetail(row)
-        setMediaType(String(row.manual_media_type || row.media_type || ''))
-        setCatalogNumber(String(row.manual_catalog_number || row.catalog_number || ''))
-        const regionValue = String(row.manual_region || row.region || 'Automatic / unset')
+        setMediaType(
+          String(row.manual_media_type || row.effective_media_type || row.media_type || ''),
+        )
+        setCatalogNumber(
+          String(
+            row.manual_catalog_number ||
+              row.effective_catalog_number ||
+              row.catalog_number ||
+              '',
+          ),
+        )
+        const regionValue = String(
+          row.manual_region || row.effective_region || row.region || 'Automatic / unset',
+        )
         setRegion(regionValue || 'Automatic / unset')
         setDiscCount(
           row.manual_disc_count != null
             ? String(row.manual_disc_count)
-            : row.disc_count != null
-              ? String(row.disc_count)
-              : '',
+            : row.effective_disc_count != null
+              ? String(row.effective_disc_count)
+              : row.disc_count != null
+                ? String(row.disc_count)
+                : '',
         )
-        const mediaForGrades = String(row.manual_media_type || row.media_type || '')
+        const mediaForGrades = String(
+          row.manual_media_type || row.effective_media_type || row.media_type || '',
+        )
         const gradeOptions = conditionGradeOptions(conditionProfile(mediaForGrades).scale)
         setConditionMedia(
           autoConditionGrade(
@@ -268,13 +283,15 @@ export default function ReviewEditor({
         sticker,
         sealed,
       })
+      const gradeOrNull = (value: string) =>
+        !value || value === 'Automatic / unset' ? null : value
       const body: Row = {
         ...edition,
         manual_media_type: mediaType || null,
         manual_catalog_number: catalogNumber || null,
         manual_disc_count: discCount === '' ? null : Number(discCount),
-        manual_condition_media: conditionMedia || null,
-        manual_condition_cover: conditionCover || null,
+        manual_condition_media: gradeOrNull(conditionMedia),
+        manual_condition_cover: gradeOrNull(conditionCover),
       }
       const updated = await fetchJson<Row>(url, { method: 'PATCH', body: JSON.stringify(body) })
       setDetail(updated && typeof updated === 'object' ? { ...detail, ...updated } : { ...detail, ...body })

@@ -8,7 +8,8 @@ import { formatCell } from './rows'
 const REVIEW_COLUMN_ORDER: { field: string; headerName: string; width?: number; flex?: number }[] = [
   { field: 'image_url', headerName: 'Photo', width: 64 },
   { field: 'title', headerName: 'Title', width: 360, flex: 1.4 },
-  { field: 'identity_status', headerName: 'Status', width: 118 },
+  { field: 'recent_change_display', headerName: 'Status', width: 72 },
+  { field: 'identity_status', headerName: 'Identity', width: 118 },
   { field: 'media_type', headerName: 'Media', width: 108 },
   { field: 'artist', headerName: 'Artist', width: 130 },
   { field: 'marketplace', headerName: 'Source', width: 108 },
@@ -100,9 +101,12 @@ export function reviewColumnDefs(rows: Row[]): ColDef[] {
 
   const defs: ColDef[] = []
   for (const col of REVIEW_COLUMN_ORDER) {
-    if (rows.length > 0 && !present.has(col.field)) continue
+    const alwaysShow =
+      col.field === 'recent_change_display' || col.field === 'identity_status'
+    if (rows.length > 0 && !present.has(col.field) && !alwaysShow) continue
     const isThumb = col.field === 'image_url' || col.field === 'discogs_thumb_url'
     const isMoney = col.field.endsWith('_usd')
+    const isGlyph = col.field === 'recent_change_display'
     const isStatus = col.field === 'identity_status'
     const isMarketplace = col.field === 'marketplace'
     const isMedia = col.field === 'media_type'
@@ -113,18 +117,25 @@ export function reviewColumnDefs(rows: Row[]): ColDef[] {
       flex: col.flex,
       sortable: !isThumb,
       filter: !isThumb,
-      pinned: ['image_url', 'title'].includes(col.field) ? 'left' : undefined,
-      cellRenderer: isThumb ? ThumbCell : isStatus ? StatusBadge : undefined,
+      pinned: ['image_url', 'title', 'recent_change_display'].includes(col.field)
+        ? 'left'
+        : undefined,
+      headerTooltip: isGlyph
+        ? '✎ edited collector fields · ✓ processed / matched · blank still open'
+        : undefined,
+      cellRenderer: isThumb ? ThumbCell : isStatus || isGlyph ? StatusBadge : undefined,
       valueFormatter: isMoney
         ? moneyFormatter
         : isMarketplace
           ? marketplaceFormatter
           : isMedia
             ? mediaFormatter
-            : isThumb || isStatus
+            : isThumb || isStatus || isGlyph
               ? undefined
               : (p) => formatCell(p.value),
-      tooltipValueGetter: (p) => formatCell(p.value),
+      tooltipValueGetter: isGlyph
+        ? (p) => String(p.data?.recent_change_detail || p.value || '')
+        : (p) => formatCell(p.value),
     })
   }
   return defs

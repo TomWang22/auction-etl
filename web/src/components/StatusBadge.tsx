@@ -29,6 +29,20 @@ function toneFor(label: string): string {
 }
 
 export default function StatusBadge(props: ICellRendererParams<Row>) {
+  const field = String(props.colDef?.field || '')
+  if (field === 'recent_change_display') {
+    const glyph = String(props.value ?? props.data?.recent_change_display ?? '').trim()
+    const detail = String(props.data?.recent_change_detail || props.data?.review_progress || '')
+    if (!glyph) {
+      return <span className="status-glyph muted" title={detail || 'Not done yet'} />
+    }
+    return (
+      <span className="status-glyph" title={detail || glyph}>
+        {glyph}
+      </span>
+    )
+  }
+
   const raw = String(props.value ?? '').trim()
   if (!raw) return null
   const key = raw.toLowerCase()

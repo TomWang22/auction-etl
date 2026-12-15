@@ -32,6 +32,33 @@ from auction_etl.services.tracked_listing_scope import (
 
 _SAFE_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+# Account-scoped collector overrides. The warehouse.auction_collector_effective
+# view only joins account_id IS NULL (legacy shared), so React/Streamlit Phase D
+# writes are invisible until we overlay these onto each review row.
+_ACCOUNT_COLLECTOR_OVERLAY_COLUMNS = (
+    "manual_catalog_number",
+    "manual_region",
+    "manual_media_type",
+    "manual_disc_count",
+    "manual_bulk_lot",
+    "manual_obi",
+    "manual_insert_present",
+    "manual_poster_present",
+    "manual_rental",
+    "manual_sticker",
+    "manual_promo",
+    "manual_sealed",
+    "manual_reissue",
+    "manual_first_press",
+    "manual_importance_score",
+    "manual_verdict",
+    "manual_condition_media",
+    "manual_condition_cover",
+    "manual_completeness_notes",
+    "manual_collector_notes",
+    "updated_at",
+)
+
 # Grid payload only — full row available via load_review_listing detail.
 LIST_GRID_COLUMNS = (
     "marketplace",
@@ -67,6 +94,140 @@ def _quote_ident(name: str) -> str:
     if not _SAFE_IDENT.fullmatch(name):
         raise ValueError(f"Unsafe SQL identifier: {name!r}")
     return f'"{name}"'
+
+
+def _overlay_account_collector(
+    engine: Engine,
+    *,
+    account_id: str,
+    rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Replace view (NULL-account) collector fields with this account's overrides."""
+    if not rows:
+        return rows
+    pairs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for row in rows:
+        marketplace = str(row.get("marketplace") or "").strip()
+        listing_id = str(row.get("listing_id") or "").strip()
+        if not marketplace or not listing_id:
+            continue
+        key = (marketplace.casefold(), listing_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        pairs.append((marketplace, listing_id))
+    if not pairs:
+        return rows
+
+    collector_columns = set(relation_columns(engine, "warehouse", "auction_collector"))
+    overlay_cols = [
+        name for name in _ACCOUNT_COLLECTOR_OVERLAY_COLUMNS if name in collector_columns
+    ]
+    if not overlay_cols:
+        return rows
+
+    select_sql = ", ".join(_quote_ident(name) for name in overlay_cols)
+    values_sql = ", ".join(
+        f"(CAST(:m{i} AS text), CAST(:l{i} AS text))" for i in range(len(pairs))
+    )
+    params: dict[str, Any] = {"account_id": account_id}
+    for index, (marketplace, listing_id) in enumerate(pairs):
+        params[f"m{index}"] = marketplace
+        params[f"l{index}"] = listing_id
+
+    with engine.connect() as connection:
+        fetched = connection.execute(
+            text(
+                f"""
+                SELECT
+                    marketplace,
+                    listing_id,
+                    {select_sql}
+                FROM warehouse.auction_collector
+                WHERE account_id = CAST(:account_id AS uuid)
+                  AND (marketplace::text, listing_id::text) IN (
+                    VALUES {values_sql}
+                  )
+                """
+            ),
+            params,
+        ).mappings().all()
+
+    by_identity: dict[tuple[str, str], dict[str, Any]] = {}
+    for raw in fetched:
+        key = (
+            str(raw.get("marketplace") or "").casefold(),
+            str(raw.get("listing_id") or ""),
+        )
+        by_identity[key] = dict(raw)
+
+    for row in rows:
+        key = (
+            str(row.get("marketplace") or "").casefold(),
+            str(row.get("listing_id") or ""),
+        )
+        overlay = by_identity.get(key)
+        if not overlay:
+            continue
+        for name in overlay_cols:
+            if name == "updated_at":
+                row["collector_updated_at"] = _jsonable(overlay.get(name))
+                continue
+            row[name] = _jsonable(overlay.get(name))
+        # Prefer account manual grades/flags as effective for form reload.
+        if overlay.get("manual_condition_media") is not None:
+            row["effective_condition_media"] = _jsonable(
+                overlay.get("manual_condition_media")
+            )
+        if overlay.get("manual_condition_cover") is not None:
+            row["effective_condition_cover"] = _jsonable(
+                overlay.get("manual_condition_cover")
+            )
+        if overlay.get("manual_insert_present") is not None:
+            row["effective_insert_present"] = _jsonable(
+                overlay.get("manual_insert_present")
+            )
+        if overlay.get("manual_poster_present") is not None:
+            row["effective_poster_present"] = _jsonable(
+                overlay.get("manual_poster_present")
+            )
+        if overlay.get("manual_obi") is not None:
+            row["effective_obi"] = _jsonable(overlay.get("manual_obi"))
+        if overlay.get("manual_sealed") is not None:
+            row["effective_sealed"] = _jsonable(overlay.get("manual_sealed"))
+        if overlay.get("manual_rental") is not None:
+            row["effective_rental"] = _jsonable(overlay.get("manual_rental"))
+        if overlay.get("manual_sticker") is not None:
+            row["effective_sticker"] = _jsonable(overlay.get("manual_sticker"))
+        if overlay.get("manual_region") is not None:
+            row["effective_region"] = _jsonable(overlay.get("manual_region"))
+            row["region"] = _jsonable(overlay.get("manual_region"))
+        if overlay.get("manual_catalog_number") is not None:
+            row["effective_catalog_number"] = _jsonable(
+                overlay.get("manual_catalog_number")
+            )
+            row["catalog_number"] = _jsonable(overlay.get("manual_catalog_number"))
+        if overlay.get("manual_media_type") is not None:
+            row["effective_media_type"] = _jsonable(overlay.get("manual_media_type"))
+    return rows
+
+
+def _attach_review_progress(rows: list[dict[str, Any]]) -> None:
+    """Streamlit Status glyphs: ✎ edited, ✓ processed/matched."""
+    try:
+        from app.collector_review_support import review_progress
+    except Exception:
+        for row in rows:
+            row.setdefault("recent_change_display", "")
+            row.setdefault("review_progress", "")
+            row.setdefault("recent_change_detail", "")
+        return
+    for row in rows:
+        glyph, label, detail = review_progress(row)
+        row["recent_change_display"] = glyph
+        row["review_progress"] = label or row.get("review_progress") or ""
+        row["recent_change_detail"] = detail
 
 
 _LOT_DISPLAY_FROM_BASE = {
@@ -374,12 +535,18 @@ _LOT_PROGRESS_COLUMNS = (
     "seller_report_updated_at",
 )
 
-_LOT_PROGRESS_HELPER_KEYS = frozenset(_LOT_PROGRESS_COLUMNS) - {
-    "title",
-    "identity_status",
-    "media_type",
-    "condition_media",
-}
+# Drop only bulk-lot SQL helpers from the grid payload. Keep account manual_* /
+# effective_* / collector_updated_at so Status glyphs and the editor stay honest.
+_LOT_PROGRESS_HELPER_KEYS = frozenset(
+    {
+        "manual_lot_piece_count",
+        "lot_piece_count",
+        "seller_report_text",
+        "bulk_lot",
+        "effective_bulk_lot",
+        "manual_bulk_lot",
+    }
+)
 
 
 def _normalize_lot_progress(value: str) -> str:
@@ -878,6 +1045,12 @@ def load_review_listings(
             for row in connection.execute(data_sql, params).mappings()
         ]
 
+    rows = _overlay_account_collector(
+        engine,
+        account_id=account_id,
+        rows=rows,
+    )
+
     if progress_filter:
         matched: list[dict[str, Any]] = []
         for row in rows:
@@ -891,6 +1064,8 @@ def load_review_listings(
         for row in rows:
             row["review_progress"] = _row_lot_progress_label(row)
 
+    _attach_review_progress(rows)
+
     for row in rows:
         row["artist"] = _display_artist_for_row(
             title=row.get("title"),
@@ -899,15 +1074,8 @@ def load_review_listings(
         )
         row["media_type"] = _display_media_for_row(row)
         row["is_lot"] = _row_is_lot(row)
-        # Drop helper columns from the grid payload.
-        for key in (
-            "effective_media_type",
-            "manual_media_type",
-            "effective_bulk_lot",
-            "bulk_lot",
-            "manual_bulk_lot",
-            *_LOT_PROGRESS_HELPER_KEYS,
-        ):
+        # Drop lot helper columns from the grid payload; keep account manual_*.
+        for key in _LOT_PROGRESS_HELPER_KEYS:
             row.pop(key, None)
 
     return {"rows": rows, "total": total, "limit": limit, "offset": offset}
@@ -1352,6 +1520,11 @@ def load_review_listing(
     if row is None:
         return None
     payload = {key: _jsonable(value) for key, value in dict(row).items()}
+    payload = _overlay_account_collector(
+        engine,
+        account_id=account_id,
+        rows=[payload],
+    )[0]
     tracked_names = enabled_tracked_artist_names(engine, account_id=account_id) or ()
     artist_raw = payload.get("effective_artist") or payload.get("artist")
     payload["artist"] = _display_artist_for_row(
@@ -1359,6 +1532,7 @@ def load_review_listing(
         artist=artist_raw,
         tracked_names=tuple(tracked_names),
     )
+    _attach_review_progress([payload])
     return payload
 
 
@@ -1449,27 +1623,30 @@ def save_collector_overrides(
             },
         )
 
-        if allowed:
-            assignments = ", ".join(
+        if allowed or "updated_at" in columns:
+            assignments = [
                 f"{_quote_ident(column)} = :{column}" for column in allowed
-            )
-            connection.execute(
-                text(
-                    f"""
-                    UPDATE warehouse.auction_collector
-                    SET {assignments}
-                    WHERE account_id = CAST(:account_id AS uuid)
-                      AND marketplace = CAST(:marketplace AS character varying)
-                      AND listing_id = CAST(:listing_id AS character varying)
-                    """
-                ),
-                {
-                    "account_id": account_id,
-                    "marketplace": marketplace,
-                    "listing_id": listing_id,
-                    **allowed,
-                },
-            )
+            ]
+            if "updated_at" in columns:
+                assignments.append("updated_at = now()")
+            if assignments:
+                connection.execute(
+                    text(
+                        f"""
+                        UPDATE warehouse.auction_collector
+                        SET {", ".join(assignments)}
+                        WHERE account_id = CAST(:account_id AS uuid)
+                          AND marketplace = CAST(:marketplace AS character varying)
+                          AND listing_id = CAST(:listing_id AS character varying)
+                        """
+                    ),
+                    {
+                        "account_id": account_id,
+                        "marketplace": marketplace,
+                        "listing_id": listing_id,
+                        **allowed,
+                    },
+                )
 
     detail = load_review_listing(
         engine,
