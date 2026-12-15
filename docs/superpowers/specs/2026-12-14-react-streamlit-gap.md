@@ -18,7 +18,7 @@ All **20** Streamlit nav items have React routes. React is still a thin shell fo
 | Check listing completeness | Evaluate metrics + Missing/Shortfalls/Unverified/Damage/record tabs + deep links into Completeness Reference (`?pressing_id=`) and Completeness History landed. |
 | Sales by pressing | Artist alias collapse + tracked-only picker + history/distribution/activity/summary/sales tabs + marketplace/seller comparable filters landed. |
 | Refresh history & exports | Intake charts + job history + additions CSV + job JSON logs + admin warehouse report (presets + column picker + format chrome) landed. |
-| Pressing library / Guided / Normalize / Record maintenance | Edit pressing contents preview/apply, Record restore, Scoring activate/deactivate, Media profile preview/apply, Normalize worksheet apply, and Guided cohort progress + worksheet download/preview/apply landed (system-admin). Interactive stages 3–5 / 8–11 still Streamlit-only. |
+| Pressing library / Guided / Normalize / Record maintenance | Edit pressing contents preview/apply, Record restore, Scoring activate/deactivate, Media profile preview/apply, Normalize worksheet apply, and Guided cohort progress + audit + worksheet download/preview/apply + stage deep-links landed (system-admin). Interactive evidence / observation / comparable editors still Streamlit-only. |
 
 ## Known data holes (not React regressions)
 
@@ -30,7 +30,7 @@ All **20** Streamlit nav items have React routes. React is still a thin shell fo
 
 ## Medium / low
 
-Artists metrics + refresh-from-here ✅; Data quality filters ✅; Completeness history ✅; Home workflow strip ✅; Scoring/Media/Record/Normalize/Guided-cohort admin writes + Guided stage progress ✅. Remaining: full Insights curator workbench, interactive Guided stages 3–5 / 8–11.
+Artists metrics + refresh-from-here ✅; Data quality filters ✅; Completeness history ✅; Home workflow strip ✅; Scoring/Media/Record/Normalize/Guided-cohort admin writes + Guided progress/audit/deep-links ✅. Remaining: full Insights curator workbench, Guided evidence/observation/comparable editors.
 
 ## Nav icons
 

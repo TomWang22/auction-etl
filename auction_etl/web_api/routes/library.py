@@ -12,6 +12,7 @@ from auction_etl.auth.context import AccountContext
 from auction_etl.services.cohort_curation_wizard import (
     cohort_progress,
     export_cohort_workbook,
+    list_cohort_audit,
     list_cohorts,
 )
 from auction_etl.services.completeness_history import (
@@ -522,6 +523,45 @@ def cohort_progress_view(
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return jsonable(progress)
+
+
+@router.get("/cohorts/{pressing_id}/audit")
+def cohort_audit_view(
+    pressing_id: int,
+    limit: int = Query(default=200, ge=1, le=2000),
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Reference + normalization audit events for one pressing cohort."""
+    try:
+        audit = list_cohort_audit(get_engine(), pressing_id, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    def _slim(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        slim: list[dict[str, Any]] = []
+        for row in events[:limit]:
+            slim.append(
+                {
+                    "id": row.get("id"),
+                    "entity_type": row.get("entity_type"),
+                    "action": row.get("action"),
+                    "actor": row.get("actor"),
+                    "reason": row.get("reason"),
+                    "batch_id": row.get("batch_id"),
+                    "created_at": row.get("created_at"),
+                }
+            )
+        return slim
+
+    reference_events = _slim(list(audit.get("reference_events") or []))
+    normalization_events = _slim(list(audit.get("normalization_events") or []))
+    return {
+        "reference_events": [jsonable(row) for row in reference_events],
+        "normalization_events": [jsonable(row) for row in normalization_events],
+        "total": len(reference_events) + len(normalization_events),
+    }
 
 
 @router.get("/cohorts/{pressing_id}/workbook.csv")

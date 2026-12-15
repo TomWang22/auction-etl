@@ -1,11 +1,27 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
+import { Link } from 'react-router-dom'
 import type { ColDef } from 'ag-grid-community'
 import DataGrid from '../components/DataGrid'
 import { downloadUrl, fetchJson, qs } from '../lib/api'
 import type { Row } from '../lib/api'
 import { useAuthUser, userLabel } from '../lib/auth'
 import { extractRows, formatCell } from '../lib/rows'
+
+const auditColumns: ColDef[] = [
+  { field: 'created_at', headerName: 'When', width: 180, valueFormatter: (p) => formatCell(p.value) },
+  { field: 'entity_type', headerName: 'Entity', width: 200 },
+  { field: 'action', headerName: 'Action', width: 120 },
+  { field: 'actor', headerName: 'Actor', width: 140 },
+  {
+    field: 'reason',
+    headerName: 'Reason',
+    flex: 1,
+    minWidth: 200,
+    tooltipValueGetter: (p) => formatCell(p.value),
+  },
+  { field: 'batch_id', headerName: 'Batch', width: 220 },
+]
 
 const WORK_TYPES = ['CONDITION', 'ANALYSIS_FACTOR'] as const
 
@@ -37,6 +53,7 @@ export default function GuidedWorkflowPage() {
   const [total, setTotal] = useState(0)
   const [selected, setSelected] = useState<Row | null>(null)
   const [progress, setProgress] = useState<Row | null>(null)
+  const [auditRows, setAuditRows] = useState<Row[]>([])
   const [error, setError] = useState<string | null>(null)
   const [status, setStatus] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -71,16 +88,33 @@ export default function GuidedWorkflowPage() {
   useEffect(() => {
     if (!pressingId) {
       setProgress(null)
+      setAuditRows([])
       return
     }
     let cancelled = false
-    fetchJson<Row>(`/api/library/cohorts/${pressingId}/progress`)
-      .then((payload) => {
-        if (!cancelled) setProgress(payload)
+    Promise.all([
+      fetchJson<Row>(`/api/library/cohorts/${pressingId}/progress`),
+      fetchJson<Row>(`/api/library/cohorts/${pressingId}/audit${qs({ limit: 200 })}`),
+    ])
+      .then(([progressPayload, auditPayload]) => {
+        if (cancelled) return
+        setProgress(progressPayload)
+        const reference = Array.isArray(auditPayload.reference_events)
+          ? (auditPayload.reference_events as Row[])
+          : []
+        const normalization = Array.isArray(auditPayload.normalization_events)
+          ? (auditPayload.normalization_events as Row[])
+          : []
+        setAuditRows(
+          [...reference, ...normalization].sort((a, b) =>
+            String(b.created_at || '').localeCompare(String(a.created_at || '')),
+          ),
+        )
       })
       .catch((e: Error) => {
         if (!cancelled) {
           setProgress(null)
+          setAuditRows([])
           setError(e.message)
         }
       })
@@ -289,6 +323,27 @@ export default function GuidedWorkflowPage() {
             />
           )}
 
+          <div className="toolbar" style={{ flexWrap: 'wrap', gap: '0.55rem' }}>
+            <Link className="btn" to={`/pressing-contents?pressing_id=${pressingId}`}>
+              Completeness reference
+            </Link>
+            <Link className="btn" to="/normalize">
+              Normalize queue
+            </Link>
+            <Link className="btn" to="/scoring-rules">
+              Scoring rules
+            </Link>
+            <Link className="btn" to="/record-maintenance">
+              Record maintenance
+            </Link>
+            <Link className="btn" to="/sales-by-pressing">
+              Sales by pressing
+            </Link>
+            <span className="muted small">
+              Evidence, listing observations, and comparable review editors stay on Streamlit.
+            </span>
+          </div>
+
           <h3>Cohort worksheet</h3>
           <p className="muted small">
             Download the cohort-scoped CSV, set apply=TRUE only on approved rows, then preview and
@@ -388,6 +443,13 @@ export default function GuidedWorkflowPage() {
               </div>
             </>
           )}
+
+          <h3>Cohort audit</h3>
+          <p className="muted small">
+            Recent reference and normalization audit events tied to this pressing and its assigned
+            listings.
+          </p>
+          <DataGrid rows={auditRows} columns={auditColumns} height={240} />
         </section>
       )}
     </div>
