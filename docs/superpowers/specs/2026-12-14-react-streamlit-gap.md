@@ -6,10 +6,10 @@ All **20** Streamlit nav items have React routes. React is still a thin shell fo
 
 | Page | Missing in React |
 |---|---|
-| **Refresh marketplace sales** | Progress bars, marketplace cards, status banners, and “What came in” (week metrics / stacked marketplace-by-day chart with hover breakdown / platform breakdown / window pills / additions table) landed. Still missing: advanced run log download. |
-| **Review marketplace sales** | Find-listings sidebar, media chips with live counts, lot-format chips, lot media-mix note, identity pile cards, bottom Discogs + completeness editor landed. Lot Media column now shows lot-aware labels (LP lot / Bulk lot / Print lot). Still missing: export, richer History/Insights UIs, Streamlit title-based lot media rewrite for blank rows, lot-progress piles. |
+| **Refresh marketplace sales** | Progress bars, marketplace cards, status banners, “What came in”, hover stacked charts, additions CSV export, and per-job JSON run-log download landed. Still missing: Streamlit’s advanced formatted CSV column picker. |
+| **Review marketplace sales** | Filters, media/lot chips, lot media-mix note, Discogs editor, Insights charts, and filtered CSV export landed. Still missing: Streamlit title-based lot media rewrite for blank rows, lot-progress piles, admin Insights editor. |
 | **Match new listings** | Preview/apply + Discogs seed search + pressing picker landed (Streamlit `auction_intake` contract). Still missing: Completeness Alerts / Cohort / Audit tabs. |
-| **My collection** | Spend/shelf charts with hover landed. Still missing: Import Buyee/eBay/Record City, pending confirm, shelf edit/Discogs. |
+| **My collection** | Spend/shelf charts with hover + Acquisition paste-import into durable pending queue (dismiss/clear) landed. Still missing: headed Buyee/eBay sync, unmatched shelf landing + Discogs confirm (Streamlit Bring-in). |
 
 ## High
 
@@ -17,7 +17,7 @@ All **20** Streamlit nav items have React routes. React is still a thin shell fo
 |---|---|
 | Check listing completeness | Evaluate metrics + Missing/Shortfalls/Unverified/Damage/record tabs landed. Deep links into Completeness Reference still Streamlit-only. |
 | Sales by pressing | Artist alias collapse + tracked-only picker landed. Still missing: comparable filters, distribution/seller tabs |
-| Refresh history & exports | Intake charts + job history landed. Still missing: browse & export CSV tooling |
+| Refresh history & exports | Intake charts + job history + additions CSV + job JSON logs landed. Still missing: Streamlit advanced formatted CSV column picker |
 | Pressing library / Guided / Normalize / Record maintenance | Write/admin workbenches (browse-only today) |
 
 ## Known data holes (not React regressions)

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import csv
+import io
+import json
 from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import Response
 
 from auction_etl.auth.context import AccountContext
 from auction_etl.reporting.ingestion_activity import (
@@ -190,6 +194,71 @@ def activity(
             "that was already here."
         ),
     }
+
+
+@router.get("/activity.csv")
+def activity_csv(
+    window: str = Query(default=WINDOW_THIS_RUN),
+    account: AccountContext = Depends(require_account),
+) -> Response:
+    """Download catalog additions for the selected intake window as CSV."""
+    payload = activity(window=window, account=account)
+    rows = list(payload.get("rows") or [])
+    buffer = io.StringIO()
+    writer = csv.DictWriter(
+        buffer,
+        fieldnames=["marketplace", "listing_id", "title", "catalog_number", "added"],
+        extrasaction="ignore",
+        lineterminator="\n",
+    )
+    writer.writeheader()
+    for row in rows:
+        if isinstance(row, dict):
+            writer.writerow(row)
+    filename = f"refresh-additions-{window.replace(' ', '-').lower()}.csv"
+    return Response(
+        content=buffer.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/jobs/{job_id}.json")
+def job_log(
+    job_id: str,
+    account: AccountContext = Depends(require_account),
+) -> Response:
+    """Download one refresh job payload (run log / status dump)."""
+    try:
+        rows = list_refresh_jobs(
+            get_engine(),
+            account_id=account.account_id,
+            limit=200,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    match = next((row for row in rows if str(row.get("id") or "") == job_id), None)
+    if match is None:
+        # Fall back to latest with events when list row is thin.
+        try:
+            latest = get_latest_refresh_job(
+                get_engine(),
+                account_id=account.account_id,
+                include_events=True,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        if latest is None or str(latest.get("id") or "") != job_id:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        match = latest
+    body = json.dumps(jsonable(match), indent=2, ensure_ascii=False) + "\n"
+    return Response(
+        content=body,
+        media_type="application/json; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="refresh-job-{job_id}.json"'
+        },
+    )
 
 
 @router.post("/jobs")

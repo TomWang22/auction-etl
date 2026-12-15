@@ -6,7 +6,7 @@ import type { BarDatum } from '../components/BarChart'
 import DataGrid from '../components/DataGrid'
 import StackedBarChart from '../components/StackedBarChart'
 import { colorForSeries } from '../components/StackedBarChart'
-import { fetchJson } from '../lib/api'
+import { downloadUrl, fetchJson } from '../lib/api'
 import type { Row } from '../lib/api'
 import { extractRows, formatCell } from '../lib/rows'
 
@@ -70,6 +70,25 @@ export default function RefreshHistoryPage() {
   const [windowName, setWindowName] = useState('Last 14 days')
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+  const [exportNote, setExportNote] = useState<string | null>(null)
+  const [exporting, setExporting] = useState(false)
+
+  async function exportAdditions() {
+    setExporting(true)
+    setExportNote(null)
+    try {
+      await downloadUrl(
+        `/api/refresh/activity.csv?window=${encodeURIComponent(windowName)}`,
+        `refresh-additions-${windowName.replace(/\s+/g, '-').toLowerCase()}.csv`,
+        'text/csv',
+      )
+      setExportNote(`Downloaded additions for ${windowName}`)
+    } catch (e) {
+      setExportNote(e instanceof Error ? e.message : 'Export failed')
+    } finally {
+      setExporting(false)
+    }
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -181,6 +200,17 @@ export default function RefreshHistoryPage() {
             height={220}
           />
         </div>
+        <div className="toolbar">
+          <button
+            type="button"
+            className="btn"
+            disabled={exporting || loading || !(activity?.rows || []).length}
+            onClick={() => void exportAdditions()}
+          >
+            {exporting ? 'Exporting…' : 'Export additions CSV'}
+          </button>
+          {exportNote && <span className="muted small">{exportNote}</span>}
+        </div>
         <p className="muted small">
           {activity?.caption || 'Pick a window to inspect recent catalog rows.'}
         </p>
@@ -190,9 +220,40 @@ export default function RefreshHistoryPage() {
       <section className="refresh-status">
         <div className="refresh-status-head">
           <h2>Previous refresh jobs</h2>
-          <p className="muted small">{rows.length} jobs</p>
+          <p className="muted small">{rows.length} jobs · download JSON for a run log dump</p>
         </div>
-        <DataGrid rows={rows} columns={jobColumns} height={420} />
+        <DataGrid
+          rows={rows}
+          columns={[
+            ...jobColumns,
+            {
+              field: 'id',
+              headerName: '',
+              width: 120,
+              colId: 'download',
+              cellRenderer: (p: { value?: unknown }) => {
+                const id = String(p.value || '')
+                if (!id) return null
+                return (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() =>
+                      void downloadUrl(
+                        `/api/refresh/jobs/${encodeURIComponent(id)}.json`,
+                        `refresh-job-${id}.json`,
+                        'application/json',
+                      ).catch((e: Error) => setExportNote(e.message))
+                    }
+                  >
+                    Log
+                  </button>
+                )
+              },
+            },
+          ]}
+          height={420}
+        />
       </section>
     </div>
   )

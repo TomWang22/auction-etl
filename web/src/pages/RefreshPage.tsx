@@ -6,7 +6,7 @@ import type { BarDatum } from '../components/BarChart'
 import DataGrid from '../components/DataGrid'
 import StackedBarChart from '../components/StackedBarChart'
 import { colorForSeries } from '../components/StackedBarChart'
-import { fetchJson } from '../lib/api'
+import { downloadUrl, fetchJson } from '../lib/api'
 import type { Row } from '../lib/api'
 import { extractRows, formatCell } from '../lib/rows'
 
@@ -476,20 +476,39 @@ export default function RefreshPage() {
     {
       field: 'id',
       headerName: '',
-      width: 110,
-      colId: 'cancel',
+      width: 180,
+      colId: 'actions',
       cellRenderer: (p: ICellRendererParams<Row>) => {
+        const id = String(p.value || '')
+        if (!id) return null
         const state = String(p.data?.state || '')
-        if (!['queued', 'running'].includes(state)) return null
+        const canCancel = ['queued', 'running'].includes(state)
         return (
-          <button
-            className="btn"
-            type="button"
-            disabled={busy}
-            onClick={() => p.value && void cancelJob(String(p.value))}
-          >
-            Cancel
-          </button>
+          <span style={{ display: 'inline-flex', gap: 4 }}>
+            <button
+              className="btn"
+              type="button"
+              onClick={() =>
+                void downloadUrl(
+                  `/api/refresh/jobs/${encodeURIComponent(id)}.json`,
+                  `refresh-job-${id}.json`,
+                  'application/json',
+                ).catch((e: Error) => setStatus(e.message))
+              }
+            >
+              Log
+            </button>
+            {canCancel ? (
+              <button
+                className="btn"
+                type="button"
+                disabled={busy}
+                onClick={() => void cancelJob(id)}
+              >
+                Cancel
+              </button>
+            ) : null}
+          </span>
         )
       },
     },
@@ -646,6 +665,22 @@ export default function RefreshPage() {
               {name}
             </button>
           ))}
+        </div>
+        <div className="toolbar">
+          <button
+            type="button"
+            className="btn"
+            disabled={!activityRows.length}
+            onClick={() =>
+              void downloadUrl(
+                `/api/refresh/activity.csv?window=${encodeURIComponent(activityWindow)}`,
+                `refresh-additions-${activityWindow.replace(/\s+/g, '-').toLowerCase()}.csv`,
+                'text/csv',
+              ).catch((e: Error) => setStatus(e.message))
+            }
+          >
+            Export additions CSV
+          </button>
         </div>
         <p className="muted small">
           {activity?.caption || 'Pick a window to inspect recent catalog rows.'}

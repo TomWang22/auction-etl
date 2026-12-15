@@ -46,4 +46,33 @@ export function qs(
   return s ? `?${s}` : ''
 }
 
+export async function downloadUrl(
+  url: string,
+  filename: string,
+  accept = '*/*',
+): Promise<void> {
+  const res = await fetch(url, {
+    credentials: 'include',
+    headers: { Accept: accept },
+  })
+  if (!res.ok) {
+    if (res.status === 401) window.dispatchEvent(new Event(UNAUTHORIZED_EVENT))
+    let detail = res.statusText
+    try {
+      const body = await res.json()
+      detail = typeof body?.detail === 'string' ? body.detail : detail
+    } catch {
+      /* non-JSON */
+    }
+    throw new ApiError(res.status, detail || `HTTP ${res.status}`)
+  }
+  const blob = await res.blob()
+  const objectUrl = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = objectUrl
+  anchor.download = filename
+  anchor.click()
+  URL.revokeObjectURL(objectUrl)
+}
+
 export type Row = Record<string, unknown>
