@@ -30,7 +30,22 @@ const snapshotColumns: ColDef[] = [
   { field: 'marketplace', headerName: 'Marketplace', width: 120 },
   { field: 'listing_id', headerName: 'Listing', width: 140 },
   { field: 'pressing_id', headerName: 'Pressing', width: 100 },
-  { field: 'completeness_status', headerName: 'Status', width: 130 },
+  { field: 'status', headerName: 'Status', width: 130 },
+  {
+    field: 'required_unit_count',
+    headerName: 'Required units',
+    width: 120,
+  },
+  {
+    field: 'verified_present_unit_count',
+    headerName: 'Verified units',
+    width: 120,
+  },
+  {
+    field: 'missing_required_unit_count',
+    headerName: 'Missing units',
+    width: 120,
+  },
   { field: 'id', headerName: 'Snapshot', width: 100 },
 ]
 
@@ -96,6 +111,21 @@ export default function CompletenessHistoryPage() {
     [stats],
   )
 
+  const latest = snapshots[0] || null
+  const latestDetails = useMemo(() => {
+    if (!latest) return null
+    return {
+      pressing_id: latest.pressing_id,
+      media_type: latest.media_type,
+      blocking_reasons: latest.blocking_reasons,
+      missing_components: latest.missing_components,
+      trigger_event: latest.trigger_event,
+      actor: latest.actor,
+      reason: latest.reason,
+      created_at: latest.created_at,
+    }
+  }, [latest])
+
   return (
     <div className="page">
       <header className="page-head">
@@ -125,6 +155,50 @@ export default function CompletenessHistoryPage() {
         height={280}
         onRowClick={(row) => setSelected(row)}
       />
+
+      {selected && (
+        <section className="refresh-status">
+          <div className="refresh-status-head">
+            <h2>Current derived completeness</h2>
+            <p className="muted small">
+              Latest snapshot for {String(selected.marketplace)} / {String(selected.listing_id)}
+            </p>
+          </div>
+          {loadingSnapshots && <p className="muted small">Loading…</p>}
+          {!loadingSnapshots && !latest && (
+            <p className="muted small">No derived completeness snapshot exists for this listing.</p>
+          )}
+          {latest && (
+            <>
+              <div className="stat-row">
+                <div className="stat-chip">
+                  <span className="muted small">Status</span>
+                  <strong>{formatCell(latest.status)}</strong>
+                </div>
+                <div className="stat-chip">
+                  <span className="muted small">Required components</span>
+                  <strong>{formatCell(latest.required_component_count)}</strong>
+                </div>
+                <div className="stat-chip">
+                  <span className="muted small">Required units</span>
+                  <strong>{formatCell(latest.required_unit_count)}</strong>
+                </div>
+                <div className="stat-chip">
+                  <span className="muted small">Verified units</span>
+                  <strong>{formatCell(latest.verified_present_unit_count)}</strong>
+                </div>
+                <div className="stat-chip">
+                  <span className="muted small">Missing units</span>
+                  <strong>{formatCell(latest.missing_required_unit_count)}</strong>
+                </div>
+              </div>
+              {latestDetails && (
+                <pre className="eval-json">{JSON.stringify(latestDetails, null, 2)}</pre>
+              )}
+            </>
+          )}
+        </section>
+      )}
 
       <h2>
         Snapshots
