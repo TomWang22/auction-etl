@@ -193,11 +193,13 @@ export default function SalesByPressingPage() {
     }
   }, [selected])
 
-  // API already collapses EN/JP aliases; keep order stable and prefer tracked labels.
+  // With Tracked artists only, show just the canonical tracked labels (no alias soup).
   const artistOptions = useMemo(() => {
+    const source =
+      trackedOnly && trackedArtists.length > 0 ? trackedArtists : [...trackedArtists, ...artists]
     const names: string[] = []
     const seen = new Set<string>()
-    for (const name of [...trackedArtists, ...artists]) {
+    for (const name of source) {
       const label = name.trim()
       if (!label) continue
       const key = label.toLowerCase()
@@ -206,7 +208,7 @@ export default function SalesByPressingPage() {
       names.push(label)
     }
     return names.sort((a, b) => a.localeCompare(b))
-  }, [artists, trackedArtists])
+  }, [artists, trackedArtists, trackedOnly])
 
   const catalogOptions = useMemo(
     () =>
