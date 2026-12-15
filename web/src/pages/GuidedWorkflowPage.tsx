@@ -23,6 +23,18 @@ const auditColumns: ColDef[] = [
   { field: 'batch_id', headerName: 'Batch', width: 220 },
 ]
 
+const observationColumns: ColDef[] = [
+  { field: 'marketplace', headerName: 'Marketplace', width: 120 },
+  { field: 'listing_id', headerName: 'Listing', width: 130 },
+  { field: 'title', headerName: 'Title', width: 200, tooltipValueGetter: (p) => formatCell(p.value) },
+  { field: 'component_code', headerName: 'Component', width: 130 },
+  { field: 'observation_state', headerName: 'State', width: 110 },
+  { field: 'observed_quantity', headerName: 'Qty', width: 80 },
+  { field: 'evidence_source', headerName: 'Evidence', width: 140 },
+  { field: 'confidence', headerName: 'Confidence', width: 110 },
+  { field: 'notes', headerName: 'Notes', width: 200, tooltipValueGetter: (p) => formatCell(p.value) },
+]
+
 const WORK_TYPES = ['CONDITION', 'ANALYSIS_FACTOR'] as const
 
 const columns: ColDef[] = [
@@ -54,6 +66,18 @@ export default function GuidedWorkflowPage() {
   const [selected, setSelected] = useState<Row | null>(null)
   const [progress, setProgress] = useState<Row | null>(null)
   const [auditRows, setAuditRows] = useState<Row[]>([])
+  const [observationRows, setObservationRows] = useState<Row[]>([])
+  const [observationListings, setObservationListings] = useState<Row[]>([])
+  const [componentCodes, setComponentCodes] = useState<string[]>([])
+  const [observationStates, setObservationStates] = useState<string[]>(['PRESENT', 'ABSENT', 'UNKNOWN'])
+  const [selectedObservation, setSelectedObservation] = useState<Row | null>(null)
+  const [obsMarketplace, setObsMarketplace] = useState('')
+  const [obsListingId, setObsListingId] = useState('')
+  const [obsComponent, setObsComponent] = useState('')
+  const [obsState, setObsState] = useState('PRESENT')
+  const [obsQty, setObsQty] = useState('1')
+  const [obsReason, setObsReason] = useState('')
+  const [obsConfirm, setObsConfirm] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [status, setStatus] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -85,36 +109,54 @@ export default function GuidedWorkflowPage() {
 
   const pressingId = Number(selected?.pressing_id || 0)
 
+  async function reloadCohortDetail(id: number) {
+    const [progressPayload, auditPayload, obsPayload] = await Promise.all([
+      fetchJson<Row>(`/api/library/cohorts/${id}/progress`),
+      fetchJson<Row>(`/api/library/cohorts/${id}/audit${qs({ limit: 200 })}`),
+      fetchJson<Row>(`/api/library/cohorts/${id}/observations`),
+    ])
+    setProgress(progressPayload)
+    const reference = Array.isArray(auditPayload.reference_events)
+      ? (auditPayload.reference_events as Row[])
+      : []
+    const normalization = Array.isArray(auditPayload.normalization_events)
+      ? (auditPayload.normalization_events as Row[])
+      : []
+    setAuditRows(
+      [...reference, ...normalization].sort((a, b) =>
+        String(b.created_at || '').localeCompare(String(a.created_at || '')),
+      ),
+    )
+    setObservationRows(Array.isArray(obsPayload.rows) ? (obsPayload.rows as Row[]) : [])
+    setObservationListings(
+      Array.isArray(obsPayload.listings) ? (obsPayload.listings as Row[]) : [],
+    )
+    setComponentCodes(
+      Array.isArray(obsPayload.component_codes)
+        ? (obsPayload.component_codes as string[]).filter(Boolean)
+        : [],
+    )
+    if (Array.isArray(obsPayload.observation_states) && obsPayload.observation_states.length) {
+      setObservationStates(obsPayload.observation_states as string[])
+    }
+  }
+
   useEffect(() => {
     if (!pressingId) {
       setProgress(null)
       setAuditRows([])
+      setObservationRows([])
+      setObservationListings([])
+      setSelectedObservation(null)
       return
     }
     let cancelled = false
-    Promise.all([
-      fetchJson<Row>(`/api/library/cohorts/${pressingId}/progress`),
-      fetchJson<Row>(`/api/library/cohorts/${pressingId}/audit${qs({ limit: 200 })}`),
-    ])
-      .then(([progressPayload, auditPayload]) => {
-        if (cancelled) return
-        setProgress(progressPayload)
-        const reference = Array.isArray(auditPayload.reference_events)
-          ? (auditPayload.reference_events as Row[])
-          : []
-        const normalization = Array.isArray(auditPayload.normalization_events)
-          ? (auditPayload.normalization_events as Row[])
-          : []
-        setAuditRows(
-          [...reference, ...normalization].sort((a, b) =>
-            String(b.created_at || '').localeCompare(String(a.created_at || '')),
-          ),
-        )
-      })
+    reloadCohortDetail(pressingId)
       .catch((e: Error) => {
         if (!cancelled) {
           setProgress(null)
           setAuditRows([])
+          setObservationRows([])
           setError(e.message)
         }
       })
@@ -212,8 +254,71 @@ export default function GuidedWorkflowPage() {
       setFilename('')
       setReason('')
       setConfirm(false)
+      await reloadCohortDetail(pressingId)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Apply failed')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function applyObservation(action: 'UPSERT' | 'DELETE') {
+    if (!pressingId || !obsReason.trim() || !obsConfirm) return
+    const marketplace =
+      action === 'DELETE'
+        ? String(selectedObservation?.marketplace || '')
+        : obsMarketplace.trim()
+    const listingId =
+      action === 'DELETE'
+        ? String(selectedObservation?.listing_id || '')
+        : obsListingId.trim()
+    const componentCode =
+      action === 'DELETE'
+        ? String(selectedObservation?.component_code || '')
+        : obsComponent.trim()
+    if (!marketplace || !listingId || !componentCode) return
+    setBusy(true)
+    setError(null)
+    setStatus(null)
+    try {
+      const row: Row = {
+        action,
+        marketplace,
+        listing_id: listingId,
+        component_code: componentCode,
+        variant_key:
+          action === 'DELETE'
+            ? String(selectedObservation?.variant_key || '')
+            : '',
+      }
+      if (action === 'UPSERT') {
+        row.observation_state = obsState
+        const qty = Number(obsQty)
+        if (Number.isFinite(qty)) row.observed_quantity = qty
+      }
+      const result = await fetchJson<Row>(
+        `/api/library/cohorts/${pressingId}/observations/apply`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            rows: [row],
+            actor: userLabel(user) || 'react-ui',
+            reason: obsReason.trim(),
+            confirm: true,
+          }),
+        },
+      )
+      setStatus(
+        `Observation changes saved: ${Number(result.upserted || 0)} upserted, ${Number(
+          result.deleted || 0,
+        )} deleted.`,
+      )
+      setSelectedObservation(null)
+      setObsConfirm(false)
+      setObsReason('')
+      await reloadCohortDetail(pressingId)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Observation apply failed')
     } finally {
       setBusy(false)
     }
@@ -232,7 +337,7 @@ export default function GuidedWorkflowPage() {
           work. Select a cohort for stage progress and worksheet export.
           {isAdmin
             ? ' System admins can preview/apply CONDITION or ANALYSIS_FACTOR batches.'
-            : ' Write-back stays admin-only. Full interactive stages 3–5 / 8–11 remain on Streamlit.'}
+            : ' Write-back stays admin-only. Evidence attachments and comparable review stay on Streamlit.'}
         </p>
       </header>
 
@@ -340,9 +445,120 @@ export default function GuidedWorkflowPage() {
               Sales by pressing
             </Link>
             <span className="muted small">
-              Evidence, listing observations, and comparable review editors stay on Streamlit.
+              Evidence attachments and comparable review editors stay on Streamlit.
             </span>
           </div>
+
+          <h3>Listing observations</h3>
+          <p className="muted small">
+            Listing-only component observations for this cohort (stage 5). They do not modify the
+            shared pressing reference.
+          </p>
+          <DataGrid
+            rows={observationRows}
+            columns={observationColumns}
+            height={220}
+            onRowClick={(row) => {
+              setSelectedObservation(row)
+              setObsMarketplace(String(row.marketplace || ''))
+              setObsListingId(String(row.listing_id || ''))
+              setObsComponent(String(row.component_code || ''))
+              setObsState(String(row.observation_state || 'PRESENT'))
+              setObsQty(String(row.observed_quantity ?? 1))
+            }}
+          />
+          {isAdmin && (
+            <div className="toolbar" style={{ flexWrap: 'wrap', gap: '0.55rem' }}>
+              <label className="field">
+                <span>Listing</span>
+                <select
+                  value={`${obsMarketplace}::${obsListingId}`}
+                  onChange={(e) => {
+                    const [marketplace, listingId] = e.target.value.split('::')
+                    setObsMarketplace(marketplace || '')
+                    setObsListingId(listingId || '')
+                  }}
+                >
+                  <option value="::">Select listing…</option>
+                  {observationListings.map((listing) => {
+                    const marketplace = String(listing.marketplace || '')
+                    const listingId = String(listing.listing_id || '')
+                    const key = `${marketplace}::${listingId}`
+                    return (
+                      <option key={key} value={key}>
+                        {marketplace}/{listingId}
+                        {listing.title ? ` — ${String(listing.title)}` : ''}
+                      </option>
+                    )
+                  })}
+                </select>
+              </label>
+              <label className="field">
+                <span>Component</span>
+                <select value={obsComponent} onChange={(e) => setObsComponent(e.target.value)}>
+                  <option value="">Select…</option>
+                  {componentCodes.map((code) => (
+                    <option key={code} value={code}>
+                      {code}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <span>State</span>
+                <select value={obsState} onChange={(e) => setObsState(e.target.value)}>
+                  {observationStates.map((state) => (
+                    <option key={state} value={state}>
+                      {state}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <span>Qty</span>
+                <input value={obsQty} onChange={(e) => setObsQty(e.target.value)} />
+              </label>
+              <label className="field">
+                <span>Reason</span>
+                <input
+                  value={obsReason}
+                  onChange={(e) => setObsReason(e.target.value)}
+                  placeholder="Reason for observation change…"
+                />
+              </label>
+              <label className="check-inline">
+                <input
+                  type="checkbox"
+                  checked={obsConfirm}
+                  onChange={(e) => setObsConfirm(e.target.checked)}
+                />
+                Confirm observation write
+              </label>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={
+                  busy ||
+                  !obsConfirm ||
+                  !obsReason.trim() ||
+                  !obsMarketplace ||
+                  !obsListingId ||
+                  !obsComponent
+                }
+                onClick={() => void applyObservation('UPSERT')}
+              >
+                Upsert observation
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={busy || !obsConfirm || !obsReason.trim() || !selectedObservation}
+                onClick={() => void applyObservation('DELETE')}
+              >
+                Delete selected
+              </button>
+            </div>
+          )}
 
           <h3>Cohort worksheet</h3>
           <p className="muted small">

@@ -10,10 +10,14 @@ from pydantic import BaseModel, Field
 
 from auction_etl.auth.context import AccountContext
 from auction_etl.services.cohort_curation_wizard import (
+    OBSERVATION_STATES,
+    apply_observation_changes,
     cohort_progress,
     export_cohort_workbook,
     list_cohort_audit,
     list_cohorts,
+    load_cohort,
+    load_observation_rows,
 )
 from auction_etl.services.completeness_history import (
     list_assigned_listings as list_history_assignments,
@@ -130,6 +134,30 @@ class NormalizeWorkbookBody(BaseModel):
 
 
 class NormalizeWorkbookApplyBody(NormalizeWorkbookBody):
+    actor: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=4000)
+    confirm: bool = False
+
+
+class ObservationChangeBody(BaseModel):
+    action: str = Field(min_length=1, max_length=32)
+    marketplace: str = Field(min_length=1, max_length=64)
+    listing_id: str = Field(min_length=1, max_length=128)
+    component_code: str = Field(min_length=1, max_length=64)
+    variant_key: str = ""
+    variant_label: str | None = None
+    observation_state: str | None = None
+    observed_quantity: int | None = None
+    normalized_condition: str | None = None
+    source_condition_text: str | None = None
+    evidence_source: str | None = None
+    confidence: float | None = None
+    evidence_url: str | None = None
+    notes: str | None = None
+
+
+class ObservationApplyBody(BaseModel):
+    rows: list[ObservationChangeBody] = Field(min_length=1)
     actor: str = Field(min_length=1, max_length=200)
     reason: str = Field(min_length=1, max_length=4000)
     confirm: bool = False
@@ -562,6 +590,68 @@ def cohort_audit_view(
         "normalization_events": [jsonable(row) for row in normalization_events],
         "total": len(reference_events) + len(normalization_events),
     }
+
+
+@router.get("/cohorts/{pressing_id}/observations")
+def cohort_observations(
+    pressing_id: int,
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Listing component observations for one exact pressing cohort."""
+    try:
+        cohort = load_cohort(get_engine(), pressing_id)
+        rows = load_observation_rows(get_engine(), pressing_id)
+        components = list_component_types(get_engine())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    listings = [
+        {
+            "marketplace": row.get("marketplace"),
+            "listing_id": row.get("listing_id"),
+            "title": row.get("title"),
+        }
+        for row in cohort.get("listings") or []
+    ]
+    return {
+        "pressing_id": pressing_id,
+        "rows": [jsonable(row) for row in rows],
+        "listings": [jsonable(row) for row in listings],
+        "component_codes": [
+            str(row.get("code") or "")
+            for row in components
+            if row.get("code")
+        ],
+        "observation_states": list(OBSERVATION_STATES),
+        "total": len(rows),
+    }
+
+
+@router.post("/cohorts/{pressing_id}/observations/apply")
+def cohort_observations_apply(
+    pressing_id: int,
+    body: ObservationApplyBody,
+    account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Apply UPSERT/DELETE listing observations for one cohort (system-admin)."""
+    _require_system_admin(account)
+    if not body.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Confirm the observation changes before applying.",
+        )
+    try:
+        result = apply_observation_changes(
+            get_engine(),
+            pressing_id,
+            [row.model_dump() for row in body.rows],
+            actor=body.actor or account.display_name,
+            reason=body.reason,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return jsonable(result)
 
 
 @router.get("/cohorts/{pressing_id}/workbook.csv")
