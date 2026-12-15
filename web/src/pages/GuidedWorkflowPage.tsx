@@ -35,6 +35,24 @@ const observationColumns: ColDef[] = [
   { field: 'notes', headerName: 'Notes', width: 200, tooltipValueGetter: (p) => formatCell(p.value) },
 ]
 
+const attachmentColumns: ColDef[] = [
+  { field: 'id', headerName: 'ID', width: 80 },
+  { field: 'attachment_kind', headerName: 'Kind', width: 130 },
+  { field: 'uri', headerName: 'URI', width: 260, tooltipValueGetter: (p) => formatCell(p.value) },
+  { field: 'sha256', headerName: 'SHA-256', width: 180, tooltipValueGetter: (p) => formatCell(p.value) },
+  { field: 'source_key', headerName: 'Source', width: 140 },
+  { field: 'created_at', headerName: 'Created', width: 180, valueFormatter: (p) => formatCell(p.value) },
+  { field: 'notes', headerName: 'Notes', width: 180, tooltipValueGetter: (p) => formatCell(p.value) },
+]
+
+async function sha256Hex(file: File): Promise<string> {
+  const buffer = await file.arrayBuffer()
+  const digest = await crypto.subtle.digest('SHA-256', buffer)
+  return Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('')
+}
+
 const WORK_TYPES = ['CONDITION', 'ANALYSIS_FACTOR'] as const
 
 const columns: ColDef[] = [
@@ -78,6 +96,15 @@ export default function GuidedWorkflowPage() {
   const [obsQty, setObsQty] = useState('1')
   const [obsReason, setObsReason] = useState('')
   const [obsConfirm, setObsConfirm] = useState(false)
+  const [attachmentRows, setAttachmentRows] = useState<Row[]>([])
+  const [attachmentKinds, setAttachmentKinds] = useState<string[]>(['URL'])
+  const [sourceKeys, setSourceKeys] = useState<string[]>([])
+  const [attKind, setAttKind] = useState('URL')
+  const [attUri, setAttUri] = useState('')
+  const [attSha, setAttSha] = useState('')
+  const [attSource, setAttSource] = useState('')
+  const [attReason, setAttReason] = useState('')
+  const [attConfirm, setAttConfirm] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [status, setStatus] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -110,10 +137,11 @@ export default function GuidedWorkflowPage() {
   const pressingId = Number(selected?.pressing_id || 0)
 
   async function reloadCohortDetail(id: number) {
-    const [progressPayload, auditPayload, obsPayload] = await Promise.all([
+    const [progressPayload, auditPayload, obsPayload, attPayload] = await Promise.all([
       fetchJson<Row>(`/api/library/cohorts/${id}/progress`),
       fetchJson<Row>(`/api/library/cohorts/${id}/audit${qs({ limit: 200 })}`),
       fetchJson<Row>(`/api/library/cohorts/${id}/observations`),
+      fetchJson<Row>(`/api/library/cohorts/${id}/attachments`),
     ])
     setProgress(progressPayload)
     const reference = Array.isArray(auditPayload.reference_events)
@@ -139,6 +167,15 @@ export default function GuidedWorkflowPage() {
     if (Array.isArray(obsPayload.observation_states) && obsPayload.observation_states.length) {
       setObservationStates(obsPayload.observation_states as string[])
     }
+    setAttachmentRows(Array.isArray(attPayload.rows) ? (attPayload.rows as Row[]) : [])
+    if (Array.isArray(attPayload.attachment_kinds) && attPayload.attachment_kinds.length) {
+      setAttachmentKinds(attPayload.attachment_kinds as string[])
+    }
+    setSourceKeys(
+      Array.isArray(attPayload.source_keys)
+        ? (attPayload.source_keys as string[]).filter(Boolean)
+        : [],
+    )
   }
 
   useEffect(() => {
@@ -147,6 +184,7 @@ export default function GuidedWorkflowPage() {
       setAuditRows([])
       setObservationRows([])
       setObservationListings([])
+      setAttachmentRows([])
       setSelectedObservation(null)
       return
     }
@@ -157,6 +195,7 @@ export default function GuidedWorkflowPage() {
           setProgress(null)
           setAuditRows([])
           setObservationRows([])
+          setAttachmentRows([])
           setError(e.message)
         }
       })
@@ -262,6 +301,49 @@ export default function GuidedWorkflowPage() {
     }
   }
 
+  async function onChecksumFile(file: File | null) {
+    if (!file) return
+    try {
+      const digest = await sha256Hex(file)
+      setAttSha(digest)
+      if (!attUri.trim()) setAttUri(`file://${file.name}`)
+      setStatus(`SHA-256 calculated from ${file.name}`)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Checksum failed')
+    }
+  }
+
+  async function registerAttachment() {
+    if (!pressingId || !attUri.trim() || !attSha.trim() || !attReason.trim() || !attConfirm) return
+    setBusy(true)
+    setError(null)
+    setStatus(null)
+    try {
+      const saved = await fetchJson<Row>(`/api/library/cohorts/${pressingId}/attachments`, {
+        method: 'POST',
+        body: JSON.stringify({
+          attachment_kind: attKind,
+          uri: attUri.trim(),
+          sha256: attSha.trim(),
+          source_key: attSource || undefined,
+          actor: userLabel(user) || 'react-ui',
+          reason: attReason.trim(),
+          confirm: true,
+        }),
+      })
+      setStatus(`Evidence attachment registered: #${String(saved.id || '—')}.`)
+      setAttUri('')
+      setAttSha('')
+      setAttReason('')
+      setAttConfirm(false)
+      await reloadCohortDetail(pressingId)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Attachment register failed')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function applyObservation(action: 'UPSERT' | 'DELETE') {
     if (!pressingId || !obsReason.trim() || !obsConfirm) return
     const marketplace =
@@ -337,7 +419,7 @@ export default function GuidedWorkflowPage() {
           work. Select a cohort for stage progress and worksheet export.
           {isAdmin
             ? ' System admins can preview/apply CONDITION or ANALYSIS_FACTOR batches.'
-            : ' Write-back stays admin-only. Evidence attachments and comparable review stay on Streamlit.'}
+            : ' Write-back stays admin-only. Comparable review stays on Streamlit.'}
         </p>
       </header>
 
@@ -444,10 +526,89 @@ export default function GuidedWorkflowPage() {
             <Link className="btn" to="/sales-by-pressing">
               Sales by pressing
             </Link>
-            <span className="muted small">
-              Evidence attachments and comparable review editors stay on Streamlit.
-            </span>
+            <span className="muted small">Comparable review editor stays on Streamlit.</span>
           </div>
+
+          <h3>Evidence attachments</h3>
+          <p className="muted small">
+            Metadata records referencing external evidence by URI and SHA-256 (stage 3). File
+            contents are not stored in PostgreSQL.
+          </p>
+          <DataGrid rows={attachmentRows} columns={attachmentColumns} height={200} />
+          {isAdmin && (
+            <div className="toolbar" style={{ flexWrap: 'wrap', gap: '0.55rem' }}>
+              <label className="field">
+                <span>Kind</span>
+                <select value={attKind} onChange={(e) => setAttKind(e.target.value)}>
+                  {attachmentKinds.map((kind) => (
+                    <option key={kind} value={kind}>
+                      {kind}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <span>Source</span>
+                <select value={attSource} onChange={(e) => setAttSource(e.target.value)}>
+                  <option value="">Optional…</option>
+                  {sourceKeys.map((key) => (
+                    <option key={key} value={key}>
+                      {key}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <span>URI</span>
+                <input
+                  value={attUri}
+                  onChange={(e) => setAttUri(e.target.value)}
+                  placeholder="https://… or file:///…"
+                />
+              </label>
+              <label className="field">
+                <span>SHA-256</span>
+                <input
+                  value={attSha}
+                  onChange={(e) => setAttSha(e.target.value)}
+                  placeholder="64 hex chars"
+                />
+              </label>
+              <label className="field">
+                <span>Checksum file</span>
+                <input
+                  type="file"
+                  onChange={(e) => void onChecksumFile(e.target.files?.[0] || null)}
+                />
+              </label>
+              <label className="field">
+                <span>Reason</span>
+                <input
+                  value={attReason}
+                  onChange={(e) => setAttReason(e.target.value)}
+                  placeholder="Reason for registering evidence…"
+                />
+              </label>
+              <label className="check-inline">
+                <input
+                  type="checkbox"
+                  checked={attConfirm}
+                  onChange={(e) => setAttConfirm(e.target.checked)}
+                />
+                Confirm attachment registration
+              </label>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={
+                  busy || !attConfirm || !attReason.trim() || !attUri.trim() || attSha.trim().length !== 64
+                }
+                onClick={() => void registerAttachment()}
+              >
+                Register attachment
+              </button>
+            </div>
+          )}
 
           <h3>Listing observations</h3>
           <p className="muted small">

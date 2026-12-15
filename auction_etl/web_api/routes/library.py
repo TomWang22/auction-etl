@@ -10,14 +10,18 @@ from pydantic import BaseModel, Field
 
 from auction_etl.auth.context import AccountContext
 from auction_etl.services.cohort_curation_wizard import (
+    ATTACHMENT_KINDS,
     OBSERVATION_STATES,
     apply_observation_changes,
     cohort_progress,
     export_cohort_workbook,
+    list_attachments,
     list_cohort_audit,
     list_cohorts,
+    list_evidence_sources,
     load_cohort,
     load_observation_rows,
+    save_attachment,
 )
 from auction_etl.services.completeness_history import (
     list_assigned_listings as list_history_assignments,
@@ -158,6 +162,20 @@ class ObservationChangeBody(BaseModel):
 
 class ObservationApplyBody(BaseModel):
     rows: list[ObservationChangeBody] = Field(min_length=1)
+    actor: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=4000)
+    confirm: bool = False
+
+
+class AttachmentRegisterBody(BaseModel):
+    attachment_kind: str = Field(min_length=1, max_length=64)
+    uri: str = Field(min_length=1, max_length=4000)
+    sha256: str = Field(min_length=64, max_length=64)
+    source_key: str | None = Field(default=None, max_length=128)
+    mime_type: str | None = Field(default=None, max_length=128)
+    captured_at: str | None = Field(default=None, max_length=64)
+    page_reference: str | None = Field(default=None, max_length=512)
+    notes: str | None = Field(default=None, max_length=4000)
     actor: str = Field(min_length=1, max_length=200)
     reason: str = Field(min_length=1, max_length=4000)
     confirm: bool = False
@@ -652,6 +670,82 @@ def cohort_observations_apply(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return jsonable(result)
+
+
+@router.get("/cohorts/{pressing_id}/attachments")
+def cohort_attachments(
+    pressing_id: int,
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Active evidence attachment metadata for one pressing cohort."""
+    try:
+        rows = list_attachments(get_engine(), pressing_id)
+        sources = list_evidence_sources(get_engine())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    slim = []
+    for row in rows:
+        slim.append(
+            {
+                "id": row.get("id"),
+                "attachment_kind": row.get("attachment_kind"),
+                "uri": row.get("uri"),
+                "sha256": row.get("sha256"),
+                "source_key": row.get("source_key"),
+                "mime_type": row.get("mime_type"),
+                "captured_at": row.get("captured_at"),
+                "page_reference": row.get("page_reference"),
+                "notes": row.get("notes"),
+                "created_at": row.get("created_at"),
+                "created_by": row.get("created_by"),
+            }
+        )
+    return {
+        "pressing_id": pressing_id,
+        "rows": [jsonable(row) for row in slim],
+        "source_keys": [
+            str(row.get("source_key") or "")
+            for row in sources
+            if row.get("source_key")
+        ],
+        "attachment_kinds": list(ATTACHMENT_KINDS),
+        "total": len(slim),
+    }
+
+
+@router.post("/cohorts/{pressing_id}/attachments")
+def cohort_attachment_register(
+    pressing_id: int,
+    body: AttachmentRegisterBody,
+    account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Register URI + SHA-256 evidence metadata for one pressing (system-admin)."""
+    _require_system_admin(account)
+    if not body.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Confirm the attachment registration before applying.",
+        )
+    try:
+        saved = save_attachment(
+            get_engine(),
+            pressing_id,
+            source_key=body.source_key,
+            attachment_kind=body.attachment_kind,
+            uri=body.uri,
+            sha256=body.sha256,
+            mime_type=body.mime_type,
+            captured_at=body.captured_at,
+            page_reference=body.page_reference,
+            notes=body.notes,
+            actor=body.actor or account.display_name,
+            reason=body.reason,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return jsonable(saved)
 
 
 @router.get("/cohorts/{pressing_id}/workbook.csv")

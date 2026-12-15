@@ -18,7 +18,7 @@ All **20** Streamlit nav items have React routes. React is still a thin shell fo
 | Check listing completeness | Evaluate metrics + Missing/Shortfalls/Unverified/Damage/record tabs + deep links into Completeness Reference (`?pressing_id=`) and Completeness History landed. |
 | Sales by pressing | Artist alias collapse + tracked-only picker + history/distribution/activity/summary/sales tabs + marketplace/seller comparable filters landed. |
 | Refresh history & exports | Intake charts + job history + additions CSV + job JSON logs + admin warehouse report (presets + column picker + format chrome) landed. |
-| Pressing library / Guided / Normalize / Record maintenance | Edit pressing contents preview/apply, Record restore, Scoring activate/deactivate, Media profile preview/apply, Normalize worksheet apply, and Guided cohort progress + audit + observations upsert/delete + worksheet download/preview/apply + stage deep-links landed (system-admin). Evidence attachments + comparable review editors still Streamlit-only. |
+| Pressing library / Guided / Normalize / Record maintenance | Edit pressing contents preview/apply, Record restore, Scoring activate/deactivate, Media profile preview/apply, Normalize worksheet apply, and Guided cohort progress + audit + evidence attachments + observations + worksheet download/preview/apply + stage deep-links landed (system-admin). Comparable review editor still Streamlit-only. |
 
 ## Known data holes (not React regressions)
 
@@ -30,7 +30,7 @@ All **20** Streamlit nav items have React routes. React is still a thin shell fo
 
 ## Medium / low
 
-Artists metrics + refresh-from-here ✅; Data quality filters ✅; Completeness history ✅; Home workflow strip ✅; Scoring/Media/Record/Normalize/Guided admin writes + Guided progress/audit/observations/deep-links ✅. Remaining: full Insights curator workbench, Guided evidence attachments + comparable review editors.
+Artists metrics + refresh-from-here ✅; Data quality filters ✅; Completeness history ✅; Home workflow strip ✅; Scoring/Media/Record/Normalize/Guided admin writes + Guided progress/audit/evidence/observations/deep-links ✅. Remaining: full Insights curator workbench, Guided comparable review editor.
 
 ## Nav icons
 
@@ -44,4 +44,4 @@ React nav now mirrors Streamlit `app/navigation.py` emoji role cues (🔎 Review
 4. Collection import + land ready / unambiguous new_copy ✅
 5. Headed sync + multi-pressing picks ✅
 6. Completeness deep links into Reference ✅
-7. Pressing / Scoring / Media / Record / Normalize / Guided admin writes + Guided progress/audit/observations ✅ — Insights curator + Guided evidence/comparable editors remain Streamlit-only
+7. Pressing / Scoring / Media / Record / Normalize / Guided admin writes + Guided progress/audit/evidence/observations ✅ — Insights curator + Guided comparable review remain Streamlit-only
