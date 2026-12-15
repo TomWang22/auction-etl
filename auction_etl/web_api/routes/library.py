@@ -5,10 +5,14 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from auction_etl.auth.context import AccountContext
-from auction_etl.services.cohort_curation_wizard import list_cohorts
+from auction_etl.services.cohort_curation_wizard import (
+    export_cohort_workbook,
+    list_cohorts,
+)
 from auction_etl.services.completeness_history import (
     list_assigned_listings as list_history_assignments,
     list_snapshots,
@@ -502,6 +506,37 @@ def cohorts(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     slim = [jsonable(row) for row in rows[:limit]]
     return {"rows": slim, "total": len(rows)}
+
+
+@router.get("/cohorts/{pressing_id}/workbook.csv")
+def cohort_workbook_csv(
+    pressing_id: int,
+    work_type: str = Query(default="CONDITION"),
+    _account: AccountContext = Depends(require_account),
+) -> Response:
+    """Download a CONDITION / ANALYSIS_FACTOR worksheet for one cohort."""
+    normalized = work_type.strip().upper()
+    if normalized not in WORK_TABLES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported work type: {work_type}",
+        )
+    try:
+        payload = export_cohort_workbook(
+            get_engine(),
+            pressing_id,
+            normalized,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    filename = f"pressing-{pressing_id}-{normalized.lower()}.csv"
+    return Response(
+        content=payload,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.get("/normalize/queue")

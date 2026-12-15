@@ -2,9 +2,12 @@ import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import type { ColDef } from 'ag-grid-community'
 import DataGrid from '../components/DataGrid'
-import { fetchJson, qs } from '../lib/api'
+import { downloadUrl, fetchJson, qs } from '../lib/api'
 import type { Row } from '../lib/api'
+import { useAuthUser, userLabel } from '../lib/auth'
 import { extractRows, formatCell } from '../lib/rows'
+
+const WORK_TYPES = ['CONDITION', 'ANALYSIS_FACTOR'] as const
 
 const columns: ColDef[] = [
   { field: 'display_artist', headerName: 'Artist', width: 160 },
@@ -26,12 +29,23 @@ const columns: ColDef[] = [
 ]
 
 export default function GuidedWorkflowPage() {
+  const user = useAuthUser()
+  const isAdmin = Boolean(user?.is_system_admin)
   const [q, setQ] = useState('')
   const [query, setQuery] = useState('')
   const [rows, setRows] = useState<Row[]>([])
   const [total, setTotal] = useState(0)
+  const [selected, setSelected] = useState<Row | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [status, setStatus] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [workType, setWorkType] = useState<(typeof WORK_TYPES)[number]>('CONDITION')
+  const [csvText, setCsvText] = useState('')
+  const [filename, setFilename] = useState('')
+  const [preview, setPreview] = useState<Row | null>(null)
+  const [reason, setReason] = useState('')
+  const [confirm, setConfirm] = useState(false)
 
   useEffect(() => {
     let cancelled = false
@@ -56,12 +70,112 @@ export default function GuidedWorkflowPage() {
     setQuery(q.trim())
   }
 
+  const pressingId = Number(selected?.pressing_id || 0)
+
+  async function downloadWorksheet() {
+    if (!pressingId) return
+    setBusy(true)
+    setError(null)
+    setStatus(null)
+    try {
+      const name = `pressing-${pressingId}-${workType.toLowerCase()}.csv`
+      await downloadUrl(
+        `/api/library/cohorts/${pressingId}/workbook.csv${qs({ work_type: workType })}`,
+        name,
+        'text/csv',
+      )
+      setStatus(`Downloaded ${name}`)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Download failed')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function onFile(file: File | null) {
+    if (!file) return
+    const text = await file.text()
+    setCsvText(text)
+    setFilename(file.name)
+    setPreview(null)
+    setConfirm(false)
+  }
+
+  async function runPreview() {
+    if (!csvText.trim()) return
+    setBusy(true)
+    setError(null)
+    setStatus(null)
+    try {
+      const result = await fetchJson<Row>('/api/library/normalize/preview', {
+        method: 'POST',
+        body: JSON.stringify({
+          work_type: workType,
+          csv_text: csvText,
+          filename: filename || undefined,
+        }),
+      })
+      setPreview(result)
+      setStatus(
+        result.ready
+          ? 'Cohort worksheet preview passed — confirm and apply.'
+          : 'Cohort worksheet preview has errors.',
+      )
+    } catch (e) {
+      setPreview(null)
+      setError(e instanceof Error ? e.message : 'Preview failed')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function runApply() {
+    if (!preview?.ready || !csvText.trim() || !reason.trim() || !confirm) return
+    setBusy(true)
+    setError(null)
+    setStatus(null)
+    try {
+      const result = await fetchJson<Row>('/api/library/normalize/apply', {
+        method: 'POST',
+        body: JSON.stringify({
+          work_type: workType,
+          csv_text: csvText,
+          filename: filename || undefined,
+          actor: userLabel(user) || 'react-ui',
+          reason: reason.trim(),
+          confirm: true,
+        }),
+      })
+      setStatus(
+        `Batch completed: ${String(result.batch_id || '—')} · ${Number(
+          result.applied_rows || 0,
+        ).toLocaleString()} rows.`,
+      )
+      setPreview(null)
+      setCsvText('')
+      setFilename('')
+      setReason('')
+      setConfirm(false)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Apply failed')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const previewRows = Array.isArray(preview?.rows) ? (preview?.rows as Row[]) : []
+  const previewErrors = Array.isArray(preview?.errors) ? (preview?.errors as unknown[]) : []
+
   return (
     <div className="page">
       <header className="page-head">
         <h1>Guided pressing workflow</h1>
         <p className="muted">
-          Exact-pressing cohorts for identity, evidence, completeness, condition, and readiness work.
+          Exact-pressing cohorts for identity, evidence, completeness, condition, and readiness
+          work.
+          {isAdmin
+            ? ' System admins can download a cohort worksheet and preview/apply CONDITION or ANALYSIS_FACTOR batches.'
+            : ' Select a cohort to download its worksheet; write-back stays admin-only.'}
         </p>
       </header>
 
@@ -79,7 +193,131 @@ export default function GuidedWorkflowPage() {
       </form>
 
       {error && <p className="error">{error}</p>}
-      <DataGrid rows={rows} columns={columns} height={560} />
+      {status && <p className="ok">{status}</p>}
+      <DataGrid
+        rows={rows}
+        columns={columns}
+        height={selected ? 360 : 560}
+        onRowClick={(row) => {
+          setSelected(row)
+          setPreview(null)
+          setConfirm(false)
+          setStatus(null)
+        }}
+      />
+
+      {selected && pressingId > 0 && (
+        <section className="refresh-status">
+          <div className="refresh-status-head">
+            <h2>
+              Cohort worksheet · pressing {pressingId}
+              {selected.display_artist || selected.display_title
+                ? ` · ${String(selected.display_artist || '')} — ${String(
+                    selected.display_title || '',
+                  )}`
+                : ''}
+            </h2>
+            <p className="muted small">
+              Download the cohort-scoped CSV, set apply=TRUE only on approved rows, then preview
+              and apply.
+            </p>
+          </div>
+          <div className="toolbar" style={{ flexWrap: 'wrap', gap: '0.55rem' }}>
+            <label className="field">
+              <span>Work type</span>
+              <select
+                value={workType}
+                onChange={(e) => {
+                  setWorkType(e.target.value as (typeof WORK_TYPES)[number])
+                  setPreview(null)
+                  setConfirm(false)
+                }}
+              >
+                {WORK_TYPES.map((value) => (
+                  <option key={value} value={value}>
+                    {value}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={() => void downloadWorksheet()}
+            >
+              Download worksheet
+            </button>
+            {isAdmin && (
+              <>
+                <label className="field">
+                  <span>Reviewed CSV</span>
+                  <input
+                    type="file"
+                    accept=".csv,text/csv"
+                    onChange={(e) => void onFile(e.target.files?.[0] || null)}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy || !csvText.trim()}
+                  onClick={() => void runPreview()}
+                >
+                  {busy ? 'Working…' : 'Preview worksheet'}
+                </button>
+                {filename && <span className="muted small">{filename}</span>}
+              </>
+            )}
+          </div>
+
+          {isAdmin && preview && (
+            <>
+              <div className="stat-row">
+                <div className="stat-chip">
+                  <span className="muted small">Ready</span>
+                  <strong>{preview.ready ? 'yes' : 'no'}</strong>
+                </div>
+                <div className="stat-chip">
+                  <span className="muted small">Requested rows</span>
+                  <strong>{Number(preview.requested_rows || 0).toLocaleString()}</strong>
+                </div>
+              </div>
+              {previewErrors.length > 0 && (
+                <p className="error">{previewErrors.map(String).join(' · ')}</p>
+              )}
+              {previewRows.length > 0 && <DataGrid rows={previewRows} height={220} />}
+              <label className="field">
+                <span>Reason</span>
+                <textarea
+                  value={reason}
+                  onChange={(e) => setReason(e.target.value)}
+                  rows={2}
+                  placeholder="Reason for this cohort batch…"
+                />
+              </label>
+              <label className="check-inline">
+                <input
+                  type="checkbox"
+                  checked={confirm}
+                  onChange={(e) => setConfirm(e.target.checked)}
+                />
+                I reviewed this preview and approve the atomic write
+              </label>
+              <div className="toolbar">
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={busy || !preview.ready || !reason.trim() || !confirm}
+                  onClick={() => void runApply()}
+                >
+                  Apply approved cohort batch
+                </button>
+              </div>
+            </>
+          )}
+        </section>
+      )}
     </div>
   )
 }
