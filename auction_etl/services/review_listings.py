@@ -151,27 +151,65 @@ def _tab_predicate(tab: str) -> str:
     return ""
 
 
+def _bulk_lot_sql(review_cols: set[str]) -> str:
+    """Streamlit job-lot mark: warehouse bulk flags, not media_type text."""
+    parts: list[str] = []
+    if "effective_bulk_lot" in review_cols:
+        parts.append("COALESCE(r.effective_bulk_lot, FALSE) IS TRUE")
+    if "bulk_lot" in review_cols:
+        parts.append("COALESCE(r.bulk_lot, FALSE) IS TRUE")
+    if "manual_bulk_lot" in review_cols:
+        parts.append("COALESCE(r.manual_bulk_lot, FALSE) IS TRUE")
+    if "media_type" in review_cols:
+        parts.append(
+            """
+              (
+                upper(btrim(COALESCE(r.media_type::text, ''))) LIKE '%LOT%'
+                OR upper(btrim(COALESCE(r.media_type::text, ''))) LIKE '%BULK%'
+                OR upper(btrim(COALESCE(r.manual_media_type::text, ''))) LIKE '%LOT%'
+                OR upper(btrim(COALESCE(r.manual_media_type::text, ''))) LIKE '%BULK%'
+              )
+            """
+            if "manual_media_type" in review_cols
+            else """
+              (
+                upper(btrim(COALESCE(r.media_type::text, ''))) LIKE '%LOT%'
+                OR upper(btrim(COALESCE(r.media_type::text, ''))) LIKE '%BULK%'
+              )
+            """
+        )
+    if not parts:
+        return "FALSE"
+    return "(" + " OR ".join(parts) + ")"
+
+
 def _identity_pile_predicate(pile: str, review_cols: set[str]) -> str:
     """Filter by Streamlit-style identity pile using identity_status when present."""
     normalized = (pile or "all").strip().lower()
     if normalized in {"", "all"}:
         return ""
+    lot_sql = _bulk_lot_sql(review_cols)
+    if normalized in {"lots", "lot", "bulk"}:
+        return f" AND {lot_sql} "
     if "identity_status" not in review_cols:
         return ""
     if normalized == "matched":
-        return """
+        return f"""
+          AND NOT {lot_sql}
           AND lower(COALESCE(r.identity_status::text, '')) IN (
             'matched', 'filled_auto', 'filled_manual', 'confirmed'
           )
         """
     if normalized in {"need_decision", "need a decision", "decision"}:
-        return """
+        return f"""
+          AND NOT {lot_sql}
           AND lower(COALESCE(r.identity_status::text, '')) IN (
             'need_decision', 'needs_decision', 'review', 'ambiguous'
           )
         """
     if normalized == "unmatched":
-        return """
+        return f"""
+          AND NOT {lot_sql}
           AND (
             r.identity_status IS NULL
             OR btrim(COALESCE(r.identity_status::text, '')) = ''
@@ -180,15 +218,6 @@ def _identity_pile_predicate(pile: str, review_cols: set[str]) -> str:
             )
           )
         """
-    if normalized in {"lots", "lot", "bulk"}:
-        if "media_type" in review_cols:
-            return """
-              AND (
-                lower(COALESCE(r.media_type::text, '')) LIKE '%lot%'
-                OR lower(COALESCE(r.media_type::text, '')) LIKE '%bulk%'
-              )
-            """
-        return ""
     return ""
 
 
@@ -199,6 +228,23 @@ _LOT_FORMAT_MEDIA = {
     "Cassette": "CASSETTE_BULK_LOT",
     "Magazine": "MAGAZINE_BULK_LOT",
     "Mixed": "MIXED_BULK_LOT",
+}
+
+_LOT_FORMAT_MEDIA_SETS = {
+    "LP": ("LP", "LP_BOX_SET", "SINGLE_12_INCH", "12_INCH_SINGLE", "LP_BULK_LOT"),
+    "CD": (
+        "CD",
+        "CD_BOX_SET",
+        "CD_SINGLE_8CM",
+        "SHM_CD",
+        "SACD",
+        "BLU_SPEC_CD",
+        "CD_BULK_LOT",
+    ),
+    "EP": ("EP_7_INCH", "EP", "EP_BULK_LOT"),
+    "Cassette": ("CASSETTE", "CASSETTE_BOX_SET", "CASSETTE_BULK_LOT"),
+    "Magazine": ("MAGAZINE", "MAGAZINE_BULK_LOT"),
+    "Mixed": ("MIXED_MEDIA", "MIXED_BULK_LOT", "BULK_LOT"),
 }
 
 
@@ -228,17 +274,12 @@ def _extra_filter_sql(
         clauses.append(" AND COALESCE(r.seller, '') ILIKE :seller ")
         params["seller"] = f"%{seller.strip()}%"
 
+    lot_sql = _bulk_lot_sql(review_cols)
+
     if media_type.strip() and media_type.strip().lower() != "all" and "media_type" in review_cols:
         media_value = media_type.strip()
         if media_value.upper() == "BULK_LOT":
-            clauses.append(
-                """
-                  AND (
-                    lower(COALESCE(r.media_type::text, '')) LIKE '%lot%'
-                    OR lower(COALESCE(r.media_type::text, '')) LIKE '%bulk%'
-                  )
-                """
-            )
+            clauses.append(f" AND {lot_sql} ")
         else:
             clauses.append(
                 " AND lower(btrim(COALESCE(r.media_type::text, ''))) = lower(btrim(:media_type)) "
@@ -246,14 +287,8 @@ def _extra_filter_sql(
             params["media_type"] = media_value
 
     group = (media_group or "").strip().lower()
-    lot_sql = """
-      (
-        upper(btrim(COALESCE(r.media_type::text, ''))) LIKE '%LOT%'
-        OR upper(btrim(COALESCE(r.media_type::text, ''))) LIKE '%BULK%'
-      )
-    """
-    if "media_type" in review_cols and group and group not in {"", "everything"}:
-        # Keep media chips aligned with Streamlit MEDIA_* sets.
+    if group and group not in {"", "everything"}:
+        # Keep media chips aligned with Streamlit MEDIA_* sets + bulk_lot flag.
         if group in {"all music", "all"}:
             clauses.append(
                 f"""
@@ -315,13 +350,13 @@ def _extra_filter_sql(
             )
 
     lot_kind = (lot_format or "").strip()
-    if lot_kind and lot_kind.lower() not in {"", "all"} and "media_type" in review_cols:
-        bulk_media = _LOT_FORMAT_MEDIA.get(lot_kind)
-        if bulk_media:
+    if lot_kind and lot_kind.lower() not in {"", "all"}:
+        media_set = _LOT_FORMAT_MEDIA_SETS.get(lot_kind)
+        if media_set and "media_type" in review_cols:
+            placeholders = ", ".join(f"'{value}'" for value in media_set)
             clauses.append(
-                " AND upper(btrim(COALESCE(r.media_type::text, ''))) = upper(:lot_format_media) "
+                f" AND upper(btrim(COALESCE(r.media_type::text, ''))) IN ({placeholders}) "
             )
-            params["lot_format_media"] = bulk_media
         elif "lot_format" in review_cols:
             clauses.append(
                 " AND lower(btrim(COALESCE(r.lot_format::text, ''))) = lower(btrim(:lot_format)) "
@@ -708,11 +743,13 @@ def load_review_facets(
         if "identity_status" in review_cols
         else "''"
     )
+    bulk_select = _bulk_lot_sql(review_cols)
     facet_sql = text(
         f"""
         SELECT
             {media_select} AS media,
             {identity_select} AS identity_status,
+            ({bulk_select}) AS is_lot,
             COUNT(*)::bigint AS n
         FROM {relation} AS r
         WHERE EXISTS (
@@ -727,7 +764,7 @@ def load_review_facets(
         {marketplace_sql}
         {extra_sql}
         {tab_sql}
-        GROUP BY 1, 2
+        GROUP BY 1, 2, 3
         """
     )
 
@@ -766,8 +803,12 @@ def load_review_facets(
         media = str(row.get("media") or "")
         status = str(row.get("identity_status") or "")
         count = int(row.get("n") or 0)
-        is_lot = _is_lot_media(media)
-        membership = _media_group_membership(media)
+        is_lot = bool(row.get("is_lot")) or _is_lot_media(media)
+        membership = (
+            {"Everything", "Lots"}
+            if is_lot
+            else _media_group_membership(media)
+        )
         for group in membership:
             media_counts[group] = media_counts.get(group, 0) + count
         in_active_view = active_group in membership or active_group == "Everything"
@@ -783,6 +824,20 @@ def load_review_facets(
             kind = _LOT_FORMAT_FROM_MEDIA.get(media.upper())
             if kind:
                 lot_format_counts[kind] = lot_format_counts.get(kind, 0) + count
+            else:
+                upper = media.upper()
+                if upper in _LP_MEDIA:
+                    lot_format_counts["LP"] += count
+                elif upper in _CD_MEDIA:
+                    lot_format_counts["CD"] += count
+                elif upper in _CASSETTE_MEDIA:
+                    lot_format_counts["Cassette"] += count
+                elif upper in _SEVEN_MEDIA or upper == "EP":
+                    lot_format_counts["EP"] += count
+                elif upper == "MAGAZINE":
+                    lot_format_counts["Magazine"] += count
+                else:
+                    lot_format_counts["Mixed"] += count
 
     return {
         "media_groups": media_counts,

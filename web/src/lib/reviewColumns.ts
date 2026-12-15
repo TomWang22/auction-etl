@@ -1,34 +1,69 @@
 import type { ColDef, ValueFormatterParams } from 'ag-grid-community'
+import StatusBadge from '../components/StatusBadge'
 import ThumbCell from '../components/ThumbCell'
 import type { Row } from './api'
 import { formatCell } from './rows'
 
 /** Columns Streamlit Review shows — not the raw warehouse `id` dump. */
-const REVIEW_COLUMN_ORDER: { field: string; headerName: string; width?: number }[] = [
-  { field: 'image_url', headerName: 'Photo', width: 72 },
-  { field: 'discogs_thumb_url', headerName: 'Discogs', width: 76 },
-  { field: 'identity_status', headerName: 'Status', width: 72 },
-  { field: 'marketplace', headerName: 'Marketplace', width: 118 },
-  { field: 'listing_id', headerName: 'Listing ID', width: 170 },
-  { field: 'title', headerName: 'Title', width: 420 },
-  { field: 'seller', headerName: 'Seller', width: 170 },
-  { field: 'artist', headerName: 'Artist', width: 140 },
-  { field: 'media_type', headerName: 'Media', width: 110 },
-  { field: 'auction_format', headerName: 'Sale type', width: 130 },
-  { field: 'opening_at', headerName: 'Opened', width: 150 },
-  { field: 'ended_at', headerName: 'Closed', width: 150 },
-  { field: 'created_at', headerName: 'Added', width: 150 },
-  { field: 'start_price_usd', headerName: 'Starting bid USD', width: 130 },
-  { field: 'final_price_usd', headerName: 'Hammer USD', width: 120 },
-  { field: 'tax_usd', headerName: 'Tax USD', width: 100 },
-  { field: 'gross_price_usd', headerName: 'Total USD', width: 120 },
-  { field: 'buyout_price_usd', headerName: 'Buyout USD', width: 115 },
-  { field: 'bid_count', headerName: 'Bids', width: 80 },
-  { field: 'catalog_number', headerName: 'Catalog', width: 120 },
-  { field: 'condition_media', headerName: 'Media cond.', width: 110 },
-  { field: 'condition_cover', headerName: 'Cover cond.', width: 110 },
-  { field: 'auction_url', headerName: 'Auction URL', width: 200 },
+const REVIEW_COLUMN_ORDER: { field: string; headerName: string; width?: number; flex?: number }[] = [
+  { field: 'image_url', headerName: 'Photo', width: 64 },
+  { field: 'title', headerName: 'Title', width: 360, flex: 1.4 },
+  { field: 'identity_status', headerName: 'Status', width: 118 },
+  { field: 'media_type', headerName: 'Media', width: 108 },
+  { field: 'artist', headerName: 'Artist', width: 130 },
+  { field: 'marketplace', headerName: 'Source', width: 108 },
+  { field: 'discogs_thumb_url', headerName: 'Discogs', width: 64 },
+  { field: 'seller', headerName: 'Seller', width: 140 },
+  { field: 'listing_id', headerName: 'Listing', width: 120 },
+  { field: 'auction_format', headerName: 'Sale', width: 100 },
+  { field: 'ended_at', headerName: 'Closed', width: 120 },
+  { field: 'gross_price_usd', headerName: 'Total USD', width: 108 },
+  { field: 'final_price_usd', headerName: 'Hammer USD', width: 110 },
+  { field: 'start_price_usd', headerName: 'Start USD', width: 100 },
+  { field: 'tax_usd', headerName: 'Tax USD', width: 90 },
+  { field: 'buyout_price_usd', headerName: 'Buyout USD', width: 108 },
+  { field: 'bid_count', headerName: 'Bids', width: 72 },
+  { field: 'catalog_number', headerName: 'Catalog', width: 110 },
+  { field: 'condition_media', headerName: 'Media cond.', width: 100 },
+  { field: 'condition_cover', headerName: 'Cover cond.', width: 100 },
+  { field: 'opening_at', headerName: 'Opened', width: 120 },
+  { field: 'created_at', headerName: 'Added', width: 120 },
+  { field: 'auction_url', headerName: 'URL', width: 160 },
 ]
+
+const MARKETPLACE_LABELS: Record<string, string> = {
+  yahoo_auction: 'Yahoo',
+  yahoo_fleamarket: 'フリマ',
+  ebay: 'eBay',
+  gripsweat: 'Gripsweat',
+  buyee: 'Buyee',
+}
+
+const MEDIA_LABELS: Record<string, string> = {
+  LP: 'LP',
+  LP_BOX_SET: 'LP box',
+  SINGLE_12_INCH: '12″',
+  '12_INCH_SINGLE': '12″',
+  EP_7_INCH: '7″',
+  CD: 'CD',
+  CD_BOX_SET: 'CD box',
+  CD_SINGLE_8CM: '8cm CD',
+  SHM_CD: 'SHM-CD',
+  SACD: 'SACD',
+  BLU_SPEC_CD: 'Blu-spec',
+  CASSETTE: 'Cassette',
+  CASSETTE_BOX_SET: 'Cassette box',
+  MAGAZINE: 'Magazine',
+  MIXED_MEDIA: 'Mixed',
+  VINYL: 'Vinyl',
+  LP_BULK_LOT: 'LP lot',
+  CD_BULK_LOT: 'CD lot',
+  EP_BULK_LOT: 'EP lot',
+  CASSETTE_BULK_LOT: 'Cassette lot',
+  MIXED_BULK_LOT: 'Mixed lot',
+  MAGAZINE_BULK_LOT: 'Magazine lot',
+  BULK_LOT: 'Bulk lot',
+}
 
 function moneyFormatter(params: ValueFormatterParams): string {
   const v = params.value
@@ -36,6 +71,17 @@ function moneyFormatter(params: ValueFormatterParams): string {
   const n = typeof v === 'number' ? v : Number(v)
   if (Number.isNaN(n)) return formatCell(v)
   return `$${n.toFixed(2)}`
+}
+
+function marketplaceFormatter(params: ValueFormatterParams): string {
+  const raw = String(params.value ?? '')
+  return MARKETPLACE_LABELS[raw] || formatCell(params.value)
+}
+
+function mediaFormatter(params: ValueFormatterParams): string {
+  const raw = String(params.value ?? '').trim()
+  if (!raw) return ''
+  return MEDIA_LABELS[raw] || MEDIA_LABELS[raw.toUpperCase()] || raw.replace(/_/g, ' ')
 }
 
 export function reviewColumnDefs(rows: Row[]): ColDef[] {
@@ -49,16 +95,28 @@ export function reviewColumnDefs(rows: Row[]): ColDef[] {
     if (rows.length > 0 && !present.has(col.field)) continue
     const isThumb = col.field === 'image_url' || col.field === 'discogs_thumb_url'
     const isMoney = col.field.endsWith('_usd')
+    const isStatus = col.field === 'identity_status'
+    const isMarketplace = col.field === 'marketplace'
+    const isMedia = col.field === 'media_type'
     defs.push({
       field: col.field,
       headerName: col.headerName,
       width: col.width,
+      flex: col.flex,
       sortable: !isThumb,
       filter: !isThumb,
-      pinned: ['marketplace', 'listing_id', 'title'].includes(col.field) ? 'left' : undefined,
-      cellRenderer: isThumb ? ThumbCell : undefined,
-      valueFormatter: isMoney ? moneyFormatter : isThumb ? undefined : (p) => formatCell(p.value),
-      tooltipValueGetter: (p) => (isThumb ? formatCell(p.value) : formatCell(p.value)),
+      pinned: ['image_url', 'title'].includes(col.field) ? 'left' : undefined,
+      cellRenderer: isThumb ? ThumbCell : isStatus ? StatusBadge : undefined,
+      valueFormatter: isMoney
+        ? moneyFormatter
+        : isMarketplace
+          ? marketplaceFormatter
+          : isMedia
+            ? mediaFormatter
+            : isThumb || isStatus
+              ? undefined
+              : (p) => formatCell(p.value),
+      tooltipValueGetter: (p) => formatCell(p.value),
     })
   }
   return defs

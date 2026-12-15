@@ -7,11 +7,11 @@ export default function ThumbCell(params: ICellRendererParams<Row>) {
   if (!url || typeof url !== 'string') return null
   return (
     <img
+      className="thumb-cell"
       src={url}
       alt=""
-      width={44}
-      height={44}
-      style={{ objectFit: 'cover', borderRadius: 4, display: 'block' }}
+      width={40}
+      height={40}
       referrerPolicy="no-referrer"
     />
   )
