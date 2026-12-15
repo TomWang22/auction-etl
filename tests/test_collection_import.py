@@ -6187,6 +6187,22 @@ def test_non_mint_grades_cannot_be_sealed() -> None:
         "M",
         "Yes",
     ) == "Yes"
+    # M/S on both sides instantly seals the copy.
+    assert collector_review_support.sealed_choice_for_grades(
+        "M",
+        "S",
+        "Automatic / unset",
+    ) == "Yes"
+    assert collector_review_support.sealed_choice_for_grades(
+        "S",
+        "M",
+        "No",
+    ) == "Yes"
+    assert collector_review_support.sealed_allowed_for_grades(
+        "M",
+        "",
+        require_cover=False,
+    ) is True
 
 
 def test_shelf_grid_selects_by_listing_identity() -> None:

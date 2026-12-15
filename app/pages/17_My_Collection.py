@@ -2791,14 +2791,16 @@ def _render_anatomy_form(
             rental = st.selectbox("Rental", _TRI_OPTIONS, key=rental_key)
         sealed_key = f"collection-anatomy-sealed:{identity}"
         can_seal = sealed_allowed_for_grades(media, cover)
-        if not can_seal:
-            _set_widget_if_changed(sealed_key, "No")
-        elif sealed_key not in st.session_state:
-            st.session_state[sealed_key] = sealed_choice_for_grades(
+        _set_widget_if_changed(
+            sealed_key,
+            sealed_choice_for_grades(
                 media,
                 cover,
-                _choice_or_unset(row.get("manual_sealed"), _TRI_OPTIONS),
-            )
+                st.session_state.get(sealed_key)
+                if sealed_key in st.session_state
+                else _choice_or_unset(row.get("manual_sealed"), _TRI_OPTIONS),
+            ),
+        )
         with column_for["sealed"]:
             sealed = st.selectbox(
                 "Sealed",
@@ -2808,7 +2810,7 @@ def _render_anatomy_form(
                 help=(
                     "No. A copy graded below mint is not sealed."
                     if not can_seal
-                    else "Yes only when Record and Jacket are M or S."
+                    else "Yes because Record and Jacket are M or S."
                 ),
             )
         if lp_pack:

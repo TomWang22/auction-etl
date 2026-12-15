@@ -1619,19 +1619,45 @@ SEALED_GRADE = "S"
 _SEALED_GRADES = frozenset({SEALED_GRADE, "M"})
 
 
-def sealed_allowed_for_grades(media: object, cover: object) -> bool:
-    """Sealed only when both grades are mint: S or M."""
+def sealed_allowed_for_grades(
+    media: object,
+    cover: object,
+    *,
+    require_cover: bool = True,
+) -> bool:
+    """Sealed only when grades are mint: S or M (both sides when a cover/case exists)."""
 
-    return str(media or "").strip() in _SEALED_GRADES and str(cover or "").strip() in _SEALED_GRADES
+    media_grade = str(media or "").strip()
+    if media_grade not in _SEALED_GRADES:
+        return False
+    if not require_cover:
+        return True
+    return str(cover or "").strip() in _SEALED_GRADES
 
 
-def sealed_choice_for_grades(media: object, cover: object, sealed: object) -> str:
-    """Force Sealed to No when the copy is not graded mint."""
+def sealed_choice_for_grades(
+    media: object,
+    cover: object,
+    sealed: object,
+    *,
+    require_cover: bool = True,
+) -> str:
+    """M/S on both sides instantly means Sealed=Yes; any set non-mint grade means No."""
 
+    if sealed_allowed_for_grades(
+        media,
+        cover,
+        require_cover=require_cover,
+    ):
+        return "Yes"
+    media_grade = str(media or "").strip()
+    cover_grade = str(cover or "").strip()
+    media_set = bool(media_grade) and media_grade != "Automatic / unset"
+    cover_set = bool(cover_grade) and cover_grade != "Automatic / unset"
+    if media_set or cover_set:
+        return "No"
     choice = str(sealed or "").strip() or "Automatic / unset"
-    if sealed_allowed_for_grades(media, cover):
-        return choice
-    return "No"
+    return choice
 
 
 def grades_when_sealed(options: tuple[str, ...]) -> tuple[str, ...]:

@@ -19,6 +19,8 @@ import {
   obiForRegion,
   posterChoiceFromRow,
   regionFromDiscogsCountry,
+  sealedAllowedForGrades,
+  sealedChoiceForGrades,
   triChoiceFromRow,
 } from '../lib/completeness'
 import { formatCell } from '../lib/rows'
@@ -185,6 +187,10 @@ export default function ReviewEditor({
     profile.showPoster ||
     (profile.kind === 'ep' && (poster === 'Yes' || poster === 'Missing the poster'))
   const posterLocked = insertOwnsPoster(insert)
+  const hasCoverGrade = Boolean(profile.coverLabel) && profile.kind !== 'lot'
+  const canSeal =
+    profile.kind !== 'lot' &&
+    sealedAllowedForGrades(conditionMedia, conditionCover, hasCoverGrade)
   const copyIsSealed = sealed === 'Yes' && profile.kind !== 'lot'
   const gradeOptions = useMemo(() => {
     const base = conditionGradeOptions(profile.scale)
@@ -199,6 +205,13 @@ export default function ReviewEditor({
     if (rental === 'Yes') setSticker('Yes')
     if (rental === 'No') setSticker('No')
   }, [rental])
+
+  useEffect(() => {
+    if (profile.kind === 'lot') return
+    setSealed((current) =>
+      sealedChoiceForGrades(conditionMedia, conditionCover, current, hasCoverGrade),
+    )
+  }, [conditionMedia, conditionCover, hasCoverGrade, profile.kind])
 
   useEffect(() => {
     if (!copyIsSealed) return
@@ -552,7 +565,15 @@ export default function ReviewEditor({
               options={gradeOptions}
               onChange={setConditionMedia}
               disabled={copyIsSealed}
-              help={copyIsSealed ? 'A sealed copy is graded S.' : profile.help || undefined}
+              help={
+                copyIsSealed
+                  ? 'A sealed copy is graded S.'
+                  : `${profile.help || ''} M or S on ${
+                      hasCoverGrade
+                        ? `${profile.mediaLabel.toLowerCase()} and ${profile.coverLabel.toLowerCase()}`
+                        : profile.mediaLabel.toLowerCase()
+                    } sets Sealed to Yes.`
+              }
             />
             {profile.coverLabel ? (
               <SelectField
@@ -561,7 +582,11 @@ export default function ReviewEditor({
                 options={gradeOptions}
                 onChange={setConditionCover}
                 disabled={copyIsSealed}
-                help={copyIsSealed ? 'A sealed copy is graded S.' : profile.help || undefined}
+                help={
+                  copyIsSealed
+                    ? 'A sealed copy is graded S.'
+                    : 'M or S here with the record/disc also M or S sets Sealed to Yes.'
+                }
               />
             ) : null}
           </div>
@@ -602,7 +627,18 @@ export default function ReviewEditor({
               onChange={setSticker}
               disabled={rental === 'Yes' || rental === 'No'}
             />
-            <SelectField label="Sealed" value={sealed} options={TRI_STATE_OPTIONS} onChange={setSealed} />
+            <SelectField
+              label="Sealed"
+              value={sealed}
+              options={TRI_STATE_OPTIONS}
+              onChange={setSealed}
+              disabled={!canSeal}
+              help={
+                canSeal
+                  ? 'Yes because Record/Jacket (or Disc/Case) are M or S. Change a grade below mint to clear sealed.'
+                  : 'No. A copy graded below mint is not sealed. Set both grades to M or S first.'
+              }
+            />
           </div>
         </>
       )}

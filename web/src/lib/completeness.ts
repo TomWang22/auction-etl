@@ -85,6 +85,45 @@ export function gradesWhenSealed(options: readonly string[]): string[] {
   return ['S', ...options]
 }
 
+/** Shop S (sealed) or Goldmine M (mint) — both mean an unopened copy. */
+export const SEALED_GRADES = new Set(['S', 'M'])
+
+export function isSealedGrade(grade: string | null | undefined): boolean {
+  return SEALED_GRADES.has(String(grade || '').trim())
+}
+
+/**
+ * Sealed is allowed only when the media grade is M/S and, when a cover/case
+ * grade exists, that grade is also M/S.
+ */
+export function sealedAllowedForGrades(
+  media: string | null | undefined,
+  cover: string | null | undefined,
+  hasCover: boolean,
+): boolean {
+  if (!isSealedGrade(media)) return false
+  if (!hasCover) return true
+  return isSealedGrade(cover)
+}
+
+/**
+ * M/S on record+sleeve (or disc+case) instantly means Sealed=Yes.
+ * Any set non-mint grade means Sealed=No.
+ */
+export function sealedChoiceForGrades(
+  media: string | null | undefined,
+  cover: string | null | undefined,
+  sealed: string | null | undefined,
+  hasCover: boolean,
+): string {
+  if (sealedAllowedForGrades(media, cover, hasCover)) return 'Yes'
+  const mediaSet = Boolean(media && media !== 'Automatic / unset')
+  const coverSet = Boolean(hasCover && cover && cover !== 'Automatic / unset')
+  if (mediaSet || coverSet) return 'No'
+  const choice = String(sealed || '').trim()
+  return choice || 'Automatic / unset'
+}
+
 /** Pick a grade already on the listing, else Automatic / unset. */
 export function autoConditionGrade(
   row: Record<string, unknown> | null | undefined,
