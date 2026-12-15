@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -22,6 +22,14 @@ from auction_etl.reporting.ingestion_activity import (
     load_recent_catalog_additions,
     week_counts,
 )
+from auction_etl.reporting.recent_ingestion import (
+    CSVExportOptions,
+    QueryFilters,
+    REPORT_PRESETS,
+    connect,
+    get_report_rows,
+    write_formatted_csv,
+)
 from auction_etl.services.refresh_jobs import (
     create_refresh_job,
     get_latest_refresh_job,
@@ -30,10 +38,65 @@ from auction_etl.services.refresh_jobs import (
     request_refresh_job_cancel,
 )
 from auction_etl.web_api.auth_oidc import require_account
+from auction_etl.web_api.config import get_settings
 from auction_etl.web_api.db import get_engine
 from auction_etl.web_api.serialize import jsonable
 
 router = APIRouter(prefix="/api/refresh", tags=["refresh"])
+
+_REPORT_FRIENDLY_HEADERS = {
+    "marketplace": "Marketplace",
+    "listing_id": "Listing ID",
+    "first_seen_at": "First seen",
+    "last_seen_at": "Last seen",
+    "ended_at": "Auction ended",
+    "seller": "Seller",
+    "artist": "Artist",
+    "title": "Title",
+    "display_media_type": "Media type",
+    "effective_catalog_number": "Catalog number",
+    "effective_region": "Region",
+    "effective_disc_count": "Disc count",
+    "bid_count": "Bids",
+    "final_price": "Final price",
+    "shipping_price": "Shipping",
+    "tax_amount": "Tax",
+    "gross_price": "Gross price",
+    "currency": "Currency",
+    "effective_verdict": "Verdict",
+    "effective_importance_score": "Importance",
+    "auction_url": "Auction URL",
+}
+
+_DEFAULT_REPORT_MARKETPLACES = (
+    "yahoo_auction",
+    "yahoo_fleamarket",
+    "ebay",
+    "gripsweat",
+    "buyee",
+    "discogs",
+)
+
+
+def _parse_optional_date(value: str) -> date | None:
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid date {raw!r}; use YYYY-MM-DD.",
+        ) from exc
+
+
+def _require_system_admin(account: AccountContext) -> None:
+    if not account.is_system_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Warehouse report export is system-admin only.",
+        )
 
 
 def _parse_optional_ts(value: Any) -> datetime | None:
@@ -220,6 +283,88 @@ def activity_csv(
         content=buffer.getvalue(),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/report/meta")
+def report_meta(account: AccountContext = Depends(require_account)) -> dict[str, Any]:
+    """Presets for the admin warehouse report download."""
+    _require_system_admin(account)
+    return {
+        "presets": {name: list(columns) for name, columns in REPORT_PRESETS.items()},
+        "default_marketplaces": list(_DEFAULT_REPORT_MARKETPLACES),
+        "friendly_headers": dict(_REPORT_FRIENDLY_HEADERS),
+    }
+
+
+@router.get("/report.csv")
+def report_csv(
+    account: AccountContext = Depends(require_account),
+    preset: str = Query(default="Historical sales"),
+    marketplaces: str = Query(default=""),
+    recent_days: int | None = Query(default=None, ge=1, le=3650),
+    seller: str = Query(default=""),
+    search: str = Query(default=""),
+    added_from: str = Query(default=""),
+    added_to: str = Query(default=""),
+    ended_from: str = Query(default=""),
+    ended_to: str = Query(default=""),
+    limit: int = Query(default=5000, ge=1, le=100_000),
+) -> Response:
+    """Formatted warehouse collector-review CSV (system-admin only)."""
+    _require_system_admin(account)
+    columns = REPORT_PRESETS.get(preset)
+    if columns is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown preset {preset!r}.",
+        )
+    marketplace_tuple = tuple(
+        part.strip()
+        for part in marketplaces.split(",")
+        if part.strip()
+    ) or _DEFAULT_REPORT_MARKETPLACES
+    filters = QueryFilters(
+        marketplaces=marketplace_tuple,
+        recent_days=recent_days,
+        seller=seller.strip() or None,
+        search=search.strip() or None,
+        added_from=_parse_optional_date(added_from),
+        added_to=_parse_optional_date(added_to),
+        ended_from=_parse_optional_date(ended_from),
+        ended_to=_parse_optional_date(ended_to),
+        limit=limit,
+    )
+    try:
+        with connect(get_settings().database_url) as connection:
+            rows = get_report_rows(
+                connection,
+                columns=columns,
+                filters=filters,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Report query failed: {exc}",
+        ) from exc
+    payload = write_formatted_csv(
+        rows,
+        columns=columns,
+        options=CSVExportOptions(),
+        header_aliases=_REPORT_FRIENDLY_HEADERS,
+    )
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    filename = f"auction-report-{stamp}.csv"
+    return Response(
+        content=payload,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Export-Rows": str(len(rows)),
+            "X-Export-Preset": preset,
+        },
     )
 
 

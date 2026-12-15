@@ -6,9 +6,27 @@ import type { BarDatum } from '../components/BarChart'
 import DataGrid from '../components/DataGrid'
 import StackedBarChart from '../components/StackedBarChart'
 import { colorForSeries } from '../components/StackedBarChart'
-import { downloadUrl, fetchJson } from '../lib/api'
+import { downloadUrl, fetchJson, qs } from '../lib/api'
 import type { Row } from '../lib/api'
+import { useAuthUser } from '../lib/auth'
 import { extractRows, formatCell } from '../lib/rows'
+
+const REPORT_PRESETS = [
+  'Historical sales',
+  'Recent additions',
+  'Collector review',
+  'Pricing',
+  'Compact',
+] as const
+
+const REPORT_MARKETPLACES = [
+  { id: 'yahoo_auction', label: 'Yahoo Auctions' },
+  { id: 'yahoo_fleamarket', label: 'Yahoo フリマ' },
+  { id: 'ebay', label: 'eBay' },
+  { id: 'gripsweat', label: 'Gripsweat' },
+  { id: 'buyee', label: 'Buyee' },
+  { id: 'discogs', label: 'Discogs' },
+] as const
 
 type ActivityPayload = {
   windows?: string[]
@@ -65,6 +83,8 @@ const additionColumns: ColDef[] = [
 ]
 
 export default function RefreshHistoryPage() {
+  const user = useAuthUser()
+  const isAdmin = Boolean(user?.is_system_admin)
   const [rows, setRows] = useState<Row[]>([])
   const [activity, setActivity] = useState<ActivityPayload | null>(null)
   const [windowName, setWindowName] = useState('Last 14 days')
@@ -72,6 +92,16 @@ export default function RefreshHistoryPage() {
   const [loading, setLoading] = useState(false)
   const [exportNote, setExportNote] = useState<string | null>(null)
   const [exporting, setExporting] = useState(false)
+  const [reportPreset, setReportPreset] =
+    useState<(typeof REPORT_PRESETS)[number]>('Historical sales')
+  const [reportMarketplaces, setReportMarketplaces] = useState<string[]>(
+    REPORT_MARKETPLACES.map((row) => row.id),
+  )
+  const [reportRecentDays, setReportRecentDays] = useState('')
+  const [reportSearch, setReportSearch] = useState('')
+  const [reportLimit, setReportLimit] = useState(5000)
+  const [reportBusy, setReportBusy] = useState(false)
+  const [reportNote, setReportNote] = useState<string | null>(null)
 
   async function exportAdditions() {
     setExporting(true)
@@ -88,6 +118,38 @@ export default function RefreshHistoryPage() {
     } finally {
       setExporting(false)
     }
+  }
+
+  async function exportWarehouseReport() {
+    setReportBusy(true)
+    setReportNote(null)
+    try {
+      const days = Number(reportRecentDays)
+      await downloadUrl(
+        `/api/refresh/report.csv${qs({
+          preset: reportPreset,
+          marketplaces: reportMarketplaces.join(','),
+          recent_days: Number.isFinite(days) && days > 0 ? days : undefined,
+          search: reportSearch.trim() || undefined,
+          limit: reportLimit,
+        })}`,
+        `auction-report-${reportPreset.replace(/\s+/g, '-').toLowerCase()}.csv`,
+        'text/csv',
+      )
+      setReportNote(`Downloaded ${reportPreset} report`)
+    } catch (e) {
+      setReportNote(e instanceof Error ? e.message : 'Report export failed')
+    } finally {
+      setReportBusy(false)
+    }
+  }
+
+  function toggleMarketplace(id: string) {
+    setReportMarketplaces((current) =>
+      current.includes(id)
+        ? current.filter((value) => value !== id)
+        : [...current, id],
+    )
   }
 
   useEffect(() => {
@@ -216,6 +278,90 @@ export default function RefreshHistoryPage() {
         </p>
         <DataGrid rows={activity?.rows || []} columns={additionColumns} height={280} />
       </section>
+
+      {isAdmin && (
+        <section className="refresh-status">
+          <div className="refresh-status-head">
+            <h2>Formatted warehouse report</h2>
+            <p className="muted small">
+              System-admin export of collector-review rows (same presets as Streamlit Browse &amp;
+              export).
+            </p>
+          </div>
+          <div className="toolbar" style={{ flexWrap: 'wrap', gap: '0.55rem' }}>
+            <label className="field">
+              <span>Preset</span>
+              <select
+                value={reportPreset}
+                onChange={(e) =>
+                  setReportPreset(e.target.value as (typeof REPORT_PRESETS)[number])
+                }
+              >
+                {REPORT_PRESETS.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              <span>Recent days</span>
+              <input
+                type="number"
+                min={1}
+                max={3650}
+                placeholder="All history"
+                value={reportRecentDays}
+                onChange={(e) => setReportRecentDays(e.target.value)}
+                style={{ width: 110 }}
+              />
+            </label>
+            <label className="field">
+              <span>Search</span>
+              <input
+                value={reportSearch}
+                onChange={(e) => setReportSearch(e.target.value)}
+                placeholder="Title / seller / id…"
+              />
+            </label>
+            <label className="field">
+              <span>Row limit</span>
+              <input
+                type="number"
+                min={1}
+                max={100000}
+                value={reportLimit}
+                onChange={(e) => setReportLimit(Number(e.target.value) || 5000)}
+                style={{ width: 110 }}
+              />
+            </label>
+            <button
+              type="button"
+              className="btn primary"
+              disabled={reportBusy || reportMarketplaces.length === 0}
+              onClick={() => void exportWarehouseReport()}
+            >
+              {reportBusy ? 'Exporting…' : 'Download report CSV'}
+            </button>
+            {reportNote && <span className="muted small">{reportNote}</span>}
+          </div>
+          <div className="pill-row" style={{ marginTop: '0.45rem' }}>
+            {REPORT_MARKETPLACES.map((row) => {
+              const on = reportMarketplaces.includes(row.id)
+              return (
+                <button
+                  key={row.id}
+                  type="button"
+                  className={on ? 'pill active' : 'pill'}
+                  onClick={() => toggleMarketplace(row.id)}
+                >
+                  {row.label}
+                </button>
+              )
+            })}
+          </div>
+        </section>
+      )}
 
       <section className="refresh-status">
         <div className="refresh-status-head">
