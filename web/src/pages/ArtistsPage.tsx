@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
 import DataGrid from '../components/DataGrid'
 import { fetchJson } from '../lib/api'
@@ -78,6 +78,20 @@ export default function ArtistsPage() {
     }
   }
 
+  const metrics = useMemo(() => {
+    const active = rows.filter((row) => Boolean(row.enabled))
+    let marketplaceSearches = 0
+    for (const row of active) {
+      const markets = Array.isArray(row.marketplaces) ? row.marketplaces : []
+      marketplaceSearches += markets.length
+    }
+    return {
+      artists: rows.length,
+      active: active.length,
+      marketplaceSearches,
+    }
+  }, [rows])
+
   const columns: ColDef[] = [
     { field: 'name', headerName: 'Artist', width: 200 },
     {
@@ -137,6 +151,21 @@ export default function ArtistsPage() {
           Artists marketplace refreshes search for. Enable platforms and open live search links.
         </p>
       </header>
+
+      <div className="stat-row">
+        <div className="stat-chip">
+          <span className="muted small">Artists</span>
+          <strong>{metrics.artists.toLocaleString()}</strong>
+        </div>
+        <div className="stat-chip">
+          <span className="muted small">Active</span>
+          <strong>{metrics.active.toLocaleString()}</strong>
+        </div>
+        <div className="stat-chip">
+          <span className="muted small">Marketplace searches</span>
+          <strong>{metrics.marketplaceSearches.toLocaleString()}</strong>
+        </div>
+      </div>
 
       <form className="toolbar" onSubmit={addArtist}>
         <input

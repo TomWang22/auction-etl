@@ -30,7 +30,7 @@ All **20** Streamlit nav items have React routes. React is still a thin shell fo
 
 ## Medium / low
 
-Artists metrics + refresh-from-here; Data quality filters; Completeness history detail; Scoring/Media rule editors; Home workflow strip.
+Artists metrics ✅ (refresh-from-here still missing); Data quality filters; Completeness history detail; Scoring/Media rule editors; Home workflow strip.
 
 ## Nav icons
 
