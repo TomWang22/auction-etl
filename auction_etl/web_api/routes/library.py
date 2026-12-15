@@ -23,7 +23,7 @@ from auction_etl.services.media_aware_reference import (
     apply_reference_changes,
     preview_reference_changes,
 )
-from auction_etl.services.deterministic_verdicts import list_rules
+from auction_etl.services.deterministic_verdicts import list_rules, set_rule_active
 from auction_etl.services.evidence_intake import list_active_sources
 from auction_etl.services.media_profile_admin import (
     list_media_types,
@@ -76,6 +76,12 @@ class ReferenceApplyBody(ReferencePreviewBody):
     confirmation_token: str = Field(min_length=8, max_length=512)
     confirmed_catalog: str = Field(min_length=1, max_length=128)
     scope_confirmed: bool = False
+
+
+class ScoringRuleActiveBody(BaseModel):
+    active: bool
+    actor: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=4000)
 
 
 def _require_system_admin(account: AccountContext) -> None:
@@ -337,6 +343,27 @@ def scoring_rules(
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"rows": [jsonable(row) for row in rows], "total": len(rows)}
+
+
+@router.patch("/scoring-rules/{rule_code}/active")
+def scoring_rule_set_active(
+    rule_code: str,
+    body: ScoringRuleActiveBody,
+    account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    """Activate or deactivate one deterministic verdict rule (system-admin)."""
+    _require_system_admin(account)
+    try:
+        row = set_rule_active(
+            get_engine(),
+            rule_code,
+            body.active,
+            actor=body.actor or account.display_name,
+            reason=body.reason,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"row": jsonable(row)}
 
 
 @router.get("/media-types")
