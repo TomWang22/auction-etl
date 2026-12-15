@@ -45,6 +45,16 @@ const attachmentColumns: ColDef[] = [
   { field: 'notes', headerName: 'Notes', width: 180, tooltipValueGetter: (p) => formatCell(p.value) },
 ]
 
+const comparableColumns: ColDef[] = [
+  { field: 'marketplace', headerName: 'Marketplace', width: 120 },
+  { field: 'listing_id', headerName: 'Listing', width: 130 },
+  { field: 'title', headerName: 'Title', width: 220, tooltipValueGetter: (p) => formatCell(p.value) },
+  { field: 'seller', headerName: 'Seller', width: 140 },
+  { field: 'selected_price_usd', headerName: 'USD', width: 100 },
+  { field: 'decision', headerName: 'Decision', width: 130 },
+  { field: 'reason', headerName: 'Reason', width: 200, tooltipValueGetter: (p) => formatCell(p.value) },
+]
+
 async function sha256Hex(file: File): Promise<string> {
   const buffer = await file.arrayBuffer()
   const digest = await crypto.subtle.digest('SHA-256', buffer)
@@ -105,6 +115,17 @@ export default function GuidedWorkflowPage() {
   const [attSource, setAttSource] = useState('')
   const [attReason, setAttReason] = useState('')
   const [attConfirm, setAttConfirm] = useState(false)
+  const [compTarget, setCompTarget] = useState('')
+  const [comparableRows, setComparableRows] = useState<Row[]>([])
+  const [comparableDecisions, setComparableDecisions] = useState<string[]>([
+    'INCLUDE',
+    'EXCLUDE',
+    'NEEDS_REVIEW',
+  ])
+  const [selectedComparable, setSelectedComparable] = useState<Row | null>(null)
+  const [compDecision, setCompDecision] = useState('INCLUDE')
+  const [compReason, setCompReason] = useState('')
+  const [compConfirm, setCompConfirm] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [status, setStatus] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -185,7 +206,10 @@ export default function GuidedWorkflowPage() {
       setObservationRows([])
       setObservationListings([])
       setAttachmentRows([])
+      setComparableRows([])
+      setCompTarget('')
       setSelectedObservation(null)
+      setSelectedComparable(null)
       return
     }
     let cancelled = false
@@ -196,6 +220,7 @@ export default function GuidedWorkflowPage() {
           setAuditRows([])
           setObservationRows([])
           setAttachmentRows([])
+          setComparableRows([])
           setError(e.message)
         }
       })
@@ -203,6 +228,39 @@ export default function GuidedWorkflowPage() {
       cancelled = true
     }
   }, [pressingId])
+
+  useEffect(() => {
+    if (!pressingId || !compTarget.includes('::')) {
+      setComparableRows([])
+      setSelectedComparable(null)
+      return
+    }
+    const [marketplace, listingId] = compTarget.split('::')
+    if (!marketplace || !listingId) return
+    let cancelled = false
+    fetchJson<Row>(
+      `/api/library/cohorts/${pressingId}/comparables${qs({
+        marketplace,
+        listing_id: listingId,
+      })}`,
+    )
+      .then((payload) => {
+        if (cancelled) return
+        setComparableRows(Array.isArray(payload.rows) ? (payload.rows as Row[]) : [])
+        if (Array.isArray(payload.decisions) && payload.decisions.length) {
+          setComparableDecisions(payload.decisions as string[])
+        }
+      })
+      .catch((e: Error) => {
+        if (!cancelled) {
+          setComparableRows([])
+          setError(e.message)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [pressingId, compTarget])
 
   function onSearch(e: FormEvent) {
     e.preventDefault()
@@ -344,6 +402,45 @@ export default function GuidedWorkflowPage() {
     }
   }
 
+  async function saveComparableDecision() {
+    if (!pressingId || !selectedComparable || !compReason.trim() || !compConfirm) return
+    const [marketplace, listingId] = compTarget.split('::')
+    if (!marketplace || !listingId) return
+    setBusy(true)
+    setError(null)
+    setStatus(null)
+    try {
+      await fetchJson(`/api/library/cohorts/${pressingId}/comparables/apply`, {
+        method: 'POST',
+        body: JSON.stringify({
+          marketplace,
+          listing_id: listingId,
+          comparable_marketplace: String(selectedComparable.marketplace || ''),
+          comparable_listing_id: String(selectedComparable.listing_id || ''),
+          decision: compDecision,
+          actor: userLabel(user) || 'react-ui',
+          reason: compReason.trim(),
+          confirm: true,
+        }),
+      })
+      setStatus(`Saved comparable decision: ${compDecision}`)
+      setCompConfirm(false)
+      setSelectedComparable(null)
+      const refreshed = await fetchJson<Row>(
+        `/api/library/cohorts/${pressingId}/comparables${qs({
+          marketplace,
+          listing_id: listingId,
+        })}`,
+      )
+      setComparableRows(Array.isArray(refreshed.rows) ? (refreshed.rows as Row[]) : [])
+      await reloadCohortDetail(pressingId)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Comparable save failed')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function applyObservation(action: 'UPSERT' | 'DELETE') {
     if (!pressingId || !obsReason.trim() || !obsConfirm) return
     const marketplace =
@@ -419,7 +516,7 @@ export default function GuidedWorkflowPage() {
           work. Select a cohort for stage progress and worksheet export.
           {isAdmin
             ? ' System admins can preview/apply CONDITION or ANALYSIS_FACTOR batches.'
-            : ' Write-back stays admin-only. Comparable review stays on Streamlit.'}
+            : ' Write-back stays admin-only.'}
         </p>
       </header>
 
@@ -526,8 +623,83 @@ export default function GuidedWorkflowPage() {
             <Link className="btn" to="/sales-by-pressing">
               Sales by pressing
             </Link>
-            <span className="muted small">Comparable review editor stays on Streamlit.</span>
           </div>
+
+          <h3>Comparable review</h3>
+          <p className="muted small">
+            Exact-pressing comparable decisions for a target listing (stage 8).
+          </p>
+          <div className="toolbar" style={{ flexWrap: 'wrap', gap: '0.55rem' }}>
+            <label className="field">
+              <span>Target listing</span>
+              <select value={compTarget} onChange={(e) => setCompTarget(e.target.value)}>
+                <option value="">Select listing…</option>
+                {observationListings.map((listing) => {
+                  const marketplace = String(listing.marketplace || '')
+                  const listingId = String(listing.listing_id || '')
+                  const key = `${marketplace}::${listingId}`
+                  return (
+                    <option key={key} value={key}>
+                      {marketplace}/{listingId}
+                      {listing.title ? ` — ${String(listing.title)}` : ''}
+                    </option>
+                  )
+                })}
+              </select>
+            </label>
+          </div>
+          <DataGrid
+            rows={comparableRows}
+            columns={comparableColumns}
+            height={220}
+            onRowClick={(row) => {
+              setSelectedComparable(row)
+              setCompDecision(String(row.decision || 'NEEDS_REVIEW'))
+              setCompReason(String(row.reason || ''))
+            }}
+          />
+          {isAdmin && selectedComparable && (
+            <div className="toolbar" style={{ flexWrap: 'wrap', gap: '0.55rem' }}>
+              <span className="muted small">
+                Selected {String(selectedComparable.marketplace)}/
+                {String(selectedComparable.listing_id)}
+              </span>
+              <label className="field">
+                <span>Decision</span>
+                <select value={compDecision} onChange={(e) => setCompDecision(e.target.value)}>
+                  {comparableDecisions.map((decision) => (
+                    <option key={decision} value={decision}>
+                      {decision}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <span>Reason</span>
+                <input
+                  value={compReason}
+                  onChange={(e) => setCompReason(e.target.value)}
+                  placeholder="Reason for comparable decision…"
+                />
+              </label>
+              <label className="check-inline">
+                <input
+                  type="checkbox"
+                  checked={compConfirm}
+                  onChange={(e) => setCompConfirm(e.target.checked)}
+                />
+                Confirm comparable write
+              </label>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={busy || !compConfirm || !compReason.trim()}
+                onClick={() => void saveComparableDecision()}
+              >
+                Save decision
+              </button>
+            </div>
+          )}
 
           <h3>Evidence attachments</h3>
           <p className="muted small">

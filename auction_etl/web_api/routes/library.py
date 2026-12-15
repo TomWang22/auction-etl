@@ -50,11 +50,14 @@ from auction_etl.services.normalization_readiness import (
     readiness_summary,
 )
 from auction_etl.services.normalization_workbench import (
+    COMPARABLE_DECISIONS,
     WORK_TABLES,
     apply_workbook,
+    list_comparable_candidates,
     list_queue,
     list_work_batches,
     preview_workbook,
+    save_comparable_review,
 )
 from auction_etl.services.pressing_reference_admin import list_component_types
 from auction_etl.services.pressing_reference_catalog import list_pressing_references
@@ -176,6 +179,17 @@ class AttachmentRegisterBody(BaseModel):
     captured_at: str | None = Field(default=None, max_length=64)
     page_reference: str | None = Field(default=None, max_length=512)
     notes: str | None = Field(default=None, max_length=4000)
+    actor: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=4000)
+    confirm: bool = False
+
+
+class ComparableReviewBody(BaseModel):
+    marketplace: str = Field(min_length=1, max_length=64)
+    listing_id: str = Field(min_length=1, max_length=128)
+    comparable_marketplace: str = Field(min_length=1, max_length=64)
+    comparable_listing_id: str = Field(min_length=1, max_length=128)
+    decision: str = Field(min_length=1, max_length=32)
     actor: str = Field(min_length=1, max_length=200)
     reason: str = Field(min_length=1, max_length=4000)
     confirm: bool = False
@@ -740,6 +754,86 @@ def cohort_attachment_register(
             captured_at=body.captured_at,
             page_reference=body.page_reference,
             notes=body.notes,
+            actor=body.actor or account.display_name,
+            reason=body.reason,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return jsonable(saved)
+
+
+@router.get("/cohorts/{pressing_id}/comparables")
+def cohort_comparables(
+    pressing_id: int,
+    marketplace: str = Query(min_length=1),
+    listing_id: str = Query(min_length=1),
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Exact-pressing comparable candidates for one target listing in the cohort."""
+    try:
+        cohort = load_cohort(get_engine(), pressing_id)
+        candidates = list_comparable_candidates(
+            get_engine(),
+            marketplace,
+            listing_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    identities = {
+        (str(row.get("marketplace")), str(row.get("listing_id")))
+        for row in cohort.get("listings") or []
+    }
+    if (marketplace, listing_id) not in identities:
+        raise HTTPException(
+            status_code=400,
+            detail="Target listing is not assigned to this pressing cohort.",
+        )
+    return {
+        "pressing_id": pressing_id,
+        "marketplace": marketplace,
+        "listing_id": listing_id,
+        "rows": [jsonable(row) for row in candidates],
+        "decisions": list(COMPARABLE_DECISIONS),
+        "total": len(candidates),
+    }
+
+
+@router.post("/cohorts/{pressing_id}/comparables/apply")
+def cohort_comparables_apply(
+    pressing_id: int,
+    body: ComparableReviewBody,
+    account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Save one comparable-review decision for listings in this cohort."""
+    _require_system_admin(account)
+    if not body.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Confirm the comparable decision before applying.",
+        )
+    decision = body.decision.strip().upper()
+    if decision not in COMPARABLE_DECISIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported comparable decision: {body.decision}",
+        )
+    try:
+        cohort = load_cohort(get_engine(), pressing_id)
+        identities = {
+            (str(row.get("marketplace")), str(row.get("listing_id")))
+            for row in cohort.get("listings") or []
+        }
+        if (body.marketplace, body.listing_id) not in identities:
+            raise ValueError("Target listing is not assigned to this pressing cohort.")
+        saved = save_comparable_review(
+            get_engine(),
+            marketplace=body.marketplace,
+            listing_id=body.listing_id,
+            comparable_marketplace=body.comparable_marketplace,
+            comparable_listing_id=body.comparable_listing_id,
+            decision=decision,
             actor=body.actor or account.display_name,
             reason=body.reason,
         )
