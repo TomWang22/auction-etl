@@ -64,3 +64,33 @@ def test_collapse_artist_names_tracked_aliases() -> None:
         ]
     )
     assert collapsed == ["Anita Mui", "Momoe Yamaguchi", "Teresa Teng"]
+
+
+def test_display_media_lot_from_title_cd() -> None:
+    from auction_etl.services.review_listings import _display_media_for_row
+
+    assert (
+        _display_media_for_row(
+            {
+                "title": "Teresa Teng CD まとめ 10枚",
+                "media_type": "",
+                "bulk_lot": True,
+            }
+        )
+        == "CD_BULK_LOT"
+    )
+
+
+def test_display_media_lot_from_title_magazine() -> None:
+    from auction_etl.services.review_listings import _display_media_for_row
+
+    assert (
+        _display_media_for_row(
+            {
+                "title": "山口百恵 雑誌切り抜き１８枚",
+                "media_type": "",
+                "bulk_lot": True,
+            }
+        )
+        == "MAGAZINE_BULK_LOT"
+    )

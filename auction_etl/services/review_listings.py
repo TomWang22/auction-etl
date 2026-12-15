@@ -18,6 +18,7 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
+from auction_etl.classifiers.media import classify_media_details
 from auction_etl.services.account_scope import account_transaction
 from auction_etl.services.discogs_identity import (
     canonical_artist_display,
@@ -106,17 +107,44 @@ def _row_is_lot(row: dict[str, Any]) -> bool:
     return "LOT" in media or "BULK" in media
 
 
+def _title_media_hint(title: object) -> str:
+    """Streamlit title_classification media format from listing title."""
+    text = str(title or "").strip()
+    if not text:
+        return ""
+    try:
+        details = classify_media_details(text)
+    except Exception:
+        return ""
+    return str(getattr(details, "format", None) or "").strip()
+
+
 def _display_media_for_row(row: dict[str, Any]) -> str:
     """Streamlit-ish media_display: lot-flagged singles show as * lot codes."""
     media = _coalesce_media_type(row)
     upper = media.upper().replace(" ", "_").replace("-", "_")
-    if not _row_is_lot(row):
-        return media
+    is_lot = _row_is_lot(row)
+    if not is_lot:
+        # Still fill blank non-lot media from the title when the classifier knows.
+        if upper:
+            return media
+        hinted = _title_media_hint(row.get("title"))
+        return hinted or media
     if "LOT" in upper or "BULK" in upper:
         return upper or "BULK_LOT"
     mapped = _LOT_DISPLAY_FROM_BASE.get(upper)
     if mapped:
         return mapped
+    # Blank / odd warehouse media: invent the lot code from the title (Streamlit).
+    hint = _title_media_hint(row.get("title")).upper().replace(" ", "_").replace("-", "_")
+    if hint:
+        mapped_hint = _LOT_DISPLAY_FROM_BASE.get(hint)
+        if mapped_hint:
+            return mapped_hint
+        if "LOT" in hint or "BULK" in hint:
+            return hint
+        if hint in {"PRINT", "PHOTO", "PHOTOBOOK", "MAGAZINE"}:
+            return "MAGAZINE_BULK_LOT" if hint == "MAGAZINE" else hint
     if not upper:
         return "BULK_LOT"
     # Paper / odd formats stay readable but keep the raw code for labels.
