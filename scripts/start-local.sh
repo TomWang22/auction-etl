@@ -403,13 +403,20 @@ run_web_api() {
 }
 
 ensure_web_dist() {
-  if [[ -f "${REPO_ROOT}/web/dist/index.html" ]]; then
-    return 0
-  fi
-  command -v npm >/dev/null 2>&1 ||
+  command -v npm >/dev/null 2>&1 || {
+    [[ -f "${REPO_ROOT}/web/dist/index.html" ]] && return 0
     fail "web/dist is missing and npm is not installed."
-  echo "Building React SPA (web/dist)..."
-  (cd "${REPO_ROOT}/web" && npm install && npm run build)
+  }
+  local needs_build=0
+  if [[ ! -f "${REPO_ROOT}/web/dist/index.html" ]]; then
+    needs_build=1
+  elif [[ -n "$(find "${REPO_ROOT}/web/src" "${REPO_ROOT}/web/index.html" "${REPO_ROOT}/web/package.json" -newer "${REPO_ROOT}/web/dist/index.html" -print -quit 2>/dev/null)" ]]; then
+    needs_build=1
+  fi
+  if [[ "$needs_build" -eq 1 ]]; then
+    echo "Building React SPA (web/dist)..."
+    (cd "${REPO_ROOT}/web" && npm install && npm run build)
+  fi
 }
 
 # Stay up. If Postgres drops, recreate/start it (and restore if empty).

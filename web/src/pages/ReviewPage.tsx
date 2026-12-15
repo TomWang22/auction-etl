@@ -286,10 +286,69 @@ export default function ReviewPage() {
       <header className="page-head">
         <h1>Review marketplace sales</h1>
         <p className="muted">
-          Search Yahoo Auctions, Yahoo フリマ, eBay, and Gripsweat sales. Use Find listings filters,
-          then select a row for Discogs + completeness under the table.
+          Find a sale, then open it to check the price, the pressing, and your notes. Classify by
+          media first (LP / CD / Cassette / 7″ / Lots), then click a pile to filter the table.
         </p>
       </header>
+
+      <section className="review-classify" aria-label="Media and identity breakdown">
+        <p className="muted small review-classify-hint">
+          Classify this view, then click a pile to filter the listings table
+        </p>
+        <div className="pill-row" role="tablist" aria-label="Media group">
+          {MEDIA_GROUPS.map((group) => (
+            <button
+              key={group.id}
+              type="button"
+              className={group.id === mediaGroup ? 'pill active' : 'pill'}
+              onClick={() => applyMediaGroup(group.id)}
+            >
+              {group.label}
+              <span className="pill-count">{formatCount(mediaCounts[group.id])}</span>
+            </button>
+          ))}
+        </div>
+        {mediaGroup === 'Lots' && (
+          <div className="pill-row" role="tablist" aria-label="Lot format">
+            {LOT_FORMATS.map((kind) => (
+              <button
+                key={kind.id}
+                type="button"
+                className={kind.id === lotFormat ? 'pill active' : 'pill'}
+                onClick={() => applyLotFormat(kind.id)}
+              >
+                {kind.label}
+                <span className="pill-count">{formatCount(lotFormatCounts[kind.id])}</span>
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="identity-pile-grid" role="tablist" aria-label="Identity pile">
+          {IDENTITY_PILES.map((pile) => {
+            const count =
+              pile.id === 'all'
+                ? mediaGroup === 'Lots'
+                  ? lotsCount
+                  : musicTotal || identityCounts.all
+                : identityCounts[pile.id]
+            const showing = pile.id === identityPile
+            return (
+              <button
+                key={pile.id}
+                type="button"
+                className={showing ? 'identity-pile-card active' : 'identity-pile-card'}
+                onClick={() => applyIdentityPile(pile.id)}
+                disabled={showing}
+              >
+                <strong>{formatCount(count)}</strong>
+                <span>{pile.label}</span>
+                {showing && <em>In the table</em>}
+              </button>
+            )
+          })}
+        </div>
+        <p className="muted small">{mixCaption}</p>
+      </section>
 
       <div className="review-with-filters">
         <aside className="review-filters" aria-label="Find listings">
@@ -543,62 +602,6 @@ export default function ReviewPage() {
 
         <div className="review-main">
           <Tabs tabs={[...TABS]} active={tab} onChange={changeTab} />
-          <p className="muted small review-classify-hint">
-            Classify this view, then click a pile to filter the listings table
-          </p>
-          <div className="pill-row" role="tablist" aria-label="Media group">
-            {MEDIA_GROUPS.map((group) => (
-              <button
-                key={group.id}
-                type="button"
-                className={group.id === mediaGroup ? 'pill active' : 'pill'}
-                onClick={() => applyMediaGroup(group.id)}
-              >
-                {group.label}
-                <span className="pill-count">{formatCount(mediaCounts[group.id])}</span>
-              </button>
-            ))}
-          </div>
-          {mediaGroup === 'Lots' && (
-            <div className="pill-row" role="tablist" aria-label="Lot format">
-              {LOT_FORMATS.map((kind) => (
-                <button
-                  key={kind.id}
-                  type="button"
-                  className={kind.id === lotFormat ? 'pill active' : 'pill'}
-                  onClick={() => applyLotFormat(kind.id)}
-                >
-                  {kind.label}
-                  <span className="pill-count">{formatCount(lotFormatCounts[kind.id])}</span>
-                </button>
-              ))}
-            </div>
-          )}
-          <div className="identity-pile-grid" role="tablist" aria-label="Identity pile">
-            {IDENTITY_PILES.map((pile) => {
-              const count =
-                pile.id === 'all'
-                  ? mediaGroup === 'Lots'
-                    ? lotsCount
-                    : musicTotal || identityCounts.all
-                  : identityCounts[pile.id]
-              const showing = pile.id === identityPile
-              return (
-                <button
-                  key={pile.id}
-                  type="button"
-                  className={showing ? 'identity-pile-card active' : 'identity-pile-card'}
-                  onClick={() => applyIdentityPile(pile.id)}
-                  disabled={showing}
-                >
-                  <strong>{formatCount(count)}</strong>
-                  <span>{pile.label}</span>
-                  {showing && <em>In the table</em>}
-                </button>
-              )
-            })}
-          </div>
-          <p className="muted small">{mixCaption}</p>
           <div className="toolbar">
             <div className="spacer" />
             <span className="muted small">

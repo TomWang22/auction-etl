@@ -130,11 +130,17 @@ def _tab_predicate(tab: str) -> str:
           )
         """
     if normalized == "data_status":
+        # Listings with no collector verdict/notes yet (Streamlit "Data status" work queue).
         return """
-          AND c.manual_verdict IS NULL
-          AND (
-            c.manual_collector_notes IS NULL
-            OR btrim(c.manual_collector_notes) = ''
+          AND NOT EXISTS (
+            SELECT 1
+            FROM warehouse.auction_collector AS ac
+            WHERE ac.marketplace = r.marketplace
+              AND ac.listing_id = r.listing_id
+              AND (
+                ac.manual_verdict IS NOT NULL
+                OR NULLIF(btrim(COALESCE(ac.manual_collector_notes, '')), '') IS NOT NULL
+              )
           )
         """
     if normalized == "insights":

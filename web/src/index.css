@@ -783,8 +783,15 @@ select {
   opacity: 0.72;
   font-size: 0.8em;
 }
+.review-classify {
+  margin: 0 0 0.85rem;
+  padding: 0.65rem 0.75rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.65rem;
+  background: var(--panel);
+}
 .review-classify-hint {
-  margin: 0.5rem 0 0.15rem;
+  margin: 0 0 0.35rem;
 }
 .identity-pile-grid {
   display: grid;
