@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from auction_etl.auth.context import AccountContext
 from auction_etl.services.cohort_curation_wizard import list_cohorts
@@ -15,6 +18,10 @@ from auction_etl.services.completeness_history import (
 from auction_etl.services.completeness_reference import (
     load_pressing_reference_rows,
     load_pressing_reference_summary,
+)
+from auction_etl.services.media_aware_reference import (
+    apply_reference_changes,
+    preview_reference_changes,
 )
 from auction_etl.services.deterministic_verdicts import list_rules
 from auction_etl.services.evidence_intake import list_active_sources
@@ -45,6 +52,38 @@ from auction_etl.web_api.db import get_engine
 from auction_etl.web_api.serialize import jsonable
 
 router = APIRouter(prefix="/api/library", tags=["library"])
+
+
+class ReferenceRowBody(BaseModel):
+    action: str = "UPSERT"
+    component_code: str = Field(min_length=1, max_length=64)
+    variant_key: str = ""
+    variant_label: str | None = None
+    expectation_state: str = Field(min_length=1, max_length=32)
+    expected_quantity: int | None = None
+    evidence_source: str | None = None
+    confidence: float | None = None
+    notes: str | None = None
+
+
+class ReferencePreviewBody(BaseModel):
+    rows: list[ReferenceRowBody] = Field(min_length=1)
+
+
+class ReferenceApplyBody(ReferencePreviewBody):
+    actor: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=4000)
+    confirmation_token: str = Field(min_length=8, max_length=512)
+    confirmed_catalog: str = Field(min_length=1, max_length=128)
+    scope_confirmed: bool = False
+
+
+def _require_system_admin(account: AccountContext) -> None:
+    if not account.is_system_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Shared reference writes are system-admin only.",
+        )
 
 
 @router.get("/pressings")
@@ -166,6 +205,54 @@ def pressing_contents(
         "summary": jsonable(summary),
         "rows": [jsonable(row) for row in rows],
     }
+
+
+@router.post("/pressing-contents/{pressing_id}/preview")
+def pressing_contents_preview(
+    pressing_id: int,
+    body: ReferencePreviewBody,
+    account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Preview master-reference UPSERT/DELETE mutations without writing."""
+    _require_system_admin(account)
+    try:
+        preview = preview_reference_changes(
+            get_engine(),
+            pressing_id,
+            [row.model_dump() for row in body.rows],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return jsonable(preview.to_dict())
+
+
+@router.post("/pressing-contents/{pressing_id}/apply")
+def pressing_contents_apply(
+    pressing_id: int,
+    body: ReferenceApplyBody,
+    account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Apply reviewed master-reference mutations for one exact pressing."""
+    _require_system_admin(account)
+    if not body.scope_confirmed:
+        raise HTTPException(
+            status_code=400,
+            detail="Exact-pressing scope must be confirmed.",
+        )
+    try:
+        result = apply_reference_changes(
+            get_engine(),
+            pressing_id,
+            [row.model_dump() for row in body.rows],
+            actor=body.actor or account.display_name,
+            reason=body.reason,
+            confirmation_token=body.confirmation_token,
+            confirmed_catalog=body.confirmed_catalog,
+            scope_confirmed=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return jsonable(result)
 
 
 @router.get("/readiness")

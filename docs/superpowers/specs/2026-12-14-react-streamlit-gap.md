@@ -18,7 +18,7 @@ All **20** Streamlit nav items have React routes. React is still a thin shell fo
 | Check listing completeness | Evaluate metrics + Missing/Shortfalls/Unverified/Damage/record tabs + deep links into Completeness Reference (`?pressing_id=`) and Completeness History landed. |
 | Sales by pressing | Artist alias collapse + tracked-only picker + history/distribution/activity/summary/sales tabs + marketplace/seller comparable filters landed. |
 | Refresh history & exports | Intake charts + job history + additions CSV + job JSON logs + admin warehouse report (presets + column picker + format chrome) landed. |
-| Pressing library / Guided / Normalize / Record maintenance | Write/admin workbenches (browse-only today) |
+| Pressing library / Guided / Normalize / Record maintenance | Edit pressing contents preview/apply landed (system-admin). Guided / Normalize / Record maintenance still browse-only. |
 
 ## Known data holes (not React regressions)
 
@@ -44,4 +44,4 @@ React nav now mirrors Streamlit `app/navigation.py` emoji role cues (🔎 Review
 4. Collection import + land ready / unambiguous new_copy ✅
 5. Headed sync + multi-pressing picks ✅
 6. Completeness deep links into Reference ✅
-7. Keep admin write paths on Streamlit under dual-run
+7. Pressing contents preview/apply ✅ — keep Guided/Normalize/Record admin on Streamlit for now
