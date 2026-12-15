@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from auction_etl.auth.context import AccountContext
@@ -12,6 +13,7 @@ from auction_etl.services.discogs_client import DiscogsClient, DiscogsRateLimitE
 from auction_etl.services.discogs_fill import apply_release_choice
 from auction_etl.services.discogs_identity import search_user_catalog
 from auction_etl.services.review_listings import (
+    export_review_listings_csv,
     load_review_facets,
     load_review_listing,
     load_review_listings,
@@ -84,6 +86,60 @@ def list_listings(
         min_price=min_price,
         max_price=max_price,
     )
+
+
+@router.get("/export.csv")
+def export_listings_csv(
+    account: AccountContext = Depends(require_account),
+    tab: str = Query("recent"),
+    q: str = Query(""),
+    marketplace: str = Query(""),
+    identity_pile: str = Query("all"),
+    seller: str = Query(""),
+    media_type: str = Query(""),
+    media_group: str = Query(""),
+    lot_format: str = Query(""),
+    sale_type: str = Query(""),
+    verdict: str = Query(""),
+    purchase: str = Query(""),
+    recent_only: bool = Query(False),
+    activity_from: str = Query(""),
+    activity_through: str = Query(""),
+    enable_price: bool = Query(False),
+    price_basis: str = Query("USD normalized total"),
+    min_price: float | None = Query(None),
+    max_price: float | None = Query(None),
+) -> Response:
+    """Download the current Review filter as CSV (up to 5,000 rows)."""
+    csv_text, exported, total = export_review_listings_csv(
+        get_engine(),
+        account_id=str(account.account_id),
+        tab=tab,
+        q=q,
+        marketplace=marketplace,
+        identity_pile=identity_pile,
+        seller=seller,
+        media_type=media_type,
+        media_group=media_group,
+        lot_format=lot_format,
+        sale_type=sale_type,
+        verdict=verdict,
+        purchase=purchase,
+        recent_only=recent_only,
+        activity_from=activity_from,
+        activity_through=activity_through,
+        enable_price=enable_price,
+        price_basis=price_basis,
+        min_price=min_price,
+        max_price=max_price,
+    )
+    filename = "review-listings.csv"
+    headers = {
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "X-Export-Rows": str(exported),
+        "X-Export-Total": str(total),
+    }
+    return Response(content=csv_text, media_type="text/csv; charset=utf-8", headers=headers)
 
 
 @router.get("/facets")

@@ -6,6 +6,8 @@ No schema changes — reads existing warehouse views only.
 
 from __future__ import annotations
 
+import csv
+import io
 import math
 import re
 from datetime import date, datetime
@@ -578,9 +580,11 @@ def load_review_listings(
     price_basis: str = "USD normalized total",
     min_price: float | None = None,
     max_price: float | None = None,
+    export: bool = False,
 ) -> dict[str, Any]:
     """Paginated review rows visible to the account."""
-    limit = max(1, min(int(limit), 500))
+    cap = 5000 if export else 500
+    limit = max(1, min(int(limit), cap))
     offset = max(0, int(offset))
     relation = resolve_review_relation(engine)
     collector_columns = set(relation_columns(engine, "warehouse", "auction_collector"))
@@ -760,6 +764,57 @@ def load_review_listings(
             row.pop(key, None)
 
     return {"rows": rows, "total": total, "limit": limit, "offset": offset}
+
+
+_EXPORT_COLUMNS = (
+    "marketplace",
+    "listing_id",
+    "title",
+    "artist",
+    "media_type",
+    "catalog_number",
+    "identity_status",
+    "seller",
+    "ended_at",
+    "gross_price_usd",
+    "final_price_usd",
+    "start_price_usd",
+    "bid_count",
+    "auction_format",
+    "pressing_id",
+    "auction_url",
+    "is_lot",
+)
+
+
+def export_review_listings_csv(
+    engine: Engine,
+    *,
+    account_id: str,
+    **filters: Any,
+) -> tuple[str, int, int]:
+    """CSV for the current Review filter (capped at 5,000 rows)."""
+    payload = load_review_listings(
+        engine,
+        account_id=account_id,
+        limit=5000,
+        offset=0,
+        export=True,
+        **filters,
+    )
+    rows = list(payload.get("rows") or [])
+    total = int(payload.get("total") or len(rows))
+    buffer = io.StringIO()
+    writer = csv.DictWriter(
+        buffer,
+        fieldnames=list(_EXPORT_COLUMNS),
+        extrasaction="ignore",
+        lineterminator="\n",
+    )
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({key: row.get(key) for key in _EXPORT_COLUMNS})
+    return buffer.getvalue(), len(rows), total
 
 
 _LP_MEDIA = frozenset({"LP", "LP_BOX_SET", "SINGLE_12_INCH", "12_INCH_SINGLE"})

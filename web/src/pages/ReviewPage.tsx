@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
+import BarChart from '../components/BarChart'
+import type { BarDatum } from '../components/BarChart'
 import DataGrid from '../components/DataGrid'
-import DataView from '../components/DataView'
 import ReviewEditor from '../components/ReviewEditor'
 import Tabs from '../components/Tabs'
-import { fetchJson, qs } from '../lib/api'
+import { ApiError, fetchJson, qs } from '../lib/api'
 import type { Row } from '../lib/api'
 import { reviewColumnDefs } from '../lib/reviewColumns'
 import { extractRows } from '../lib/rows'
@@ -103,6 +104,52 @@ export default function ReviewPage() {
   const [selected, setSelected] = useState<{ marketplace: string; listingId: string } | null>(null)
   const [reloadKey, setReloadKey] = useState(0)
   const [filtersOpen, setFiltersOpen] = useState(false)
+  const [exporting, setExporting] = useState(false)
+  const [exportNote, setExportNote] = useState<string | null>(null)
+
+  const filterParams = useMemo(
+    () => ({
+      tab,
+      q: query,
+      marketplace,
+      identity_pile: identityPile,
+      seller: sellerQuery,
+      media_type: mediaType === 'all' ? '' : mediaType,
+      media_group: mediaGroup,
+      lot_format: mediaGroup === 'Lots' && lotFormat !== 'All' ? lotFormat : '',
+      sale_type: saleType === 'all' ? '' : saleType,
+      verdict: verdict === 'all' ? '' : verdict,
+      purchase: purchase === 'all' ? '' : purchase,
+      recent_only: recentOnly,
+      activity_from: filterDates ? activityFrom : '',
+      activity_through: filterDates ? activityThrough : '',
+      enable_price: enablePrice,
+      price_basis: priceBasis,
+      min_price: enablePrice ? minPrice : undefined,
+      max_price: enablePrice && maxPrice > 0 ? maxPrice : undefined,
+    }),
+    [
+      tab,
+      query,
+      marketplace,
+      identityPile,
+      sellerQuery,
+      mediaType,
+      mediaGroup,
+      lotFormat,
+      saleType,
+      verdict,
+      purchase,
+      recentOnly,
+      filterDates,
+      activityFrom,
+      activityThrough,
+      enablePrice,
+      priceBasis,
+      minPrice,
+      maxPrice,
+    ],
+  )
 
   useEffect(() => {
     let cancelled = false
@@ -112,24 +159,7 @@ export default function ReviewPage() {
       `/api/review/listings${qs({
         limit: pageSize,
         offset,
-        tab,
-        q: query,
-        marketplace,
-        identity_pile: identityPile,
-        seller: sellerQuery,
-        media_type: mediaType === 'all' ? '' : mediaType,
-        media_group: mediaGroup,
-        lot_format: mediaGroup === 'Lots' && lotFormat !== 'All' ? lotFormat : '',
-        sale_type: saleType === 'all' ? '' : saleType,
-        verdict: verdict === 'all' ? '' : verdict,
-        purchase: purchase === 'all' ? '' : purchase,
-        recent_only: recentOnly,
-        activity_from: filterDates ? activityFrom : '',
-        activity_through: filterDates ? activityThrough : '',
-        enable_price: enablePrice,
-        price_basis: priceBasis,
-        min_price: enablePrice ? minPrice : undefined,
-        max_price: enablePrice && maxPrice > 0 ? maxPrice : undefined,
+        ...filterParams,
       })}`,
     )
       .then((d) => !cancelled && setPayload(d))
@@ -138,30 +168,7 @@ export default function ReviewPage() {
     return () => {
       cancelled = true
     }
-  }, [
-    tab,
-    query,
-    offset,
-    reloadKey,
-    marketplace,
-    identityPile,
-    sellerQuery,
-    mediaType,
-    mediaGroup,
-    lotFormat,
-    saleType,
-    verdict,
-    purchase,
-    recentOnly,
-    filterDates,
-    activityFrom,
-    activityThrough,
-    enablePrice,
-    priceBasis,
-    minPrice,
-    maxPrice,
-    pageSize,
-  ])
+  }, [filterParams, offset, pageSize, reloadKey])
 
   useEffect(() => {
     let cancelled = false
@@ -202,7 +209,69 @@ export default function ReviewPage() {
   ])
 
   const { rows, total } = extractRows(payload)
-  const gridTab = rows.length > 0 || tab === 'recent' || tab === 'history'
+
+  async function exportCsv() {
+    setExporting(true)
+    setExportNote(null)
+    try {
+      const res = await fetch(`/api/review/export.csv${qs(filterParams)}`, {
+        credentials: 'include',
+        headers: { Accept: 'text/csv' },
+      })
+      if (!res.ok) {
+        let detail = res.statusText
+        try {
+          const body = await res.json()
+          detail = typeof body?.detail === 'string' ? body.detail : detail
+        } catch {
+          /* ignore */
+        }
+        throw new ApiError(res.status, detail || `HTTP ${res.status}`)
+      }
+      const blob = await res.blob()
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = 'review-listings.csv'
+      anchor.click()
+      URL.revokeObjectURL(url)
+      const exported = res.headers.get('X-Export-Rows')
+      const totalHeader = res.headers.get('X-Export-Total')
+      setExportNote(
+        exported && totalHeader
+          ? `Exported ${Number(exported).toLocaleString()} of ${Number(totalHeader).toLocaleString()} matching rows`
+          : 'Export downloaded',
+      )
+    } catch (e) {
+      setExportNote(e instanceof Error ? e.message : 'Export failed')
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  const insightBars = useMemo(() => {
+    const byMarketplace = new Map<string, number>()
+    const byMedia = new Map<string, number>()
+    const byStatus = new Map<string, number>()
+    for (const row of rows) {
+      const mp = String(row.marketplace || 'unknown')
+      byMarketplace.set(mp, (byMarketplace.get(mp) || 0) + 1)
+      const media = String(row.media_type || 'Unset')
+      byMedia.set(media, (byMedia.get(media) || 0) + 1)
+      const status = String(row.identity_status || 'unmatched')
+      byStatus.set(status, (byStatus.get(status) || 0) + 1)
+    }
+    const toBars = (map: Map<string, number>): BarDatum[] =>
+      [...map.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 12)
+        .map(([label, value]) => ({ label, value }))
+    return {
+      marketplaces: toBars(byMarketplace),
+      media: toBars(byMedia),
+      status: toBars(byStatus),
+    }
+  }, [rows])
 
   function changeTab(t: TabId) {
     setTab(t)
@@ -681,6 +750,14 @@ export default function ReviewPage() {
               >
                 Filters{activeFilterCount ? ` · ${activeFilterCount}` : ''}
               </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={exporting || loading}
+                onClick={() => void exportCsv()}
+              >
+                {exporting ? 'Exporting…' : 'Export CSV'}
+              </button>
               <div className="spacer" />
               <span className="muted small">
                 {loading
@@ -709,19 +786,32 @@ export default function ReviewPage() {
           </div>
 
           {error && <p className="error">{error}</p>}
+          {exportNote && <p className="muted small">{exportNote}</p>}
+
+          {tab === 'data_status' && (
+            <p className="muted small">
+              Work queue: listings that still lack a collector verdict or notes. Same filters as
+              Recent apply.
+            </p>
+          )}
+          {tab === 'insights' && (
+            <section className="refresh-chart-grid" style={{ marginBottom: '0.75rem' }}>
+              <BarChart title="By marketplace (this page)" data={insightBars.marketplaces} horizontal />
+              <BarChart title="By media (this page)" data={insightBars.media} horizontal />
+              <BarChart title="By identity status (this page)" data={insightBars.status} horizontal />
+            </section>
+          )}
 
           <div className="review-stack">
             <div className="review-grid">
-              {gridTab && !error ? (
+              {!error ? (
                 <DataGrid
                   rows={rows}
                   columns={reviewColumnDefs(rows)}
                   height={selected ? 320 : 'calc(100vh - 280px)'}
                   onRowClick={openRow}
                 />
-              ) : (
-                payload != null && <DataView payload={payload} />
-              )}
+              ) : null}
             </div>
             {selected && (
               <ReviewEditor
