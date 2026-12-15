@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
 import type { ColDef } from 'ag-grid-community'
+import { useSearchParams } from 'react-router-dom'
 import DataGrid from '../components/DataGrid'
 import { fetchJson, qs } from '../lib/api'
 import type { Row } from '../lib/api'
@@ -32,6 +33,8 @@ const contentColumns: ColDef[] = [
 ]
 
 export default function PressingContentsPage() {
+  const [searchParams, setSearchParams] = useSearchParams()
+  const deepLinkId = Number(searchParams.get('pressing_id') || 0) || null
   const [q, setQ] = useState('')
   const [query, setQuery] = useState('')
   const [pressings, setPressings] = useState<Row[]>([])
@@ -57,6 +60,23 @@ export default function PressingContentsPage() {
     }
   }, [query])
 
+  // Deep-link: select matching search row, or synthesize a stub so contents still load.
+  useEffect(() => {
+    if (!deepLinkId) return
+    const match = pressings.find(
+      (row) => Number(row.pressing_reference_id) === deepLinkId,
+    )
+    if (match) {
+      setSelected(match)
+      return
+    }
+    if (loading) return
+    setSelected((current) => {
+      if (current && Number(current.pressing_reference_id) === deepLinkId) return current
+      return { pressing_reference_id: deepLinkId, canonical_title: `#${deepLinkId}` }
+    })
+  }, [deepLinkId, pressings, loading])
+
   useEffect(() => {
     const id = selected?.pressing_reference_id
     if (id == null) {
@@ -78,11 +98,21 @@ export default function PressingContentsPage() {
     return () => {
       cancelled = true
     }
-  }, [selected])
+  }, [selected?.pressing_reference_id])
 
   function onSearch(e: FormEvent) {
     e.preventDefault()
     setQuery(q.trim())
+  }
+
+  function selectPressing(row: Row) {
+    setSelected(row)
+    const id = Number(row.pressing_reference_id || 0)
+    if (id > 0) {
+      setSearchParams({ pressing_id: String(id) })
+    } else {
+      setSearchParams({})
+    }
   }
 
   const chips = useMemo(() => {
@@ -121,13 +151,16 @@ export default function PressingContentsPage() {
         rows={pressings}
         columns={pressingColumns}
         height={240}
-        onRowClick={(row) => setSelected(row)}
+        onRowClick={(row) => selectPressing(row)}
       />
 
       {selected && (
         <>
           <h2>
-            Contents for {formatCell(selected.catalog_number) || formatCell(selected.canonical_title)}
+            Contents for{' '}
+            {formatCell(selected.catalog_number) ||
+              formatCell(selected.canonical_title) ||
+              `#${selected.pressing_reference_id}`}
             {loadingContents ? <span className="muted small"> · Loading…</span> : null}
           </h2>
           {chips.length > 0 && (

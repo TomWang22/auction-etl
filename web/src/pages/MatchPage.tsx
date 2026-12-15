@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
 import type { ColDef, ICellRendererParams } from 'ag-grid-community'
+import { Link } from 'react-router-dom'
 import DataGrid from '../components/DataGrid'
 import Tabs from '../components/Tabs'
 import { fetchJson, qs } from '../lib/api'
@@ -632,7 +633,12 @@ export default function MatchPage() {
                   <p className="warn-note">
                     This pressing has no REQUIRED master-reference rows. Assignment can proceed, but
                     Listing Completeness will stay at NO_VERIFIED_REFERENCE until Completeness
-                    Reference asserts components.
+                    Reference asserts components.{' '}
+                    <Link
+                      to={`/pressing-contents?pressing_id=${Number(selectedPressing.pressing_id)}`}
+                    >
+                      Open Completeness Reference
+                    </Link>
                   </p>
                 )}
               </section>

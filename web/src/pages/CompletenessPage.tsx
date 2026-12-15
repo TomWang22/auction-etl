@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import type { ColDef } from 'ag-grid-community'
+import { Link } from 'react-router-dom'
 import DataGrid from '../components/DataGrid'
 import Tabs from '../components/Tabs'
 import { fetchJson, qs } from '../lib/api'
@@ -200,13 +201,27 @@ export default function CompletenessPage() {
               {String(evaluation.status) === 'NO_VERIFIED_REFERENCE' && (
                 <div className="status-banner tone-warn">
                   Pressing {String(evaluation.pressing_id)} is assigned, but Completeness Reference
-                  has no REQUIRED or NOT_INCLUDED rows for it.
+                  has no REQUIRED or NOT_INCLUDED rows for it.{' '}
+                  {evaluation.pressing_id != null && (
+                    <Link to={`/pressing-contents?pressing_id=${Number(evaluation.pressing_id)}`}>
+                      Open Completeness Reference
+                    </Link>
+                  )}
                 </div>
               )}
               <p>{String(evaluation.explanation || '')}</p>
               <p className="muted small">
                 Damage is reported separately from structural completeness. A structurally complete
-                copy may still have documented damage.
+                copy may still have documented damage. Use Collector analytics → Components for
+                listing observations; use{' '}
+                {evaluation.pressing_id != null ? (
+                  <Link to={`/pressing-contents?pressing_id=${Number(evaluation.pressing_id)}`}>
+                    Completeness Reference
+                  </Link>
+                ) : (
+                  <Link to="/pressing-contents">Completeness Reference</Link>
+                )}{' '}
+                to edit the exact-pressing master.
               </p>
               <Tabs
                 tabs={[...EVAL_TABS]}
@@ -218,6 +233,9 @@ export default function CompletenessPage() {
               ) : (
                 <DataGrid rows={detailRows} height={240} />
               )}
+              <p className="muted small" style={{ marginTop: '0.75rem' }}>
+                <Link to="/completeness-history">Open immutable completeness history</Link>
+              </p>
             </>
           )}
         </section>
