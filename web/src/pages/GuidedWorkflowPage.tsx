@@ -36,6 +36,7 @@ export default function GuidedWorkflowPage() {
   const [rows, setRows] = useState<Row[]>([])
   const [total, setTotal] = useState(0)
   const [selected, setSelected] = useState<Row | null>(null)
+  const [progress, setProgress] = useState<Row | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [status, setStatus] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -65,12 +66,33 @@ export default function GuidedWorkflowPage() {
     }
   }, [query])
 
+  const pressingId = Number(selected?.pressing_id || 0)
+
+  useEffect(() => {
+    if (!pressingId) {
+      setProgress(null)
+      return
+    }
+    let cancelled = false
+    fetchJson<Row>(`/api/library/cohorts/${pressingId}/progress`)
+      .then((payload) => {
+        if (!cancelled) setProgress(payload)
+      })
+      .catch((e: Error) => {
+        if (!cancelled) {
+          setProgress(null)
+          setError(e.message)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [pressingId])
+
   function onSearch(e: FormEvent) {
     e.preventDefault()
     setQuery(q.trim())
   }
-
-  const pressingId = Number(selected?.pressing_id || 0)
 
   async function downloadWorksheet() {
     if (!pressingId) return
@@ -165,6 +187,7 @@ export default function GuidedWorkflowPage() {
 
   const previewRows = Array.isArray(preview?.rows) ? (preview?.rows as Row[]) : []
   const previewErrors = Array.isArray(preview?.errors) ? (preview?.errors as unknown[]) : []
+  const stageRows = Array.isArray(progress?.stages) ? (progress?.stages as Row[]) : []
 
   return (
     <div className="page">
@@ -172,10 +195,10 @@ export default function GuidedWorkflowPage() {
         <h1>Guided pressing workflow</h1>
         <p className="muted">
           Exact-pressing cohorts for identity, evidence, completeness, condition, and readiness
-          work.
+          work. Select a cohort for stage progress and worksheet export.
           {isAdmin
-            ? ' System admins can download a cohort worksheet and preview/apply CONDITION or ANALYSIS_FACTOR batches.'
-            : ' Select a cohort to download its worksheet; write-back stays admin-only.'}
+            ? ' System admins can preview/apply CONDITION or ANALYSIS_FACTOR batches.'
+            : ' Write-back stays admin-only. Full interactive stages 3–5 / 8–11 remain on Streamlit.'}
         </p>
       </header>
 
@@ -210,7 +233,7 @@ export default function GuidedWorkflowPage() {
         <section className="refresh-status">
           <div className="refresh-status-head">
             <h2>
-              Cohort worksheet · pressing {pressingId}
+              Cohort · pressing {pressingId}
               {selected.display_artist || selected.display_title
                 ? ` · ${String(selected.display_artist || '')} — ${String(
                     selected.display_title || '',
@@ -218,10 +241,59 @@ export default function GuidedWorkflowPage() {
                 : ''}
             </h2>
             <p className="muted small">
-              Download the cohort-scoped CSV, set apply=TRUE only on approved rows, then preview
-              and apply.
+              Stage progress for the eleven Guided steps, plus CONDITION / ANALYSIS_FACTOR
+              worksheet download
+              {isAdmin ? ' and admin apply.' : '.'}
             </p>
           </div>
+
+          {progress && (
+            <div className="stat-row">
+              <div className="stat-chip">
+                <span className="muted small">Stages complete</span>
+                <strong>
+                  {Number(progress.completed_stages || 0)}/{stageRows.length || 11}
+                </strong>
+              </div>
+              <div className="stat-chip">
+                <span className="muted small">Listings</span>
+                <strong>{Number(progress.listing_count || 0).toLocaleString()}</strong>
+              </div>
+              <div className="stat-chip">
+                <span className="muted small">Ready</span>
+                <strong>{Number(progress.ready_listings || 0).toLocaleString()}</strong>
+              </div>
+            </div>
+          )}
+          {stageRows.length > 0 && (
+            <DataGrid
+              rows={stageRows}
+              columns={[
+                { field: 'stage', headerName: '#', width: 70 },
+                { field: 'name', headerName: 'Stage', width: 260 },
+                {
+                  field: 'complete',
+                  headerName: 'Done',
+                  width: 90,
+                  valueFormatter: (p) => (p.value ? 'yes' : ''),
+                },
+                {
+                  field: 'detail',
+                  headerName: 'Detail',
+                  flex: 1,
+                  minWidth: 220,
+                  tooltipValueGetter: (p) => formatCell(p.value),
+                },
+              ]}
+              height={280}
+            />
+          )}
+
+          <h3>Cohort worksheet</h3>
+          <p className="muted small">
+            Download the cohort-scoped CSV, set apply=TRUE only on approved rows, then preview and
+            apply.
+          </p>
           <div className="toolbar" style={{ flexWrap: 'wrap', gap: '0.55rem' }}>
             <label className="field">
               <span>Work type</span>

@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from auction_etl.auth.context import AccountContext
 from auction_etl.services.cohort_curation_wizard import (
+    cohort_progress,
     export_cohort_workbook,
     list_cohorts,
 )
@@ -506,6 +507,21 @@ def cohorts(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     slim = [jsonable(row) for row in rows[:limit]]
     return {"rows": slim, "total": len(rows)}
+
+
+@router.get("/cohorts/{pressing_id}/progress")
+def cohort_progress_view(
+    pressing_id: int,
+    _account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Eleven-stage Guided workflow completion for one pressing cohort."""
+    try:
+        progress = cohort_progress(get_engine(), pressing_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return jsonable(progress)
 
 
 @router.get("/cohorts/{pressing_id}/workbook.csv")
