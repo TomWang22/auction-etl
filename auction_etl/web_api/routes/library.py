@@ -36,8 +36,11 @@ from auction_etl.services.normalization_readiness import (
     readiness_summary,
 )
 from auction_etl.services.normalization_workbench import (
+    WORK_TABLES,
+    apply_workbook,
     list_queue,
     list_work_batches,
+    preview_workbook,
 )
 from auction_etl.services.pressing_reference_admin import list_component_types
 from auction_etl.services.pressing_reference_catalog import list_pressing_references
@@ -109,6 +112,18 @@ class MediaProfileApplyBody(MediaProfilePreviewBody):
 
 class RecordRestoreBody(BaseModel):
     audit_event_id: int = Field(ge=1)
+    actor: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=4000)
+    confirm: bool = False
+
+
+class NormalizeWorkbookBody(BaseModel):
+    work_type: str = Field(min_length=1, max_length=64)
+    csv_text: str = Field(min_length=1, max_length=5_000_000)
+    filename: str | None = Field(default=None, max_length=256)
+
+
+class NormalizeWorkbookApplyBody(NormalizeWorkbookBody):
     actor: str = Field(min_length=1, max_length=200)
     reason: str = Field(min_length=1, max_length=4000)
     confirm: bool = False
@@ -504,7 +519,64 @@ def normalize_queue(
         "rows": [jsonable(row) for row in rows],
         "batches": [jsonable(row) for row in batches],
         "total": len(rows),
+        "work_types": list(WORK_TABLES.keys()),
     }
+
+
+@router.post("/normalize/preview")
+def normalize_preview(
+    body: NormalizeWorkbookBody,
+    account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Dry-run a CONDITION / ANALYSIS_FACTOR worksheet CSV."""
+    _require_system_admin(account)
+    work_type = body.work_type.strip().upper()
+    if work_type not in WORK_TABLES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported work type: {work_type}",
+        )
+    try:
+        preview = preview_workbook(
+            get_engine(),
+            work_type,
+            body.csv_text.encode("utf-8"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return jsonable(preview)
+
+
+@router.post("/normalize/apply")
+def normalize_apply(
+    body: NormalizeWorkbookApplyBody,
+    account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Apply a validated normalization worksheet (system-admin)."""
+    _require_system_admin(account)
+    if not body.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Confirm the preview before applying the batch.",
+        )
+    work_type = body.work_type.strip().upper()
+    if work_type not in WORK_TABLES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported work type: {work_type}",
+        )
+    try:
+        result = apply_workbook(
+            get_engine(),
+            work_type,
+            body.csv_text.encode("utf-8"),
+            actor=body.actor or account.display_name,
+            reason=body.reason,
+            filename=body.filename,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return jsonable(result)
 
 
 @router.get("/record-maintenance")

@@ -842,11 +842,18 @@ export default function ReviewPage() {
             </p>
           )}
           {tab === 'insights' && (
-            <section className="refresh-chart-grid" style={{ marginBottom: '0.75rem' }}>
-              <BarChart title="By marketplace (this page)" data={insightBars.marketplaces} horizontal />
-              <BarChart title="By media (this page)" data={insightBars.media} horizontal />
-              <BarChart title="By identity status (this page)" data={insightBars.status} horizontal />
-            </section>
+            <>
+              <div className="status-banner tone-info" style={{ marginBottom: '0.75rem' }}>
+                Page-level charts are live here. The five-tab admin Insights curator (Pressing /
+                Components / Condition / Auction behavior / Scores) remains on Streamlit under
+                dual-run until that workbench is ported.
+              </div>
+              <section className="refresh-chart-grid" style={{ marginBottom: '0.75rem' }}>
+                <BarChart title="By marketplace (this page)" data={insightBars.marketplaces} horizontal />
+                <BarChart title="By media (this page)" data={insightBars.media} horizontal />
+                <BarChart title="By identity status (this page)" data={insightBars.status} horizontal />
+              </section>
+            </>
           )}
 
           <div className="review-stack">
