@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import type { FormEvent } from 'react'
+import type { ChangeEvent, FormEvent } from 'react'
 import type { ColDef, ICellRendererParams } from 'ag-grid-community'
 import BarChart from '../components/BarChart'
 import DataGrid from '../components/DataGrid'
@@ -113,6 +113,8 @@ export default function SalesByPressingPage() {
   const [loadingCatalog, setLoadingCatalog] = useState(false)
   const [loadingSales, setLoadingSales] = useState(false)
   const [analysisTab, setAnalysisTab] = useState<AnalysisTab>('history')
+  const [marketFilter, setMarketFilter] = useState<string[]>([])
+  const [sellerFilter, setSellerFilter] = useState<string[]>([])
 
   useEffect(() => {
     let cancelled = false
@@ -166,11 +168,15 @@ export default function SalesByPressingPage() {
     if (!selected?.catalog_number) {
       setSales([])
       setStats({})
+      setMarketFilter([])
+      setSellerFilter([])
       return
     }
     let cancelled = false
     setLoadingSales(true)
     setError(null)
+    setMarketFilter([])
+    setSellerFilter([])
     const catalogNumber = String(selected.catalog_number)
     const mediaType = selected.media_type != null ? String(selected.media_type) : ''
     fetchJson(
@@ -220,9 +226,37 @@ export default function SalesByPressingPage() {
     [catalog],
   )
 
+  const marketplaceChoices = useMemo(() => {
+    const set = new Set<string>()
+    for (const row of sales) {
+      const value = String(row.marketplace || '').trim()
+      if (value) set.add(value)
+    }
+    return [...set].sort((a, b) => a.localeCompare(b))
+  }, [sales])
+
+  const sellerChoices = useMemo(() => {
+    const set = new Set<string>()
+    for (const row of sales) {
+      const value = String(row.seller || '').trim()
+      if (value) set.add(value)
+    }
+    return [...set].sort((a, b) => a.localeCompare(b))
+  }, [sales])
+
+  const filteredSales = useMemo(() => {
+    return sales.filter((row) => {
+      const marketplace = String(row.marketplace || '').trim()
+      const seller = String(row.seller || '').trim()
+      if (marketFilter.length && !marketFilter.includes(marketplace)) return false
+      if (sellerFilter.length && !sellerFilter.includes(seller)) return false
+      return true
+    })
+  }, [sales, marketFilter, sellerFilter])
+
   const scatterPoints = useMemo(
     () =>
-      sales
+      filteredSales
         .map((row) => {
           const ended = row.ended_at != null ? Date.parse(String(row.ended_at)) : NaN
           const price = Number(row.gross_price_usd)
@@ -235,12 +269,12 @@ export default function SalesByPressingPage() {
           }
         })
         .filter((p): p is NonNullable<typeof p> => p != null),
-    [sales],
+    [filteredSales],
   )
 
   const monthlyBars = useMemo(() => {
     const counts = new Map<string, number>()
-    for (const row of sales) {
+    for (const row of filteredSales) {
       if (row.ended_at == null) continue
       const key = monthKey(String(row.ended_at))
       if (!key) continue
@@ -249,11 +283,11 @@ export default function SalesByPressingPage() {
     return [...counts.entries()]
       .sort((a, b) => a[0].localeCompare(b[0]))
       .map(([label, value]) => ({ label, value }))
-  }, [sales])
+  }, [filteredSales])
 
   const distributionSeries = useMemo(() => {
     const byMarketplace = new Map<string, number[]>()
-    for (const row of sales) {
+    for (const row of filteredSales) {
       const price = Number(row.gross_price_usd)
       if (!Number.isFinite(price)) continue
       const key = String(row.marketplace || 'unknown')
@@ -262,11 +296,11 @@ export default function SalesByPressingPage() {
       byMarketplace.set(key, list)
     }
     return [...byMarketplace.entries()].map(([label, values]) => ({ label, values }))
-  }, [sales])
+  }, [filteredSales])
 
   const marketplaceSummary = useMemo(() => {
     const groups = new Map<string, number[]>()
-    for (const row of sales) {
+    for (const row of filteredSales) {
       const price = Number(row.gross_price_usd)
       if (!Number.isFinite(price)) continue
       const key = String(row.marketplace || 'unknown')
@@ -287,12 +321,12 @@ export default function SalesByPressingPage() {
         }
       })
       .sort((a, b) => b.sales - a.sales)
-  }, [sales])
+  }, [filteredSales])
 
   const sellerSummary = useMemo(() => {
     type Acc = { prices: number[]; latest: number; ended: number }
     const groups = new Map<string, Acc>()
-    for (const row of sales) {
+    for (const row of filteredSales) {
       const price = Number(row.gross_price_usd)
       if (!Number.isFinite(price)) continue
       const marketplace = String(row.marketplace || 'unknown')
@@ -321,20 +355,53 @@ export default function SalesByPressingPage() {
         }
       })
       .sort((a, b) => b.sales - a.sales || b.median - a.median)
-  }, [sales])
+  }, [filteredSales])
+
+  const filteredStats = useMemo(() => {
+    const prices = filteredSales
+      .map((row) => Number(row.gross_price_usd))
+      .filter((value) => Number.isFinite(value))
+    if (!prices.length) {
+      return { sales: 0, min_usd: null, max_usd: null, avg_usd: null }
+    }
+    return {
+      sales: prices.length,
+      min_usd: Math.min(...prices),
+      max_usd: Math.max(...prices),
+      avg_usd: prices.reduce((sum, value) => sum + value, 0) / prices.length,
+    }
+  }, [filteredSales])
 
   const heroStats = useMemo(() => {
-    const marketplaces = new Set(sales.map((row) => String(row.marketplace || '')).filter(Boolean))
-    const sellers = new Set(sales.map((row) => String(row.seller || '')).filter(Boolean))
+    const marketplaces = new Set(
+      filteredSales.map((row) => String(row.marketplace || '')).filter(Boolean),
+    )
+    const sellers = new Set(filteredSales.map((row) => String(row.seller || '')).filter(Boolean))
+    const usingFilter = marketFilter.length > 0 || sellerFilter.length > 0
     return {
-      stored_sales: Number(selected?.sale_count ?? sales.length),
-      marketplaces: Number(selected?.marketplace_count ?? marketplaces.size),
-      sellers: Number(selected?.seller_count ?? sellers.size),
-      min_usd: stats.min_usd,
-      max_usd: stats.max_usd,
-      avg_usd: stats.avg_usd,
+      stored_sales: usingFilter
+        ? filteredStats.sales
+        : Number(selected?.sale_count ?? stats.sales ?? sales.length),
+      marketplaces: usingFilter
+        ? marketplaces.size
+        : Number(selected?.marketplace_count ?? marketplaces.size),
+      sellers: usingFilter ? sellers.size : Number(selected?.seller_count ?? sellers.size),
+      min_usd: usingFilter ? filteredStats.min_usd : stats.min_usd,
+      max_usd: usingFilter ? filteredStats.max_usd : stats.max_usd,
+      avg_usd: usingFilter ? filteredStats.avg_usd : stats.avg_usd,
     }
-  }, [sales, selected, stats])
+  }, [filteredSales, filteredStats, marketFilter, sellerFilter, sales.length, selected, stats])
+
+  function toggleMarket(name: string) {
+    setMarketFilter((current) =>
+      current.includes(name) ? current.filter((item) => item !== name) : [...current, name],
+    )
+  }
+
+  function onSellerSelect(e: ChangeEvent<HTMLSelectElement>) {
+    const values = [...e.target.selectedOptions].map((option) => option.value)
+    setSellerFilter(values)
+  }
 
   function submit(e: FormEvent) {
     e.preventDefault()
@@ -505,6 +572,65 @@ export default function SalesByPressingPage() {
 
       {selected && (
         <>
+          <div className="toolbar comparable-filters">
+            <span className="muted small">Comparables</span>
+            <div className="pill-row" role="group" aria-label="Marketplace filter">
+              {marketplaceChoices.map((name) => {
+                const active = marketFilter.length === 0 || marketFilter.includes(name)
+                return (
+                  <button
+                    key={name}
+                    type="button"
+                    className={
+                      marketFilter.includes(name)
+                        ? 'pill active'
+                        : marketFilter.length === 0
+                          ? 'pill'
+                          : 'pill'
+                    }
+                    aria-pressed={marketFilter.includes(name)}
+                    onClick={() => toggleMarket(name)}
+                    style={{ opacity: active ? 1 : 0.45 }}
+                  >
+                    {name}
+                  </button>
+                )
+              })}
+              {marketFilter.length > 0 && (
+                <button type="button" className="btn" onClick={() => setMarketFilter([])}>
+                  All marketplaces
+                </button>
+              )}
+            </div>
+            <label className="field inline-field">
+              <span>Sellers</span>
+              <select
+                multiple
+                value={sellerFilter}
+                onChange={onSellerSelect}
+                aria-label="Seller filter"
+                size={Math.min(6, Math.max(3, sellerChoices.length || 3))}
+                style={{ minWidth: 220 }}
+              >
+                {sellerChoices.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {sellerFilter.length > 0 && (
+              <button type="button" className="btn" onClick={() => setSellerFilter([])}>
+                All sellers
+              </button>
+            )}
+            <span className="muted small">
+              {loadingSales
+                ? 'Loading…'
+                : `${filteredSales.length.toLocaleString()} of ${sales.length.toLocaleString()} sales`}
+            </span>
+          </div>
+
           <Tabs
             tabs={[...ANALYSIS_TABS]}
             active={analysisTab}
@@ -523,7 +649,7 @@ export default function SalesByPressingPage() {
                   Each row is one completed sale. Non-USD prices keep the original amount and show
                   the stored USD conversion beside it.
                 </p>
-                <DataGrid rows={sales} columns={salesColumns} height={320} />
+                <DataGrid rows={filteredSales} columns={salesColumns} height={320} />
               </>
             )}
 
@@ -556,16 +682,19 @@ export default function SalesByPressingPage() {
               <>
                 <div className="toolbar">
                   <strong>
-                    {loadingSales ? 'Loading sales…' : `${sales.length} comparable sale(s)`}
+                    {loadingSales
+                      ? 'Loading sales…'
+                      : `${filteredSales.length} comparable sale(s)`}
                   </strong>
                 </div>
-                <DataGrid rows={sales} columns={salesColumns} height={420} />
+                <DataGrid rows={filteredSales} columns={salesColumns} height={420} />
               </>
             )}
           </div>
           <p className="muted small">
             One record keeps Buyee, eBay, and Gripsweat together. Charts use stored USD; each row
-            still shows the original amount. Zero-bid auctions are left out.
+            still shows the original amount. Zero-bid auctions are left out. Marketplace pills and
+            seller multi-select narrow the comparable set like Streamlit.
           </p>
         </>
       )}
