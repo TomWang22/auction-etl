@@ -26,8 +26,10 @@ from auction_etl.services.media_aware_reference import (
 from auction_etl.services.deterministic_verdicts import list_rules, set_rule_active
 from auction_etl.services.evidence_intake import list_active_sources
 from auction_etl.services.media_profile_admin import (
+    apply_profile_changes,
     list_media_types,
     load_profile_editor,
+    preview_profile_changes,
 )
 from auction_etl.services.normalization_readiness import (
     list_readiness,
@@ -82,6 +84,26 @@ class ScoringRuleActiveBody(BaseModel):
     active: bool
     actor: str = Field(min_length=1, max_length=200)
     reason: str = Field(min_length=1, max_length=4000)
+
+
+class MediaProfileRowBody(BaseModel):
+    component_code: str = Field(min_length=1, max_length=64)
+    enabled: bool = False
+    field_group: str | None = None
+    sort_order: int | None = None
+    notes: str | None = None
+    display_name: str | None = None
+    persisted: bool | None = None
+
+
+class MediaProfilePreviewBody(BaseModel):
+    rows: list[MediaProfileRowBody] = Field(min_length=1)
+
+
+class MediaProfileApplyBody(MediaProfilePreviewBody):
+    actor: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=4000)
+    confirmation_token: str = Field(min_length=8, max_length=512)
 
 
 def _require_system_admin(account: AccountContext) -> None:
@@ -391,6 +413,47 @@ def media_profile(
         "rows": [jsonable(row) for row in rows],
         "total": len(rows),
     }
+
+
+@router.post("/media-profiles/{media_type}/preview")
+def media_profile_preview(
+    media_type: str,
+    body: MediaProfilePreviewBody,
+    account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Preview media-profile mutations without writing."""
+    _require_system_admin(account)
+    try:
+        preview = preview_profile_changes(
+            get_engine(),
+            media_type,
+            [row.model_dump() for row in body.rows],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return jsonable(preview.to_dict())
+
+
+@router.post("/media-profiles/{media_type}/apply")
+def media_profile_apply(
+    media_type: str,
+    body: MediaProfileApplyBody,
+    account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Apply reviewed media-profile mutations (system-admin)."""
+    _require_system_admin(account)
+    try:
+        result = apply_profile_changes(
+            get_engine(),
+            media_type,
+            [row.model_dump() for row in body.rows],
+            actor=body.actor or account.display_name,
+            reason=body.reason,
+            confirmation_token=body.confirmation_token,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return jsonable(result)
 
 
 @router.get("/components")
