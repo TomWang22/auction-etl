@@ -70,6 +70,7 @@ export default function CollectionPage() {
   const [paste, setPaste] = useState('')
   const [importBusy, setImportBusy] = useState(false)
   const [importNote, setImportNote] = useState<string | null>(null)
+  const [classifyStats, setClassifyStats] = useState<Row>({})
 
   useEffect(() => {
     if (tab !== 'shelf' && tab !== 'acquisition') return
@@ -153,9 +154,43 @@ export default function CollectionPage() {
     try {
       const result = await fetchJson<Row>('/api/collection/import/pending', { method: 'DELETE' })
       setImportNote(String(result.note || 'Cleared.'))
+      setClassifyStats({})
       refreshAcquisition()
     } catch (e) {
       setImportNote(e instanceof Error ? e.message : 'Clear failed')
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
+  async function classifyPending() {
+    setImportBusy(true)
+    setImportNote(null)
+    try {
+      const result = await fetchJson<Row>('/api/collection/import/classify')
+      setClassifyStats((result.stats as Row) || {})
+      const stats = (result.stats as Row) || {}
+      const bits = Object.entries(stats)
+        .filter(([, n]) => Number(n) > 0)
+        .map(([label, n]) => `${label} ${Number(n).toLocaleString()}`)
+      setImportNote(bits.length ? `Classified: ${bits.join(' · ')}` : 'Nothing to classify.')
+    } catch (e) {
+      setImportNote(e instanceof Error ? e.message : 'Classify failed')
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
+  async function landReady() {
+    setImportBusy(true)
+    setImportNote(null)
+    try {
+      const result = await fetchJson<Row>('/api/collection/import/land-ready', { method: 'POST' })
+      setImportNote(String(result.note || 'Done.'))
+      setClassifyStats({})
+      refreshAcquisition()
+    } catch (e) {
+      setImportNote(e instanceof Error ? e.message : 'Land failed')
     } finally {
       setImportBusy(false)
     }
@@ -295,8 +330,9 @@ export default function CollectionPage() {
             <h3>Bring in purchases</h3>
             <p className="muted small">
               Paste a Buyee won list, eBay purchase history, or Record City order page. Rows land in
-              the pending queue (same durable file Streamlit uses). Landing unmatched copies onto
-              the shelf with Discogs still runs in Streamlit for now.
+              the pending queue (same durable file Streamlit uses). <strong>Land ready matches</strong>{' '}
+              marks warehouse listings as purchased. Unmatched / need-catalog copies still need
+              Streamlit Bring-in for Discogs shelf landing.
             </p>
             <textarea
               value={paste}
@@ -319,12 +355,36 @@ export default function CollectionPage() {
                 type="button"
                 className="btn"
                 disabled={importBusy || pendingRows.length === 0}
+                onClick={() => void classifyPending()}
+              >
+                Classify pending
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={importBusy || pendingRows.length === 0}
+                onClick={() => void landReady()}
+              >
+                Land ready matches
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={importBusy || pendingRows.length === 0}
                 onClick={() => void clearPending()}
               >
                 Clear pending
               </button>
               {importNote && <span className="muted small">{importNote}</span>}
             </div>
+            {Object.keys(classifyStats).length > 0 && (
+              <p className="muted small" style={{ marginTop: '0.35rem' }}>
+                Last classify:{' '}
+                {Object.entries(classifyStats)
+                  .map(([label, n]) => `${label} ${Number(n).toLocaleString()}`)
+                  .join(' · ')}
+              </p>
+            )}
           </div>
 
           <div>

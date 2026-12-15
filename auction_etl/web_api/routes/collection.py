@@ -9,9 +9,11 @@ from pydantic import BaseModel, Field
 
 from auction_etl.auth.context import AccountContext
 from auction_etl.services.collection_api import (
+    classify_pending_queue,
     clear_pending_queue,
     dismiss_pending_purchase,
     import_purchase_text,
+    land_ready_pending,
     load_acquisition_rows,
     load_shelf_rows,
     load_shelf_stats,
@@ -75,6 +77,25 @@ def import_dismiss(
 @router.delete("/import/pending")
 def import_clear(account: AccountContext = Depends(require_account)) -> dict[str, Any]:
     return clear_pending_queue(str(account.account_id))
+
+
+@router.get("/import/classify")
+def import_classify(account: AccountContext = Depends(require_account)) -> dict[str, Any]:
+    """Classify pending purchases against warehouse listings."""
+    return classify_pending_queue(get_engine(), str(account.account_id))
+
+
+@router.post("/import/land-ready")
+def import_land_ready(account: AccountContext = Depends(require_account)) -> dict[str, Any]:
+    """Land ready pending purchases onto the shelf; clear already-owned rows."""
+    try:
+        return land_ready_pending(
+            get_engine(),
+            account_id=str(account.account_id),
+            user_id=str(account.user_id),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
 @router.get("/spend")

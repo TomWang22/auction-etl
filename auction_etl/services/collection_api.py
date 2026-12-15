@@ -21,6 +21,10 @@ from auction_etl.services.collection_import import (
     hold_import_purchases,
     parse_purchase_export,
 )
+from auction_etl.services.collection_shelf import (
+    classify_purchases,
+    mark_listing_purchased,
+)
 from auction_etl.services.collection_spend import load_shelf_spend_rows
 from auction_etl.services.purchase_ingest_queue import (
     clear_pending_purchases,
@@ -322,3 +326,107 @@ def clear_pending_queue(account_id: str) -> dict[str, Any]:
     """Wipe the durable pending purchase queue."""
     clear_pending_purchases(account_id)
     return {"ok": True, "pending": 0, "note": "Pending queue cleared."}
+
+
+def classify_pending_queue(engine: Engine, account_id: str) -> dict[str, Any]:
+    """Classify durable pending purchases against warehouse listings."""
+    pending = load_pending_purchases(account_id)
+    matches = classify_purchases(engine, account_id, pending)
+    counts: dict[str, int] = {}
+    rows: list[dict[str, Any]] = []
+    for match in matches:
+        status = str(match.status or "")
+        counts[status] = counts.get(status, 0) + 1
+        purchase = match.purchase
+        rows.append(
+            _jsonable(
+                {
+                    "status": status,
+                    "reason": match.reason,
+                    "marketplace": match.marketplace,
+                    "listing_id": match.listing_id,
+                    "source": purchase.source,
+                    "external_id": purchase.external_id,
+                    "title": purchase.title,
+                    "paid_amount": purchase.paid_amount,
+                    "paid_currency": purchase.paid_currency,
+                    "paid_on": purchase.paid_on,
+                }
+            )
+        )
+    return {
+        "rows": rows,
+        "total": len(rows),
+        "stats": counts,
+        "pending": len(pending),
+    }
+
+
+def land_ready_pending(
+    engine: Engine,
+    *,
+    account_id: str,
+    user_id: str,
+) -> dict[str, Any]:
+    """Mark ready pending purchases as bought; drop already-on-shelf rows."""
+    pending = load_pending_purchases(account_id)
+    if not pending:
+        return {
+            "ok": True,
+            "landed": 0,
+            "dismissed": 0,
+            "pending": 0,
+            "note": "Pending queue is empty.",
+        }
+    matches = classify_purchases(engine, account_id, pending)
+    landed = 0
+    dismissed: set[str] = set()
+    for match in matches:
+        purchase = match.purchase
+        external_id = str(purchase.external_id or "").strip()
+        if match.status in {"already", "backfill"}:
+            if external_id:
+                dismissed.add(external_id)
+            continue
+        if match.status != "ready":
+            continue
+        marketplace = str(match.marketplace or "").strip()
+        listing_id = str(match.listing_id or "").strip()
+        if not marketplace or not listing_id:
+            continue
+        mark_listing_purchased(
+            engine,
+            account_id=account_id,
+            user_id=user_id,
+            marketplace=marketplace,
+            listing_id=listing_id,
+            paid_amount=purchase.paid_amount,
+            paid_currency=purchase.paid_currency or "USD",
+            paid_on=purchase.paid_on,
+            billing_note=purchase.billing_note or "",
+            title=purchase.title or "",
+            delivered_on=purchase.delivered_on,
+        )
+        landed += 1
+        if external_id:
+            dismissed.add(external_id)
+    remaining = [
+        row
+        for row in pending
+        if str(getattr(row, "external_id", "") or "").strip() not in dismissed
+    ]
+    if remaining:
+        save_pending_purchases(account_id, remaining)
+    else:
+        clear_pending_purchases(account_id)
+    return {
+        "ok": True,
+        "landed": landed,
+        "dismissed": len(dismissed),
+        "pending": len(remaining),
+        "note": (
+            f"Landed {landed} on the shelf"
+            + (f", cleared {len(dismissed) - landed} already-owned" if len(dismissed) > landed else "")
+            + f". {len(remaining)} still pending."
+        ),
+    }
