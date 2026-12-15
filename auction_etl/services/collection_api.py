@@ -24,6 +24,7 @@ from auction_etl.services.collection_import import (
 from auction_etl.services.collection_shelf import (
     classify_purchases,
     mark_listing_purchased,
+    save_owned_copy,
 )
 from auction_etl.services.collection_spend import load_shelf_spend_rows
 from auction_etl.services.purchase_ingest_queue import (
@@ -368,18 +369,20 @@ def land_ready_pending(
     account_id: str,
     user_id: str,
 ) -> dict[str, Any]:
-    """Mark ready pending purchases as bought; drop already-on-shelf rows."""
+    """Mark ready pending purchases as bought; land unambiguous new_copy rows."""
     pending = load_pending_purchases(account_id)
     if not pending:
         return {
             "ok": True,
             "landed": 0,
+            "owned": 0,
             "dismissed": 0,
             "pending": 0,
             "note": "Pending queue is empty.",
         }
     matches = classify_purchases(engine, account_id, pending)
     landed = 0
+    owned = 0
     dismissed: set[str] = set()
     for match in matches:
         purchase = match.purchase
@@ -388,26 +391,50 @@ def land_ready_pending(
             if external_id:
                 dismissed.add(external_id)
             continue
-        if match.status != "ready":
+        if match.status == "ready":
+            marketplace = str(match.marketplace or "").strip()
+            listing_id = str(match.listing_id or "").strip()
+            if not marketplace or not listing_id:
+                continue
+            mark_listing_purchased(
+                engine,
+                account_id=account_id,
+                user_id=user_id,
+                marketplace=marketplace,
+                listing_id=listing_id,
+                paid_amount=purchase.paid_amount,
+                paid_currency=purchase.paid_currency or "USD",
+                paid_on=purchase.paid_on,
+                billing_note=purchase.billing_note or "",
+                title=purchase.title or "",
+                delivered_on=purchase.delivered_on,
+            )
+            landed += 1
+            if external_id:
+                dismissed.add(external_id)
             continue
-        marketplace = str(match.marketplace or "").strip()
-        listing_id = str(match.listing_id or "").strip()
-        if not marketplace or not listing_id:
+        if match.status != "new_copy":
             continue
-        mark_listing_purchased(
+        # Unambiguous owned-copy landing: exactly one pressing choice, or a catalog.
+        pressings = list(match.pressings or ())
+        pressing_id = None
+        catalog_number = str(purchase.catalog_number or "").strip()
+        if len(pressings) == 1:
+            pressing_id = int(pressings[0].pressing_id)
+            catalog_number = catalog_number or str(pressings[0].catalog_number or "").strip()
+        if not catalog_number and pressing_id is None:
+            continue
+        save_owned_copy(
             engine,
             account_id=account_id,
-            user_id=user_id,
-            marketplace=marketplace,
-            listing_id=listing_id,
+            purchase=purchase,
+            catalog_number=catalog_number,
+            pressing_id=pressing_id,
             paid_amount=purchase.paid_amount,
             paid_currency=purchase.paid_currency or "USD",
             paid_on=purchase.paid_on,
-            billing_note=purchase.billing_note or "",
-            title=purchase.title or "",
-            delivered_on=purchase.delivered_on,
         )
-        landed += 1
+        owned += 1
         if external_id:
             dismissed.add(external_id)
     remaining = [
@@ -419,14 +446,17 @@ def land_ready_pending(
         save_pending_purchases(account_id, remaining)
     else:
         clear_pending_purchases(account_id)
+    cleared = max(0, len(dismissed) - landed - owned)
     return {
         "ok": True,
         "landed": landed,
+        "owned": owned,
         "dismissed": len(dismissed),
         "pending": len(remaining),
         "note": (
-            f"Landed {landed} on the shelf"
-            + (f", cleared {len(dismissed) - landed} already-owned" if len(dismissed) > landed else "")
-            + f". {len(remaining)} still pending."
+            f"Landed {landed} purchased mark(s)"
+            + (f", {owned} owned-copy row(s)" if owned else "")
+            + (f", cleared {cleared} already-owned" if cleared else "")
+            + f". {len(remaining)} still pending (need catalog / Discogs pick)."
         ),
     }

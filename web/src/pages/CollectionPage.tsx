@@ -331,8 +331,9 @@ export default function CollectionPage() {
             <p className="muted small">
               Paste a Buyee won list, eBay purchase history, or Record City order page. Rows land in
               the pending queue (same durable file Streamlit uses). <strong>Land ready matches</strong>{' '}
-              marks warehouse listings as purchased. Unmatched / need-catalog copies still need
-              Streamlit Bring-in for Discogs shelf landing.
+              marks warehouse listings as purchased and lands unambiguous{" "}
+              <code>new_copy</code> rows onto <code>owned_copy</code>. Multi-pressing / pick rows
+              still need Streamlit Bring-in.
             </p>
             <textarea
               value={paste}
