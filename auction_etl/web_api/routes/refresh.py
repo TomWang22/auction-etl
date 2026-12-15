@@ -132,6 +132,7 @@ def activity(
             chart_rows.append(point)
 
     listing_rows: list[dict[str, object]] = []
+    by_marketplace: list[dict[str, object]] = []
     if selected is not None and not selected.empty:
         local = selected.copy()
         created = local["created_at"].dt.tz_convert(LOCAL_ZONE)
@@ -152,6 +153,25 @@ def activity(
                     "added": str(added),
                 }
             )
+        # Platform breakdown for the selected intake window.
+        label_counts: dict[str, int] = {label: 0 for label in ACTIVITY_MARKETPLACES}
+        for marketplace in local["marketplace"]:
+            text = str(marketplace or "").casefold()
+            if text == "yahoo_auction":
+                label_counts["Yahoo Auctions"] += 1
+            elif text in {"yahoo_fleamarket", "yahoo_frima", "paypay_fleamarket"}:
+                label_counts["Yahoo フリマ"] += 1
+            elif text == "ebay":
+                label_counts["eBay"] += 1
+            elif text == "gripsweat":
+                label_counts["Gripsweat"] += 1
+            elif text == "buyee":
+                label_counts["Buyee"] += 1
+        by_marketplace = [
+            {"marketplace": label, "count": count}
+            for label, count in label_counts.items()
+            if count > 0
+        ]
 
     return {
         "windows": list(WINDOWS),
@@ -160,6 +180,7 @@ def activity(
         "previous_week": int(previous_week),
         "chart_columns": chart_columns,
         "chart": chart_rows,
+        "by_marketplace": by_marketplace,
         "rows": listing_rows,
         "total": len(listing_rows),
         "caption": (

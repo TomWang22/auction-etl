@@ -4,6 +4,8 @@ import type { ColDef, ICellRendererParams } from 'ag-grid-community'
 import BarChart from '../components/BarChart'
 import type { BarDatum } from '../components/BarChart'
 import DataGrid from '../components/DataGrid'
+import StackedBarChart from '../components/StackedBarChart'
+import { colorForSeries } from '../components/StackedBarChart'
 import { fetchJson } from '../lib/api'
 import type { Row } from '../lib/api'
 import { extractRows, formatCell } from '../lib/rows'
@@ -267,6 +269,7 @@ type ActivityPayload = {
   previous_week?: number
   chart_columns?: string[]
   chart?: Array<Record<string, string | number>>
+  by_marketplace?: Array<{ marketplace: string; count: number }>
   rows?: Row[]
   total?: number
   caption?: string
@@ -406,13 +409,30 @@ export default function RefreshPage() {
   }
   const showRecordBar = newRecords > 0 || isLive
 
-  const dayBars: BarDatum[] = useMemo(() => {
+  const daySeries = useMemo(() => {
+    const columns = activity?.chart_columns || []
+    return columns.map((label, index) => ({
+      key: label,
+      label,
+      color: colorForSeries(index, label),
+    }))
+  }, [activity])
+
+  const dayPoints = useMemo(() => {
     const chart = activity?.chart || []
     const columns = activity?.chart_columns || []
     return chart.map((point) => {
-      const total = columns.reduce((sum, col) => sum + Number(point[col] || 0), 0)
-      return { label: String(point.Day || '').slice(5), value: total }
+      const values: Record<string, number> = {}
+      for (const col of columns) values[col] = Number(point[col] || 0)
+      return { label: String(point.Day || '').slice(5), values }
     })
+  }, [activity])
+
+  const platformBars: BarDatum[] = useMemo(() => {
+    return (activity?.by_marketplace || []).map((row) => ({
+      label: row.marketplace,
+      value: Number(row.count || 0),
+    }))
   }, [activity])
 
   const activityRows = activity?.rows || []
@@ -582,7 +602,9 @@ export default function RefreshPage() {
       <section className="refresh-status">
         <div className="refresh-status-head">
           <h2>What came in</h2>
-          <p className="muted small">Rows added to the catalog, by day.</p>
+          <p className="muted small">
+            Catalog additions by day and by marketplace — same intake view as Streamlit.
+          </p>
         </div>
         <div className="stat-row">
           <div className="stat-chip">
@@ -593,8 +615,26 @@ export default function RefreshPage() {
             <span className="muted small">Previous week</span>
             <strong>{Number(activity?.previous_week || 0).toLocaleString()}</strong>
           </div>
+          <div className="stat-chip">
+            <span className="muted small">In {activityWindow.toLowerCase()}</span>
+            <strong>{Number(activity?.total || 0).toLocaleString()}</strong>
+          </div>
         </div>
-        <BarChart title="Catalog additions by day" data={dayBars} height={200} />
+        <div className="refresh-chart-grid">
+          <StackedBarChart
+            title="Additions by day"
+            subtitle="Stacked by marketplace (last 14 days)"
+            series={daySeries}
+            points={dayPoints}
+            height={220}
+          />
+          <BarChart
+            title={`Platforms · ${activityWindow}`}
+            data={platformBars}
+            horizontal
+            height={220}
+          />
+        </div>
         <div className="pill-row" role="tablist" aria-label="Ingestion window">
           {(activity?.windows || ['This run', 'Today', 'This week', 'Last 14 days']).map((name) => (
             <button

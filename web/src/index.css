@@ -496,6 +496,36 @@ input[readonly] { color: var(--muted); background: var(--panel); }
 .hbar-value { font-size: 0.8rem; color: var(--muted); min-width: 1.5rem; text-align: right; }
 .vbar-svg, .scatter-svg { width: 100%; height: auto; display: block; }
 .vbar-fill { fill: var(--accent); }
+.refresh-chart-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(220px, 0.85fr);
+  gap: 0.75rem;
+  margin: 0.35rem 0 0.55rem;
+}
+.stacked-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem 0.75rem;
+  margin: 0 0 0.35rem;
+}
+.stacked-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.stacked-legend-item i {
+  width: 0.65rem;
+  height: 0.65rem;
+  border-radius: 0.15rem;
+  display: inline-block;
+}
+@media (max-width: 900px) {
+  .refresh-chart-grid {
+    grid-template-columns: 1fr;
+  }
+}
 .chart-axis { fill: var(--muted); font-size: 10px; }
 .scatter-median { stroke: var(--muted); stroke-dasharray: 4 4; stroke-width: 1; }
 .chart-legend {
