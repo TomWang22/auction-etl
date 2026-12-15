@@ -10,6 +10,10 @@ from pydantic import BaseModel, Field
 from auction_etl.auth.context import AccountContext
 from auction_etl.services.auction_intake import (
     apply_assignment,
+    list_alert_history,
+    list_assignment_audit,
+    list_cohort_summary,
+    list_current_alerts,
     list_exact_pressings,
     list_match_basis_options,
     list_queue_marketplaces,
@@ -116,6 +120,64 @@ def match_queue_detail(
     if row is None:
         raise HTTPException(status_code=404, detail="Queue listing not found.")
     return jsonable(row)
+
+
+@router.get("/alerts")
+def match_alerts(
+    limit: int = Query(default=500, ge=1, le=5000),
+    account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    """Completeness alerts tab (Streamlit Match parity)."""
+    engine = get_engine()
+    try:
+        current = list_current_alerts(
+            engine, account_id=account.account_id, limit=limit
+        )
+        history = list_alert_history(
+            engine, account_id=account.account_id, limit=min(limit * 2, 2000)
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    critical = sum(1 for row in current if str(row.get("severity") or "") == "CRITICAL")
+    warning = sum(1 for row in current if str(row.get("severity") or "") == "WARNING")
+    return {
+        "rows": [jsonable(row) for row in current],
+        "history": [jsonable(row) for row in history],
+        "total": len(current),
+        "stats": {
+            "current": len(current),
+            "critical": critical,
+            "warning": warning,
+            "history": len(history),
+        },
+    }
+
+
+@router.get("/cohorts")
+def match_cohorts(
+    account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    """Cohort reporting tab (Streamlit Match parity)."""
+    try:
+        rows = list_cohort_summary(get_engine(), account_id=account.account_id)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"rows": [jsonable(row) for row in rows], "total": len(rows)}
+
+
+@router.get("/audit")
+def match_audit(
+    limit: int = Query(default=200, ge=1, le=5000),
+    account: AccountContext = Depends(require_account),
+) -> dict[str, object]:
+    """Assignment audit tab (Streamlit Match parity)."""
+    try:
+        rows = list_assignment_audit(
+            get_engine(), account_id=account.account_id, limit=limit
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"rows": [jsonable(row) for row in rows], "total": len(rows)}
 
 
 @router.get("/pressings")

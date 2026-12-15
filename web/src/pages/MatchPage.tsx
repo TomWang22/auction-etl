@@ -2,10 +2,19 @@ import { useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
 import type { ColDef, ICellRendererParams } from 'ag-grid-community'
 import DataGrid from '../components/DataGrid'
+import Tabs from '../components/Tabs'
 import { fetchJson, qs } from '../lib/api'
 import type { Row } from '../lib/api'
 import { userLabel, useAuthUser } from '../lib/auth'
 import { extractRows, formatCell } from '../lib/rows'
+
+const MATCH_TABS = [
+  { id: 'queue', label: 'Assignment Queue' },
+  { id: 'alerts', label: 'Completeness Alerts' },
+  { id: 'cohorts', label: 'Cohort Reporting' },
+  { id: 'audit', label: 'Assignment Audit' },
+] as const
+type MatchTabId = (typeof MATCH_TABS)[number]['id']
 
 type QueueRow = Row & {
   marketplace?: string
@@ -45,6 +54,7 @@ function hitId(hit: Row): number | null {
 
 export default function MatchPage() {
   const user = useAuthUser()
+  const [tab, setTab] = useState<MatchTabId>('queue')
   const [q, setQ] = useState('')
   const [query, setQuery] = useState('')
   const [marketplace, setMarketplace] = useState('')
@@ -55,6 +65,14 @@ export default function MatchPage() {
   const [status, setStatus] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [reloadKey, setReloadKey] = useState(0)
+
+  const [alertRows, setAlertRows] = useState<Row[]>([])
+  const [alertHistory, setAlertHistory] = useState<Row[]>([])
+  const [alertStats, setAlertStats] = useState<Row>({})
+  const [cohortRows, setCohortRows] = useState<Row[]>([])
+  const [auditRows, setAuditRows] = useState<Row[]>([])
+  const [sideError, setSideError] = useState<string | null>(null)
+  const [sideLoading, setSideLoading] = useState(false)
 
   const [selected, setSelected] = useState<QueueRow | null>(null)
   const [detail, setDetail] = useState<QueueRow | null>(null)
@@ -82,6 +100,7 @@ export default function MatchPage() {
   }, [user, reviewer])
 
   useEffect(() => {
+    if (tab !== 'queue') return
     let cancelled = false
     setLoading(true)
     setError(null)
@@ -99,7 +118,38 @@ export default function MatchPage() {
     return () => {
       cancelled = true
     }
-  }, [query, marketplace, reloadKey])
+  }, [tab, query, marketplace, reloadKey])
+
+  useEffect(() => {
+    if (tab === 'queue') return
+    let cancelled = false
+    setSideLoading(true)
+    setSideError(null)
+    const url =
+      tab === 'alerts'
+        ? '/api/match/alerts?limit=500'
+        : tab === 'cohorts'
+          ? '/api/match/cohorts'
+          : '/api/match/audit?limit=400'
+    fetchJson<Row>(url)
+      .then((payload) => {
+        if (cancelled) return
+        if (tab === 'alerts') {
+          setAlertRows(extractRows(payload).rows)
+          setAlertHistory(Array.isArray(payload.history) ? (payload.history as Row[]) : [])
+          setAlertStats((payload.stats as Row) || {})
+        } else if (tab === 'cohorts') {
+          setCohortRows(extractRows(payload).rows)
+        } else {
+          setAuditRows(extractRows(payload).rows)
+        }
+      })
+      .catch((e: Error) => !cancelled && setSideError(e.message))
+      .finally(() => !cancelled && setSideLoading(false))
+    return () => {
+      cancelled = true
+    }
+  }, [tab, reloadKey])
 
   useEffect(() => {
     fetchJson<{ options?: string[] }>('/api/match/basis-options')
@@ -296,6 +346,68 @@ export default function MatchPage() {
     },
   ]
 
+  const alertColumns: ColDef[] = useMemo(
+    () => [
+      { field: 'severity', headerName: 'Severity', width: 110 },
+      { field: 'marketplace', headerName: 'Marketplace', width: 120 },
+      { field: 'listing_id', headerName: 'Listing', width: 140 },
+      { field: 'pressing_id', headerName: 'Pressing', width: 100 },
+      {
+        field: 'message',
+        headerName: 'Message',
+        flex: 1,
+        minWidth: 240,
+        tooltipValueGetter: (p) => formatCell(p.value),
+      },
+      {
+        field: 'created_at',
+        headerName: 'Created',
+        width: 160,
+        valueFormatter: (p) => formatCell(p.value),
+      },
+    ],
+    [],
+  )
+
+  const cohortColumns: ColDef[] = useMemo(
+    () => [
+      { field: 'pressing_id', headerName: 'Pressing', width: 100 },
+      { field: 'display_artist', headerName: 'Artist', width: 150 },
+      { field: 'display_title', headerName: 'Title', flex: 1, minWidth: 200 },
+      { field: 'catalog_number', headerName: 'Catalog', width: 120 },
+      { field: 'media_type', headerName: 'Media', width: 100 },
+      { field: 'status', headerName: 'Status', width: 120 },
+      { field: 'listing_count', headerName: 'Listings', width: 100 },
+      { field: 'missing_required_unit_count', headerName: 'Missing', width: 100 },
+      { field: 'unknown_observation_count', headerName: 'Unknown', width: 100 },
+    ],
+    [],
+  )
+
+  const auditColumns: ColDef[] = useMemo(
+    () => [
+      {
+        field: 'occurred_at',
+        headerName: 'When',
+        width: 170,
+        valueFormatter: (p) => formatCell(p.value),
+      },
+      { field: 'action', headerName: 'Action', width: 120 },
+      { field: 'marketplace', headerName: 'Marketplace', width: 120 },
+      { field: 'listing_id', headerName: 'Listing', width: 140 },
+      { field: 'pressing_id', headerName: 'Pressing', width: 100 },
+      { field: 'actor', headerName: 'Actor', width: 140 },
+      {
+        field: 'reason',
+        headerName: 'Reason',
+        flex: 1,
+        minWidth: 200,
+        tooltipValueGetter: (p) => formatCell(p.value),
+      },
+    ],
+    [],
+  )
+
   return (
     <div className="page match-page">
       <header className="page-head">
@@ -306,34 +418,99 @@ export default function MatchPage() {
         </p>
       </header>
 
-      <form className="toolbar" onSubmit={submit}>
-        <input
-          type="search"
-          placeholder="Search title, catalog, or listing id"
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          style={{ width: 300 }}
-        />
-        <select value={marketplace} onChange={(e) => setMarketplace(e.target.value)}>
-          <option value="">All marketplaces</option>
-          {marketplaces.map((m) => (
-            <option key={m} value={m}>
-              {m}
-            </option>
-          ))}
-        </select>
-        <button className="btn" type="submit">
-          Search
-        </button>
-        <div className="spacer" />
-        <span className="muted small">
-          {loading ? 'Loading…' : `${rows.length} shown${total != null ? ` · ${total} in queue` : ''}`}
-        </span>
-      </form>
+      <Tabs tabs={[...MATCH_TABS]} active={tab} onChange={setTab} />
+
+      {tab === 'queue' && (
+        <form className="toolbar" onSubmit={submit}>
+          <input
+            type="search"
+            placeholder="Search title, catalog, or listing id"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            style={{ width: 300 }}
+          />
+          <select value={marketplace} onChange={(e) => setMarketplace(e.target.value)}>
+            <option value="">All marketplaces</option>
+            {marketplaces.map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+          </select>
+          <button className="btn" type="submit">
+            Search
+          </button>
+          <div className="spacer" />
+          <span className="muted small">
+            {loading
+              ? 'Loading…'
+              : `${rows.length} shown${total != null ? ` · ${total} in queue` : ''}`}
+          </span>
+        </form>
+      )}
 
       {error && <p className="error">{error}</p>}
       {status && <p className="ok">{status}</p>}
+      {sideError && <p className="error">{sideError}</p>}
 
+      {tab === 'alerts' && (
+        <section className="stack" style={{ gap: '0.75rem' }}>
+          <div className="stat-row">
+            <div className="stat-chip">
+              <span className="muted small">Current alerts</span>
+              <strong>{formatCell(alertStats.current)}</strong>
+            </div>
+            <div className="stat-chip">
+              <span className="muted small">Critical</span>
+              <strong>{formatCell(alertStats.critical)}</strong>
+            </div>
+            <div className="stat-chip">
+              <span className="muted small">Warnings</span>
+              <strong>{formatCell(alertStats.warning)}</strong>
+            </div>
+          </div>
+          {sideLoading ? (
+            <p className="muted">Loading alerts…</p>
+          ) : (
+            <>
+              <h3>Current alerts</h3>
+              <DataGrid rows={alertRows} columns={alertColumns} height={320} />
+              <h3>Immutable alert history</h3>
+              <DataGrid rows={alertHistory} columns={alertColumns} height={280} />
+            </>
+          )}
+        </section>
+      )}
+
+      {tab === 'cohorts' && (
+        <section>
+          <p className="muted small">
+            Cohort totals use the latest immutable snapshot for each listing and remain grouped by
+            exact pressing and media type.
+          </p>
+          {sideLoading ? (
+            <p className="muted">Loading cohorts…</p>
+          ) : (
+            <DataGrid rows={cohortRows} columns={cohortColumns} height={520} />
+          )}
+        </section>
+      )}
+
+      {tab === 'audit' && (
+        <section>
+          <p className="muted small">
+            Assignment audit history is immutable. Migration baseline events and every reviewed write
+            remain chronologically visible.
+          </p>
+          {sideLoading ? (
+            <p className="muted">Loading audit…</p>
+          ) : (
+            <DataGrid rows={auditRows} columns={auditColumns} height={520} />
+          )}
+        </section>
+      )}
+
+      {tab === 'queue' && (
       <div className="match-layout">
         <div className="match-queue">
           <DataGrid
@@ -547,6 +724,7 @@ export default function MatchPage() {
           )}
         </aside>
       </div>
+      )}
     </div>
   )
 }
