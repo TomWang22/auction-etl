@@ -798,6 +798,41 @@ input[readonly] { color: var(--muted); background: var(--panel); }
   transform: translateY(-1px);
 }
 
+.workflow-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0.65rem;
+  margin: 0.35rem 0 0.55rem;
+}
+.workflow-step {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.85rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 0.65rem;
+  background: var(--panel);
+  color: var(--text);
+  text-decoration: none;
+  min-height: 8.5rem;
+}
+.workflow-step:hover {
+  border-color: var(--accent);
+}
+.workflow-step-number {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.4rem;
+  height: 1.4rem;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+.workflow-step strong { font-size: 1rem; }
+
 .chip-row { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
 .chip {
   display: inline-flex;
@@ -1109,6 +1144,7 @@ select {
 
 @media (max-width: 800px) {
   .home-columns { grid-template-columns: 1fr; }
+  .workflow-strip { grid-template-columns: 1fr 1fr; }
   .form.form-4 { grid-template-columns: 1fr 1fr; }
   .detail-head { flex-direction: column; }
 }

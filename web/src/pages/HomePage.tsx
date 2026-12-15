@@ -53,6 +53,44 @@ const TASKS = [
   },
 ] as const
 
+const WORKFLOW_STEPS = [
+  {
+    number: 1,
+    icon: '💿',
+    title: 'Bring in',
+    description: 'Add eBay, Buyee, and Record City purchases; fill Discogs when ready.',
+    to: '/collection',
+  },
+  {
+    number: 2,
+    icon: '💸',
+    title: 'Spend',
+    description: 'On My collection → Spend, filter platforms and read week/month/year lines.',
+    to: '/collection',
+  },
+  {
+    number: 3,
+    icon: '🔄',
+    title: 'Refresh',
+    description: 'Pull Yahoo Auctions, Yahoo フリマ, eBay, and Gripsweat comps.',
+    to: '/refresh',
+  },
+  {
+    number: 4,
+    icon: '📥',
+    title: 'Match',
+    description: 'Connect newly collected listings to exact physical pressings.',
+    to: '/match',
+  },
+  {
+    number: 5,
+    icon: '🔎',
+    title: 'Review',
+    description: 'Compare sale history, condition, completeness, and performance.',
+    to: '/',
+  },
+] as const
+
 export default function HomePage() {
   return (
     <div className="page">
@@ -84,7 +122,7 @@ export default function HomePage() {
       <h2>What do you want to do?</h2>
       <div className="task-grid">
         {TASKS.map((task) => (
-          <Link key={task.to} className="task-card" to={task.to}>
+          <Link key={`${task.to}-${task.title}`} className="task-card" to={task.to}>
             <strong>
               <span aria-hidden>{task.icon}</span> {task.title}
             </strong>
@@ -92,6 +130,24 @@ export default function HomePage() {
           </Link>
         ))}
       </div>
+
+      <h2>Typical workflow</h2>
+      <div className="workflow-strip" aria-label="Typical workflow">
+        {WORKFLOW_STEPS.map((step) => (
+          <Link key={step.number} className="workflow-step" to={step.to}>
+            <span className="workflow-step-number" aria-hidden>
+              {step.number}
+            </span>
+            <strong>
+              <span aria-hidden>{step.icon}</span> {step.title}
+            </strong>
+            <span className="muted small">{step.description}</span>
+          </Link>
+        ))}
+      </div>
+      <p className="muted small">
+        Shelf first, then spend. Refresh comps when needed, then match and review.
+      </p>
     </div>
   )
 }
