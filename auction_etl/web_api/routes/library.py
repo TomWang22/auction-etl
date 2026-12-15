@@ -44,6 +44,7 @@ from auction_etl.services.pressing_reference_catalog import list_pressing_refere
 from auction_etl.services.reference_record_admin import (
     list_audit_events,
     list_bulk_batches,
+    restore_reference_event,
 )
 from auction_etl.services.state_safe_completeness import (
     evaluate_listing,
@@ -104,6 +105,13 @@ class MediaProfileApplyBody(MediaProfilePreviewBody):
     actor: str = Field(min_length=1, max_length=200)
     reason: str = Field(min_length=1, max_length=4000)
     confirmation_token: str = Field(min_length=8, max_length=512)
+
+
+class RecordRestoreBody(BaseModel):
+    audit_event_id: int = Field(ge=1)
+    actor: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=4000)
+    confirm: bool = False
 
 
 def _require_system_admin(account: AccountContext) -> None:
@@ -509,9 +517,14 @@ def record_maintenance(
         events = list_audit_events(get_engine(), limit=limit)
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    # Drop heavy before/after payloads from the grid.
+    # Keep after_state only for restorable pressing-component events.
     slim_events = []
     for row in events:
+        entity = str(row.get("entity_type") or "")
+        after_state = row.get("after_state")
+        restorable = (
+            entity == "PRESSING_COMPONENT_EXPECTATION" and after_state is not None
+        )
         slim_events.append(
             jsonable(
                 {
@@ -522,6 +535,8 @@ def record_maintenance(
                     "actor": row.get("actor"),
                     "batch_id": row.get("batch_id"),
                     "created_at": row.get("created_at"),
+                    "restorable": restorable,
+                    "after_state": after_state if restorable else None,
                 }
             )
         )
@@ -531,6 +546,31 @@ def record_maintenance(
         "stats": {
             "bulk_batches": len(batches),
             "audit_events": len(events),
+            "restorable_events": sum(1 for row in slim_events if row.get("restorable")),
         },
     }
+
+
+@router.post("/record-maintenance/restore")
+def record_maintenance_restore(
+    body: RecordRestoreBody,
+    account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Restore a pressing-component reference audit after-state (system-admin)."""
+    _require_system_admin(account)
+    if not body.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Confirm the restore before applying it.",
+        )
+    try:
+        result = restore_reference_event(
+            get_engine(),
+            body.audit_event_id,
+            actor=body.actor or account.display_name,
+            reason=body.reason,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return jsonable(result)
 
