@@ -40,9 +40,14 @@ const columns: ColDef[] = [
   },
 ]
 
+const STATUS_OPTIONS = ['READY', 'BLOCKED'] as const
+
 export default function DataQualityPage() {
   const [q, setQ] = useState('')
   const [query, setQuery] = useState('')
+  const [minComparables, setMinComparables] = useState(3)
+  const [minComparablesApplied, setMinComparablesApplied] = useState(3)
+  const [statusFilter, setStatusFilter] = useState<string[]>([...STATUS_OPTIONS])
   const [rows, setRows] = useState<Row[]>([])
   const [stats, setStats] = useState<Row>({})
   const [error, setError] = useState<string | null>(null)
@@ -52,7 +57,13 @@ export default function DataQualityPage() {
     let cancelled = false
     setLoading(true)
     setError(null)
-    fetchJson(`/api/library/readiness${qs({ q: query, limit: 400 })}`)
+    fetchJson(
+      `/api/library/readiness${qs({
+        q: query,
+        limit: 400,
+        minimum_comparables: minComparablesApplied,
+      })}`,
+    )
       .then((payload) => {
         if (cancelled) return
         setRows(extractRows(payload).rows)
@@ -63,12 +74,31 @@ export default function DataQualityPage() {
     return () => {
       cancelled = true
     }
-  }, [query])
+  }, [query, minComparablesApplied])
 
   function onSearch(e: FormEvent) {
     e.preventDefault()
     setQuery(q.trim())
+    setMinComparablesApplied(Math.max(1, Number(minComparables) || 3))
   }
+
+  function toggleStatus(status: string) {
+    setStatusFilter((current) => {
+      if (current.includes(status)) {
+        const next = current.filter((value) => value !== status)
+        return next.length ? next : current
+      }
+      return [...current, status]
+    })
+  }
+
+  const filteredRows = useMemo(() => {
+    if (statusFilter.length >= STATUS_OPTIONS.length) return rows
+    const allowed = new Set(statusFilter.map((value) => value.toUpperCase()))
+    return rows.filter((row) =>
+      allowed.has(String(row.readiness_status || '').toUpperCase()),
+    )
+  }, [rows, statusFilter])
 
   const chips = useMemo(
     () => [
@@ -148,14 +178,47 @@ export default function DataQualityPage() {
           placeholder="Search artist, title, catalog #…"
           aria-label="Search readiness"
         />
+        <label className="field">
+          <span>Min comparables</span>
+          <input
+            type="number"
+            min={1}
+            max={50}
+            value={minComparables}
+            onChange={(e) => setMinComparables(Number(e.target.value) || 3)}
+            style={{ width: 80 }}
+            aria-label="Minimum eligible comparables"
+          />
+        </label>
         <button className="btn primary" type="submit">
           Search
         </button>
-        <span className="muted small">{loading ? 'Loading…' : `${rows.length} rows`}</span>
+        <span className="muted small">
+          {loading
+            ? 'Loading…'
+            : `${filteredRows.length.toLocaleString()} of ${rows.length.toLocaleString()} rows`}
+        </span>
       </form>
 
+      <div className="pill-row" role="group" aria-label="Readiness status">
+        {STATUS_OPTIONS.map((status) => {
+          const on = statusFilter.includes(status)
+          return (
+            <button
+              key={status}
+              type="button"
+              className={on ? 'pill active' : 'pill'}
+              onClick={() => toggleStatus(status)}
+              aria-pressed={on}
+            >
+              {status}
+            </button>
+          )
+        })}
+      </div>
+
       {error && <p className="error">{error}</p>}
-      <DataGrid rows={rows} columns={columns} height={480} />
+      <DataGrid rows={filteredRows} columns={columns} height={480} />
     </div>
   )
 }

@@ -154,11 +154,13 @@ def pressing_contents(
 def data_quality(
     q: str = Query(default=""),
     limit: int = Query(default=300, ge=1, le=2000),
+    minimum_comparables: int = Query(default=3, ge=1, le=50),
     _account: AccountContext = Depends(require_account),
 ) -> dict[str, object]:
     rows = list_readiness(
         get_engine(),
         search=q or None,
+        minimum_comparables=minimum_comparables,
         limit=limit,
     )
     stats = readiness_summary(rows)
