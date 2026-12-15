@@ -17,7 +17,10 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from auction_etl.services.account_scope import account_transaction
-from auction_etl.services.discogs_identity import canonical_artist_display
+from auction_etl.services.discogs_identity import (
+    canonical_artist_display,
+    listing_search_artist,
+)
 from auction_etl.services.tracked_listing_scope import (
     enabled_tracked_artist_names,
     listing_belongs_to_tracked_artists,
@@ -67,15 +70,16 @@ def _display_artist_for_row(
     *,
     title: object,
     artist: object,
-    tracked_names: tuple[str, ...],
+    tracked_names: tuple[str, ...] = (),
 ) -> str:
-    """Prefer stored artist, then Streamlit-style tracked alias from the title."""
+    """Prefer stored/effective artist, then safe title/tracked inference."""
     stored = canonical_artist_display(artist) or str(artist or "").strip()
     if stored:
         return stored
     title_text = str(title or "").strip()
-    if not title_text or not tracked_names:
+    if not title_text:
         return ""
+    # Tracked match first — rejects near-miss surnames (e.g. Goro Yamaguchi).
     for name in tracked_names:
         if listing_belongs_to_tracked_artists(
             title=title_text,
@@ -83,7 +87,20 @@ def _display_artist_for_row(
             tracked_names=(name,),
         ):
             return canonical_artist_display(name) or name
-    return ""
+    inferred = listing_search_artist(None, title_text)
+    if not inferred:
+        return ""
+    display = canonical_artist_display(inferred, known_only=True) or inferred
+    if tracked_names:
+        # Require title-side membership; do not trust inferred artist alone
+        # (listing_search_artist can map "Goro Yamaguchi" → Momoe).
+        if not listing_belongs_to_tracked_artists(
+            title=title_text,
+            artist="",
+            tracked_names=tracked_names,
+        ):
+            return ""
+    return display
 
 
 def _jsonable(value: Any) -> Any:
@@ -955,7 +972,15 @@ def load_review_listing(
         ).mappings().first()
     if row is None:
         return None
-    return {key: _jsonable(value) for key, value in dict(row).items()}
+    payload = {key: _jsonable(value) for key, value in dict(row).items()}
+    tracked_names = enabled_tracked_artist_names(engine, account_id=account_id) or ()
+    artist_raw = payload.get("effective_artist") or payload.get("artist")
+    payload["artist"] = _display_artist_for_row(
+        title=payload.get("title"),
+        artist=artist_raw,
+        tracked_names=tuple(tracked_names),
+    )
+    return payload
 
 
 def save_collector_overrides(

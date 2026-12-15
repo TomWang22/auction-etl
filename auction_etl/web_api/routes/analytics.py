@@ -86,7 +86,6 @@ def catalog_options(
         }
 
     filter_key = canonical_artist_key(artist_filter) or artist_filter.casefold()
-    needle = artist_filter.casefold()
     rows = [
         row
         for row in rows
@@ -96,8 +95,7 @@ def catalog_options(
             tracked_names=(artist_filter,),
         )
         or (canonical_artist_key(str(row.get("artist_name") or "")) == filter_key)
-        or needle == str(row.get("artist_name") or "").casefold()
-        or needle in str(row.get("artist_name") or "").casefold()
+        or artist_filter.casefold() == str(row.get("artist_name") or "").casefold()
     ]
 
     rows = rows[:limit]
