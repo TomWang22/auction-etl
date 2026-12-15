@@ -521,6 +521,54 @@ input[readonly] { color: var(--muted); background: var(--panel); }
   border-radius: 0.15rem;
   display: inline-block;
 }
+.stacked-chart-body {
+  position: relative;
+}
+.stacked-bar {
+  cursor: pointer;
+}
+.stacked-tooltip {
+  position: absolute;
+  top: 0.35rem;
+  right: 0.35rem;
+  z-index: 2;
+  min-width: 11rem;
+  max-width: 16rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 0.45rem;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.97);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+  pointer-events: none;
+}
+.stacked-tooltip-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.35rem;
+}
+.stacked-tooltip-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+.stacked-tooltip-list li {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 0.4rem;
+  align-items: center;
+  font-size: 0.8rem;
+}
+.stacked-tooltip-swatch {
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 0.12rem;
+  display: inline-block;
+}
 @media (max-width: 900px) {
   .refresh-chart-grid {
     grid-template-columns: 1fr;
