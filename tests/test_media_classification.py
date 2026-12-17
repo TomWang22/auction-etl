@@ -137,6 +137,34 @@ def test_weekly_magazine_is_not_main_record_media() -> None:
     assert media_matches_scene(media.format, SCENE_MAGAZINES) is True
 
 
+def test_magazine_words_across_languages_without_catalog() -> None:
+    """Magazines classify from the title — no Discogs catno required."""
+    cases = {
+        "山口百惠 杂志 1980": "MAGAZINE",
+        "山口百恵 雜誌 剪報": "MAGAZINE",
+        "Momoe Yamaguchi magazine clipping": "MAGAZINE",
+        "テレサ・テン 写真集": "PHOTOBOOK",
+    }
+    for title, expected in cases.items():
+        assert classify_media_details(title).format == expected, title
+
+
+def test_fullwidth_ep_and_single_record_are_seven_inch() -> None:
+    """ＥＰ盤 / シングルレコード must not stay on the LP chip."""
+    assert (
+        classify_media_details(
+            "山口百恵 /ひと夏の経験 /太陽の友達 /レコード◆ＥＰ盤◆"
+        ).format
+        == "EP_7_INCH"
+    )
+    assert (
+        classify_media_details(
+            "邦楽 EP シングルレコード 【テレサテン ベスト4】 アカシアの夢"
+        ).format
+        == "EP_7_INCH"
+    )
+
+
 def test_named_kayo_magazines_and_autograph_prints_leave_all_music() -> None:
     magazine = classify_media_details(
         "○プレイファイブ 1977年12月号 小柳ルミ子/テレサ・テン"
@@ -781,6 +809,13 @@ def test_live_user_facing_titles_classify() -> None:
     assert classify_media_details(
         "テレサ・テン/償還(つぐない)/28TT-1057"
     ).format == "CASSETTE"
+    # 28MX is Polydor vinyl, not cassette (even when both LP + cassette signals appear).
+    assert classify_media_details(
+        "TERESA TENG ANATA/MAGOKORO POLYDOR 28MX1007 Japan OBI INSERT VINYL 12"
+    ).format == "LP"
+    assert classify_media_details(
+        "Teresa Teng/Feng Er Yu Er 28MX1026 Used LP"
+    ).format == "LP"
     assert classify_media_details(
         "シール帯【テレサ テン 全曲集】H32P-20030 51223G MANUFACTURED BY SANYO 鄧麗君"
     ).format == "CD"

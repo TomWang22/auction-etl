@@ -47,7 +47,25 @@ def decide_sync_outcome(
     """Map an ImportMatch into auto_shelf, review, or skip."""
 
     status = str(match.status or "").strip()
-    if status in {"left_out", "already"}:
+    if status == "left_out":
+        return SyncDecision(
+            outcome="skip",
+            match=match,
+            reason=match.reason or status,
+        )
+    if status == "already":
+        purchase = match.purchase
+        # Re-sync still COALESCE-fills empty paid_on / delivered_on / bills.
+        if (
+            purchase.delivered_on is not None
+            or purchase.paid_on is not None
+            or str(purchase.billing_note or "").strip()
+        ):
+            return SyncDecision(
+                outcome="auto_shelf",
+                match=match,
+                reason="fill empty shelf facts",
+            )
         return SyncDecision(
             outcome="skip",
             match=match,

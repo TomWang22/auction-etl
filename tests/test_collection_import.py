@@ -50,6 +50,7 @@ from auction_etl.services.collection_import import (
     note_with_copy_costs,
     note_with_printed_usd_rate,
     parse_logged_table,
+    parse_collection_inventory,
     listing_title_is_chrome,
     listing_title_is_ocr_junk,
     listing_catalog_is_structured,
@@ -1848,6 +1849,55 @@ def test_buyee_invoice_payment_date_is_the_lot_paid_on() -> None:
         Decimal("1441"),
         Decimal("10176"),
     ) == Decimal("3107")
+
+
+def test_jerry_sticker_does_not_match_paypal10_percent() -> None:
+    """Short SKU l10 must not hit inside ``PayPal10%`` on the lot note."""
+
+    from auction_etl.services.collection_import import (
+        _JERRY_LIST_ROUND2,
+        _jerry_list_amount,
+    )
+
+    row = ParsedPurchase(
+        source="facebook",
+        external_id="log:l43::260.00",
+        title="水漣漪",
+        seller="teresatengpage2004",
+        paid_amount=None,
+        paid_currency="HKD",
+        paid_on=None,
+        catalog_number="L43",
+        billing_note=(
+            "Jerry Facebook lot round 2 · "
+            "Lot discount negotiated 4300 HKD + PayPal 10% = 4730 HKD "
+            "($4300+10%=$4730)"
+        ),
+        artist_name="Multi-artist",
+    )
+    assert _jerry_list_amount(row, _JERRY_LIST_ROUND2) == Decimal("260")
+
+
+def test_buyee_display_keeps_printed_international_over_package_total() -> None:
+    """A note that already prints intl must not be overwritten by combined shipping."""
+
+    note = (
+        "Item price 2,000 JPY\n"
+        "Plan fee 500 JPY\n"
+        "Service fee 300 JPY\n"
+        "Domestic shipping 185 JPY\n"
+        "International shipping 3,900 JPY\n"
+    )
+    lines = dict(
+        buyee_package_display_lines(
+            note,
+            package_shipping=Decimal("4085"),
+            paid=Decimal("2000"),
+            package_item=Decimal("2000"),
+        )
+    )
+    assert lines["Domestic"] == Decimal("185")
+    assert lines["International"] == Decimal("3900")
 
 
 def test_owned_buyee_copy_bills_under_the_auction_id() -> None:
@@ -5413,10 +5463,17 @@ def test_bill_text_from_bytes_refuses_a_screenshot() -> None:
 
 def test_discogs_order_splits_item_shipping_and_tax() -> None:
     page = """
+    Order #7236170-1419
+    Created Oct 06, 2026 04:29 AM
+    Last Activity Nov 02, 2026 11:23 AM
     3736486117
-    鄧麗君* - 一見你就笑 (LP, Album) (Yeu Jow Record - AWK-014)
+    鄧麗君* - 一見你就笑 (LP, Album)
+    Yeu Jow Record - AWK-014
     Media Condition: Near Mint (NM or M-)
     Sleeve Condition: Near Mint (NM or M-)
+    Seller Notes: includes insert and poster
+    Seller: viktormoa89
+    99.2% positive
     Subtotal for 1 item SEK500.00
     Shipping (Standard - PostNord) SEK100.00
     Tax (Sales Tax (MA)) SEK31.25
@@ -5425,15 +5482,263 @@ def test_discogs_order_splits_item_shipping_and_tax() -> None:
     parsed = parse_purchase_export(page)
     assert parsed.source == "discogs"
     row = parsed.purchases[0]
-    assert row.external_id == "3736486117"
+    assert row.external_id == "7236170-1419"
+    assert row.order_id == "7236170-1419"
     assert row.paid_amount == Decimal("500.00")
     assert row.paid_currency == "SEK"
     assert "AWK" in (row.catalog_number or "").upper()
     assert "一見你就笑" in row.title
+    assert row.seller == "viktormoa89"
+    assert row.paid_on == date(2026, 10, 6)
+    assert row.delivered_on == date(2026, 11, 2)
+    assert row.condition_media == "NM"
+    assert row.condition_cover == "NM"
+    assert row.insert_present is True
+    assert row.poster_present is True
     assert "Shipping 100 SEK" in row.billing_note
     assert "Tax 31.25 SEK" in row.billing_note
     assert "Order total 631.25 SEK" in row.billing_note
     assert row.paid_amount + Decimal("100") + Decimal("31.25") == Decimal("631.25")
+
+
+def test_discogs_order_accepts_dollar_and_euro_totals() -> None:
+    usd = """
+    Order #19795216-579
+    Created Apr 20, 2026
+    Last Activity Apr 30, 2026
+    鄧麗君 - 今夜想起你 / 淚的小雨 (LP, Album)
+    Polydor – MRM 1002
+    Media Condition: Very Good (VG)
+    Sleeve Condition: Very Good (VG)
+    Seller's Description: Poster is included. Lyric sheet included.
+    COZradio
+    100.0% positive
+    Subtotal for 1 item $49.00
+    Shipping $6.99
+    Tax $3.06
+    Shipping Refund (Standard - USPS) -$4.00
+    Total $55.05
+    """
+    row = parse_purchase_export(usd).purchases[0]
+    assert row.paid_currency == "USD"
+    assert row.paid_amount == Decimal("49.00")
+    assert row.catalog_number == "MRM-1002"
+    assert row.seller == "COZradio"
+    assert row.condition_media == "VG"
+    assert row.poster_present is True
+    assert row.insert_present is True
+    assert row.delivered_on == date(2026, 4, 30)
+    # Net postage after the -$4 refund so landed matches Order total.
+    assert row.package_shipping == Decimal("2.99")
+    assert row.package_tax == Decimal("3.06")
+    assert row.package_total == Decimal("55.05")
+    assert "Shipping 2.99 USD" in (row.billing_note or "")
+    eur = """
+    Order #2592080-10231
+    Created Apr 20, 2026
+    テレサ・テン* - 心にのこる夜の唄 (LP, Album)
+    Polydor – MR 3151
+    Media Condition: Very Good (VG)
+    Sleeve Condition: Very Good Plus (VG+)
+    Seller's Description: COMPLETE with OBI + INSERT
+    Shogun_Records
+    100.0% positive
+    Item Price €59.46
+    Subtotal €59.46
+    Shipping €8.60
+    Tax €3.72
+    Total €71.78
+    """
+    euro = parse_purchase_export(eur).purchases[0]
+    assert euro.paid_currency == "EUR"
+    assert euro.seller == "Shogun_Records"
+    assert euro.condition_cover == "VG+"
+    assert euro.obi is True
+    assert euro.insert_present is True
+
+
+def test_discogs_order_accepts_cad_jpy_and_pack_notes() -> None:
+    cad = """
+    Order #1194695-363
+    Created Feb 23, 2026 04:34 PM
+    Last Activity Mar 06, 2026 12:18 PM
+    鄧麗君* - Greatest Hits Vol.2 (LP, Album, Comp)
+    Polydor, Polydor – MRM 1005, 2488 666
+    Media Condition: Very Good Plus (VG+)
+    Sleeve Condition: Very Good Plus (VG+)
+    Seller's Description: LP is glossy and clean. Includes insert and fold out poster
+    settingsounds
+    100.0% positive
+    Item Price CA$150.00
+    Subtotal CA$150.00
+    Shipping (Standard) CA$25.00
+    Tax (Sales Tax (MA)) CA$9.38
+    Total CA$184.38
+    """
+    cad_row = parse_purchase_export(cad).purchases[0]
+    assert cad_row.paid_currency == "CAD"
+    assert cad_row.paid_amount == Decimal("150.00")
+    assert cad_row.catalog_number == "MRM-1005"
+    assert cad_row.seller == "settingsounds"
+    assert cad_row.condition_media == "VG+"
+    assert cad_row.insert_present is True
+    assert cad_row.poster_present is True
+    assert cad_row.paid_on == date(2026, 2, 23)
+    assert cad_row.delivered_on == date(2026, 3, 6)
+
+    jpy = """
+    Order #1850536-1021
+    Created Jul 31, 2025 01:00 AM
+    Last Activity Aug 12, 2025 12:55 PM
+    山口百恵*, 田辺信一* - 古都 (LP)
+    CBS/Sony - 27AH-1173
+    Media Condition: Near Mint (NM or M-)
+    Sleeve Condition: Near Mint (NM or M-)
+    Seller's Description: With Obi & insert. Vinyl & sleeve : excellent condition.
+    One_g
+    100.0% positive
+    Item Price ¥2,200
+    Subtotal ¥2,200
+    Shipping ¥2,130
+    Tax ¥138
+    Total ¥4,468
+    """
+    yen = parse_purchase_export(jpy).purchases[0]
+    assert yen.paid_currency == "JPY"
+    assert yen.paid_amount == Decimal("2200")
+    assert yen.catalog_number == "27AH-1173"
+    assert yen.seller == "One_g"
+    assert yen.condition_media == "NM"
+    assert yen.obi is True
+    assert yen.insert_present is True
+
+    stage = """
+    Order #5960732-11408
+    Created Jul 29, 2025 07:48 AM
+    Last Activity Aug 22, 2025 12:40 PM
+    Momoe Yamaguchi - Momoe On Stage (2xLP, Album, Gat)
+    CBS/Sony - 38AH 116
+    Media Condition: Near Mint (NM or M-)
+    Sleeve Condition: Very Good Plus (VG+)
+    Seller's Description: Japan press complete with insert and booklet and OBI.
+    DeeperThanTheDeepest
+    99.6% positive
+    Item Price $9.50
+    Subtotal $9.50
+    Shipping $27.00
+    Tax $0.59
+    Total $37.09
+    """
+    on_stage = parse_purchase_export(stage).purchases[0]
+    assert on_stage.paid_currency == "USD"
+    assert on_stage.paid_amount == Decimal("9.50")
+    assert on_stage.catalog_number == "38AH-116"
+    assert on_stage.seller == "DeeperThanTheDeepest"
+    assert on_stage.condition_cover == "VG+"
+    assert on_stage.insert_present is True
+    assert on_stage.obi is True
+    assert on_stage.delivered_on == date(2025, 8, 22)
+
+def test_collection_inventory_marks_jerry_facebook_and_discogs() -> None:
+    raw = """
+    1967:
+    (J1) Yeu Jow Record: 鄧麗君之歌第二集 9成新 HKD $760
+    1968:
+    discogs: Yeu Jow Record: 一見你就笑 AWK-014, 第六集
+    1970:
+    (J2) Cheung Yuen: CY-1001 蔓莉蔓莉我愛你
+    1978:
+    polydor 心にのこる夜の唄 MR 3151 (from discogs with insert and obi complete)
+    """
+    parsed = parse_collection_inventory(raw)
+    assert len(parsed.purchases) == 4
+    jerry = [row for row in parsed.purchases if row.source == "facebook"]
+    assert len(jerry) == 2
+    assert jerry[0].seller == "teresatengpage2004"
+    # Seller sticker stays on the copy; lot PayPal discount is note-only.
+    assert jerry[0].paid_amount == Decimal("760")
+    assert jerry[0].paid_currency == "HKD"
+    assert "6200" in (jerry[0].billing_note or "")
+    assert "PayPal" in (jerry[0].billing_note or "")
+    assert jerry[0].condition_media == "VG+"
+    assert "round 1" in (jerry[0].billing_note or "")
+    assert jerry[0].paid_on == date(2026, 10, 15)
+    assert jerry[0].delivered_on == date(2026, 10, 19)
+    assert jerry[1].catalog_number == "CY-1001"
+    assert jerry[1].paid_amount == Decimal("590")
+    assert jerry[1].paid_currency == "HKD"
+    assert "4300" in (jerry[1].billing_note or "")
+    assert "4730" in (jerry[1].billing_note or "")
+    assert jerry[1].paid_on == date(2026, 10, 23)
+    assert jerry[1].delivered_on == date(2026, 11, 2)
+    discogs = [row for row in parsed.purchases if row.source == "discogs"]
+    assert {row.catalog_number for row in discogs} == {"AWK-014", "MR-3151"}
+    via_export = parse_purchase_export(raw)
+    assert via_export.source == "inventory"
+    assert len(via_export.purchases) == 4
+    logged = parse_purchase_export(
+        "Where, Catalog, Title, Paid, Currency, Date\n"
+        "Facebook Marketplace, AWK-034, 再會吧, 100, HKD, 2025-01-02\n"
+    )
+    assert logged.source == "log"
+    assert logged.purchases[0].catalog_number == "AWK-034"
+
+
+def test_collection_inventory_multiartist_block_is_facebook_va() -> None:
+    raw = """
+    (J1 = negotated from jerry lot round 1)
+    and the mulitiartist (price in HKD)
+    O49 迷人歌聲處處聞 近95成新 ¥$180
+    L9 彩雲飛 近95成新 $180
+    LP5874 寶麗星5號 近95成新 帶歌詞 $90
+    LP6374 紅歌星處處聞 9
+    1967:
+    (J1) Yeu Jow Record: 鄧麗君之歌第二集 9成新 HKD $760
+    """
+    parsed = parse_collection_inventory(raw)
+    multi = [row for row in parsed.purchases if row.artist_name == "Multi-artist"]
+    assert len(multi) == 4
+    assert {row.catalog_number for row in multi} == {"O49", "L9", "LP5874", "LP6374"}
+    assert all(row.source == "facebook" for row in multi)
+    assert all(row.seller == "teresatengpage2004" for row in multi)
+    assert all(row.paid_currency == "HKD" for row in multi)
+    assert all(row.paid_on == date(2026, 10, 23) for row in multi)
+    # Stickers stay; LP6374 gets its seller $140, not an all-in rewrite.
+    by_cat = {row.catalog_number: row for row in multi}
+    assert by_cat["O49"].paid_amount == Decimal("180")
+    assert by_cat["L9"].paid_amount == Decimal("180")
+    assert by_cat["LP5874"].paid_amount == Decimal("90")
+    assert by_cat["LP6374"].paid_amount == Decimal("140")
+    assert multi[0].condition_media == "EX+"
+    truncated = by_cat["LP6374"]
+    assert "紅歌星" in truncated.title
+    assert "4300" in (truncated.billing_note or "")
+    assert "4730" in (truncated.billing_note or "")
+    assert "1476" in (truncated.billing_note or "")
+    from auction_etl.services.collection_acquisition import (
+        collection_artist_label,
+        shop_bucket,
+    )
+
+    assert collection_artist_label({"artist_name": "Multi-artist"}) == "Multi-artist"
+    assert collection_artist_label(
+        {"billing_note": "Artist: Multi-artist · Jerry Facebook"}
+    ) == "Multi-artist"
+    # Discogs composer primary must not beat Momoe in the listing title.
+    assert (
+        collection_artist_label(
+            {
+                "artist_name": "高田弘",
+                "listing_title": "Momoe Yamaguchi - Dorodarakenojunjo",
+                "album_title": "泥だらけの純情",
+            }
+        )
+        == "Momoe Yamaguchi"
+    )
+    assert shop_bucket(multi[0].source) == "Facebook"
+    assert shop_bucket("recordcity") == "Record City"
+    assert shop_bucket("log") == "Logged"
+    assert shop_bucket("discogs") == "Discogs"
 
 
 def test_logged_table_keeps_what_was_typed() -> None:
@@ -6159,12 +6464,115 @@ def test_edition_form_packs_insert_poster_and_pinup() -> None:
         notes="",
     )
     assert pinup_poster["manual_insert_present"] is False
-    assert pinup_poster["manual_poster_present"] is False
+    assert pinup_poster["manual_poster_present"] is True
     assert (
         collector_review_support.FACTORY_NO_INSERT_NOTE
         in pinup_poster["manual_completeness_notes"]
     )
-    assert collector_review_support.insert_owns_poster("Factory no insert") is True
+    assert (
+        collector_review_support.PINUP_POSTER_NOTE
+        in pinup_poster["manual_completeness_notes"]
+    )
+    poster_only = collector_review_support.edition_values_from_form(
+        insert="Factory no insert",
+        poster="Poster only",
+        notes="",
+    )
+    assert poster_only["manual_insert_present"] is False
+    assert poster_only["manual_poster_present"] is True
+    assert collector_review_support.POSTER_ONLY_NOTE in poster_only["manual_completeness_notes"]
+    missing_both = collector_review_support.edition_values_from_form(
+        insert="Missing the insert",
+        poster="Missing the poster",
+        notes="",
+    )
+    assert missing_both["manual_insert_present"] is False
+    assert missing_both["manual_poster_present"] is False
+    assert (
+        collector_review_support.MISSING_POSTER_NOTE
+        in (missing_both["manual_completeness_notes"] or "")
+    )
+    factory_neither = collector_review_support.edition_values_from_form(
+        insert="Factory no insert",
+        poster="Factory no poster",
+        notes="sleeve ding",
+    )
+    assert factory_neither["manual_insert_present"] is False
+    assert factory_neither["manual_poster_present"] is False
+    notes = factory_neither["manual_completeness_notes"] or ""
+    assert collector_review_support.FACTORY_NO_INSERT_NOTE in notes
+    assert collector_review_support.FACTORY_NO_POSTER_NOTE in notes
+    assert "sleeve ding" in notes
+    assert collector_review_support.notes_without_pack_facts(notes) == "sleeve ding"
+    # Factory no insert alone also writes factory no poster (unset poster).
+    factory_insert_only = collector_review_support.edition_values_from_form(
+        insert="Factory no insert",
+        poster="Automatic / unset",
+        notes="",
+    )
+    assert factory_insert_only["manual_insert_present"] is False
+    assert factory_insert_only["manual_poster_present"] is False
+    assert (
+        collector_review_support.FACTORY_NO_POSTER_NOTE
+        in (factory_insert_only["manual_completeness_notes"] or "")
+    )
+    # Missing insert + poster present stays distinct from factory-no packs.
+    missing_insert_has_poster = collector_review_support.edition_values_from_form(
+        insert="Missing the insert",
+        poster="Yes",
+        notes="",
+    )
+    assert missing_insert_has_poster["manual_insert_present"] is False
+    assert missing_insert_has_poster["manual_poster_present"] is True
+    assert (
+        collector_review_support.FACTORY_NO_INSERT_NOTE
+        not in (missing_insert_has_poster["manual_completeness_notes"] or "")
+    )
+    missing_insert_only = collector_review_support.edition_values_from_form(
+        insert="Missing insert only",
+        poster="Yes",
+        notes="",
+    )
+    assert missing_insert_only["manual_insert_present"] is False
+    assert missing_insert_only["manual_poster_present"] is False
+    assert (
+        collector_review_support.MISSING_INSERT_ONLY_NOTE
+        in (missing_insert_only["manual_completeness_notes"] or "")
+    )
+    assert (
+        collector_review_support.FACTORY_NO_POSTER_NOTE
+        in (missing_insert_only["manual_completeness_notes"] or "")
+    )
+    missing_poster_only = collector_review_support.edition_values_from_form(
+        insert="Yes",
+        poster="Missing poster only",
+        notes="",
+    )
+    assert missing_poster_only["manual_insert_present"] is False
+    assert missing_poster_only["manual_poster_present"] is False
+    assert (
+        collector_review_support.MISSING_POSTER_ONLY_NOTE
+        in (missing_poster_only["manual_completeness_notes"] or "")
+    )
+    assert collector_review_support.insert_owns_poster("Missing the insert") is False
+    assert collector_review_support.insert_owns_poster("Missing insert only") is True
+    assert collector_review_support.insert_owns_poster("Factory no insert") is False
+    assert collector_review_support.insert_owns_poster("Insert only") is True
+    assert (
+        collector_review_support.factory_no_insert_implies_no_poster(
+            "Factory no insert", "Automatic / unset"
+        )
+        is True
+    )
+    assert (
+        collector_review_support.factory_no_insert_implies_no_poster(
+            "Factory no insert", "Pin-up is the poster"
+        )
+        is False
+    )
+    assert collector_review_support.poster_owns_insert("Missing the poster") is False
+    assert collector_review_support.poster_owns_insert("Missing poster only") is True
+    assert collector_review_support.poster_owns_insert("Poster only") is True
 
 
 def test_non_mint_grades_cannot_be_sealed() -> None:

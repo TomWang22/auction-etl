@@ -21,8 +21,10 @@ MARKET_LABELS = {
     "ebay": "eBay",
     "buyee": "Buyee",
     "recordcity": "Record City",
+    "discogs": "Discogs",
+    "facebook": "Facebook",
 }
-MARKET_KEYS = ("ebay", "buyee", "recordcity")
+MARKET_KEYS = ("ebay", "buyee", "recordcity", "discogs", "facebook")
 PLATFORM_ALL = "All platforms"
 BUCKET_ORDER = ("Item", "Shipping", "Tax", "Fees")
 BUCKET_COLORS = ["#1F4B5A", "#3D7C8C", "#A33B3B", "#2F7A6D"]

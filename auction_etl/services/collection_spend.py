@@ -6,6 +6,8 @@ domestic/intl/proxy fees stay aligned with the shelf.
 
 from __future__ import annotations
 
+import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -20,6 +22,7 @@ from auction_etl.services.collection_import import (
     buyee_package_landed_extras,
     copy_cost_currency,
     copy_costs,
+    note_order_total,
     shelf_charge_amounts,
     to_usd,
 )
@@ -73,11 +76,24 @@ def usd_rate_for(
     return cache[key], f"Frankfurter/{day}"
 
 
+# US marketplace purchases (eBay / Discogs) default to 6.25% sales tax when
+# the bill does not print a Tax line. Buyee JP consumption tax is 10% and is
+# usually already inside the hammer (Tax included) — never stacked on top.
+US_PURCHASE_TAX_RATE = Decimal("0.0625")
+BUYEE_INCLUDED_TAX_RATE = Decimal("0.10")
+
+
 def copy_cost_breakdown(row: dict[str, Any]) -> dict[str, Decimal]:
     """Same buckets as My collection: item / ship parts / tax / Buyee fees."""
 
     note = str(row.get("billing_note") or "")
     market = str(row.get("marketplace") or "").casefold()
+    currency = (
+        str(row.get("paid_currency") or row.get("bill_currency") or "USD")
+        .strip()
+        .upper()
+        or "USD"
+    )
     item = optional_dec(row.get("item_amount"))
     if item is None:
         item = optional_dec(row.get("paid_amount")) or Decimal("0")
@@ -99,6 +115,7 @@ def copy_cost_breakdown(row: dict[str, Any]) -> dict[str, Decimal]:
     clearance = costs.get("clearance")
     customs = costs.get("customs")
     sales_tax = costs.get("tax")
+    tax_included = costs.get("tax_included")
 
     # Domestic/Intl/proxy fees are Buyee-only. eBay package_shipping must not
     # be labeled as Buyee international on every row.
@@ -142,19 +159,55 @@ def copy_cost_breakdown(row: dict[str, Any]) -> dict[str, Decimal]:
             ),
             Decimal("0"),
         )
+        # Customs is the spend tax bucket. 10% JP consumption tax stays inside
+        # the hammer (Tax included) and is never stacked onto landed.
+        if tax_included is None and item > 0 and "tax included" in note.casefold():
+            tax_included = (
+                item * BUYEE_INCLUDED_TAX_RATE / (Decimal("1") + BUYEE_INCLUDED_TAX_RATE)
+            ).quantize(Decimal("0.01"))
         tax_total = customs or Decimal("0")
-        sales_tax = Decimal("0")
+        sales_tax = tax_included or Decimal("0")
     else:
         shipping_total = shipping or Decimal("0")
         domestic = Decimal("0")
         international = Decimal("0")
-        plan_fee = Decimal("0")
-        service_fee = Decimal("0")
-        clearance = Decimal("0")
+        plan_fee = costs.get("plan_fee") or Decimal("0")
+        service_fee = costs.get("service_fee") or Decimal("0")
+        clearance = costs.get("clearance") or Decimal("0")
         customs = Decimal("0")
+        if (
+            costs.get("service_fee") is not None
+            or costs.get("plan_fee") is not None
+            or costs.get("clearance") is not None
+        ):
+            fee_total = plan_fee + service_fee + clearance
+        else:
+            fee_total = fees or Decimal("0")
+            service_fee = fee_total
         tax_total = tax if tax is not None else (sales_tax or Decimal("0"))
+        # USD eBay / Discogs with no Tax line: prefer residual vs Order total,
+        # else 6.25% of item. Bare Order-total-only bills stay as item-only.
+        has_tax_line = bool(re.search(r"(?im)(?:^|\n|·)\s*tax\b", note))
+        order_total = note_order_total(note)
+        order_only = bool(re.search(r"(?im)^\s*order total\b", note)) and not re.search(
+            r"(?im)^\s*(shipping|tax)\b",
+            note,
+        )
+        if (
+            tax_total == 0
+            and market in {"ebay", "discogs"}
+            and currency == "USD"
+            and item > 0
+            and not has_tax_line
+        ):
+            if order_total is not None and not order_only:
+                residual = order_total - item - shipping_total - fee_total
+                if residual >= Decimal("0.01"):
+                    tax_total = residual.quantize(Decimal("0.01"))
+            elif not order_only:
+                tax_total = (item * US_PURCHASE_TAX_RATE).quantize(Decimal("0.01"))
         sales_tax = tax_total
-        fee_total = fees or Decimal("0")
+        tax_included = Decimal("0")
 
     total = item + shipping_total + tax_total + fee_total
     return {
@@ -165,6 +218,7 @@ def copy_cost_breakdown(row: dict[str, Any]) -> dict[str, Decimal]:
         "tax_sales": sales_tax or Decimal("0"),
         "tax_customs": customs or Decimal("0"),
         "tax": tax_total,
+        "tax_included": tax_included or Decimal("0"),
         "fee_plan": plan_fee or Decimal("0"),
         "fee_service": service_fee or Decimal("0"),
         "fee_clearance": clearance or Decimal("0"),
@@ -173,10 +227,63 @@ def copy_cost_breakdown(row: dict[str, Any]) -> dict[str, Decimal]:
     }
 
 
+def _prefetch_usd_rates(rows: list[dict[str, Any]]) -> dict[tuple[str, str], Decimal]:
+    """Warm Frankfurter lookups in parallel before per-row enrich."""
+
+    needed: set[tuple[str, date | None]] = set()
+    for row in rows:
+        note = str(row.get("billing_note") or "")
+        item_currency = (
+            str(row.get("paid_currency") or row.get("bill_currency") or "USD")
+            .strip()
+            .upper()
+            or "USD"
+        )
+        charge_currency = (
+            str(
+                copy_cost_currency(note)
+                or row.get("bill_currency")
+                or item_currency
+            )
+            .strip()
+            .upper()
+            or item_currency
+        )
+        paid_on = row.get("paid_on")
+        day = paid_on if isinstance(paid_on, date) else None
+        for code in (item_currency, charge_currency):
+            if code == "USD":
+                continue
+            printed = bill_usd_rate(note)
+            if printed is not None and printed[0] == code:
+                continue
+            needed.add((code, day))
+
+    cache: dict[tuple[str, str], Decimal] = {}
+
+    def _fetch(pair: tuple[str, date | None]) -> tuple[tuple[str, str], Decimal]:
+        code, day = pair
+        key = (code, day.isoformat() if isinstance(day, date) else "latest")
+        quote = (
+            rate_on(code, day, "USD")
+            if isinstance(day, date)
+            else latest_rate(code, "USD")
+        )
+        return key, quote.rate
+
+    if not needed:
+        return cache
+    workers = min(8, len(needed))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for key, rate in pool.map(_fetch, sorted(needed, key=lambda p: (p[0], str(p[1])))):
+            cache[key] = rate
+    return cache
+
+
 def enrich_spend_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Attach USD cost buckets to shelf/bill rows."""
 
-    rate_cache: dict[tuple[str, str], Decimal] = {}
+    rate_cache = _prefetch_usd_rates(rows)
     enriched: list[dict[str, Any]] = []
     for row in rows:
         note = str(row.get("billing_note") or "")
@@ -313,16 +420,16 @@ def cost_breakdown_by_marketplace(
 
     by: dict[str, list[dict[str, Any]]] = {}
     for row in enriched:
-        by.setdefault(str(row.get("marketplace") or ""), []).append(row)
-    ebay = by.get("ebay", [])
-    buyee = by.get("buyee", [])
-    recordcity = by.get("recordcity", [])
-    return {
-        "overall": marketplace_cost_rollups(ebay + buyee + recordcity),
-        "ebay": marketplace_cost_rollups(ebay),
-        "buyee": marketplace_cost_rollups(buyee),
-        "recordcity": marketplace_cost_rollups(recordcity),
+        market = str(row.get("marketplace") or "").casefold().strip()
+        if not market:
+            continue
+        by.setdefault(market, []).append(row)
+    rollups: dict[str, dict[str, object]] = {
+        "overall": marketplace_cost_rollups(enriched),
     }
+    for market in ("ebay", "buyee", "recordcity", "discogs", "facebook"):
+        rollups[market] = marketplace_cost_rollups(by.get(market, []))
+    return rollups
 
 
 def load_shelf_spend_rows(

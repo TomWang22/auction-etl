@@ -1671,15 +1671,20 @@ def grades_when_sealed(options: tuple[str, ...]) -> tuple[str, ...]:
 
 PINUP_INSERT_NOTE = "Pin-up is the insert."
 INSERT_ONLY_NOTE = "Insert only."
+MISSING_INSERT_ONLY = "Missing insert only"
+MISSING_INSERT_ONLY_NOTE = "Missing insert only."
 FACTORY_NO_INSERT_NOTE = "Factory no insert."
 MISSING_INSERT = "Missing the insert"
 FACTORY_NO_OBI = "Factory no obi"
 MISSING_OBI = "Missing the obi"
 FACTORY_NO_POSTER = "Factory no poster"
 MISSING_POSTER = "Missing the poster"
+MISSING_POSTER_ONLY = "Missing poster only"
+MISSING_POSTER_ONLY_NOTE = "Missing poster only."
 _INSERT_FACT_NOTES = (
     PINUP_INSERT_NOTE,
     INSERT_ONLY_NOTE,
+    MISSING_INSERT_ONLY_NOTE,
     FACTORY_NO_INSERT_NOTE,
 )
 _OBI_FACT_NOTES = (
@@ -1687,6 +1692,9 @@ _OBI_FACT_NOTES = (
     "Missing the obi.",
 )
 _POSTER_FACT_NOTES = (
+    "Poster only.",
+    MISSING_POSTER_ONLY_NOTE,
+    "Pin-up is the poster.",
     "Factory no poster.",
     "Missing the poster.",
 )
@@ -1695,6 +1703,7 @@ LP_INSERT_OPTIONS = (
     "Yes",
     MISSING_INSERT,
     "Insert only",
+    MISSING_INSERT_ONLY,
     "Pin-up is the insert",
     "Factory no insert",
 )
@@ -1708,6 +1717,9 @@ LP_POSTER_OPTIONS = (
     "Automatic / unset",
     "Yes",
     MISSING_POSTER,
+    "Poster only",
+    MISSING_POSTER_ONLY,
+    "Pin-up is the poster",
     FACTORY_NO_POSTER,
 )
 
@@ -1743,12 +1755,73 @@ def notes_with_insert_fact(notes: Any, fact: str | None) -> str:
 
 
 def insert_owns_poster(insert: str) -> bool:
-    """These packs have no extra poster or pin-up."""
+    """Insert-only packs never included a separate poster or pin-up.
+
+    Plain Missing the insert leaves poster alone. Missing insert only is
+    still an insert-only pack — poster stays out. Factory no insert is
+    handled by ``factory_no_insert_implies_no_poster``.
+    """
     return insert in {
         "Pin-up is the insert",
         "Insert only",
-        "Factory no insert",
+        MISSING_INSERT_ONLY,
     }
+
+
+def poster_owns_insert(poster: str) -> bool:
+    """Poster / pin-up is the only factory paper — no separate insert."""
+    return poster in {"Poster only", "Pin-up is the poster", MISSING_POSTER_ONLY}
+
+
+def factory_no_insert_implies_no_poster(insert: str, poster: str) -> bool:
+    """Factory no insert also means factory no poster.
+
+    Exception: poster-only / pin-up is the poster / missing poster only —
+    those packs never had an insert, so insert stays factory-no while
+    poster keeps its explicit fact.
+    """
+    return insert == "Factory no insert" and not poster_owns_insert(poster)
+
+
+PINUP_POSTER_NOTE = "Pin-up is the poster."
+POSTER_ONLY_NOTE = "Poster only."
+FACTORY_NO_POSTER_NOTE = "Factory no poster."
+MISSING_POSTER_NOTE = "Missing the poster."
+
+
+def notes_poster_fact(notes: Any) -> str:
+    """The LP poster/pin-up fact stored for this copy, if recorded."""
+    text = clean_text(notes)
+    for line in text.splitlines():
+        if line.strip() in _POSTER_FACT_NOTES:
+            return line.strip()
+    return ""
+
+
+def notes_without_poster_fact(notes: Any) -> str:
+    """Notes box text without the poster/pin-up lines the poster control owns."""
+    text = clean_text(notes)
+    kept = [
+        line
+        for line in text.splitlines()
+        if line.strip() not in _POSTER_FACT_NOTES
+    ]
+    return "\n".join(kept).strip()
+
+
+def notes_without_pack_facts(notes: Any) -> str:
+    """Free-text notes only — dropdowns own the insert/poster pack lines."""
+    return notes_without_poster_fact(notes_without_insert_fact(notes))
+
+
+def notes_with_poster_fact(notes: Any, fact: str | None) -> str:
+    """Keep one poster fact. Other poster facts come off so they cannot stack."""
+    body = notes_without_poster_fact(notes)
+    if not fact:
+        return body
+    if not body:
+        return fact
+    return f"{fact}\n{body}"
 
 
 def edition_values_from_form(
@@ -1757,28 +1830,71 @@ def edition_values_from_form(
     poster: str,
     notes: str = "",
 ) -> dict[str, Any]:
-    """Persist insert/poster the way Review Save does for this copy's pack."""
+    """Persist insert/poster the way Review Save does for this copy's pack.
 
-    fact = {
+    Factory no insert also means factory no poster, unless poster is
+    explicitly poster-only / pin-up is the poster / missing poster only.
+    Missing the insert means the pressing included an insert (poster still
+    independent). Missing insert only means the pressing was insert-only
+    and this copy lacks that sheet — poster stays Factory no poster. Poster
+    only / Missing poster only mirror that for poster-only packs.
+    """
+
+    poster_only = poster_owns_insert(poster)
+    insert_only_pack = insert_owns_poster(insert)
+    force_no_poster = (
+        insert_only_pack
+        or factory_no_insert_implies_no_poster(insert, poster)
+        or poster == FACTORY_NO_POSTER
+    )
+    insert_fact = {
         "Pin-up is the insert": PINUP_INSERT_NOTE,
         "Insert only": INSERT_ONLY_NOTE,
+        MISSING_INSERT_ONLY: MISSING_INSERT_ONLY_NOTE,
         "Factory no insert": FACTORY_NO_INSERT_NOTE,
     }.get(insert)
-    if insert in {"Yes", "Insert only", "Pin-up is the insert"}:
-        insert_present: bool | None = True
-    elif insert in {MISSING_INSERT, "No", "Factory no insert"}:
+    if poster_only:
+        insert_fact = FACTORY_NO_INSERT_NOTE
+
+    if poster_only:
+        insert_present: bool | None = False
+    elif insert in {"Yes", "Insert only", "Pin-up is the insert"}:
+        insert_present = True
+    elif insert in {MISSING_INSERT, MISSING_INSERT_ONLY, "No", "Factory no insert"}:
         insert_present = False
     else:
         insert_present = None
-    if insert_owns_poster(insert):
+
+    if (insert_only_pack or factory_no_insert_implies_no_poster(insert, poster)) and not poster_only:
         poster_present: bool | None = False
-    elif poster in {"Yes", "Pin-up is the poster"}:
+    elif poster in {"Yes", "Pin-up is the poster", "Poster only"}:
         poster_present = True
-    elif poster in {"No", MISSING_POSTER, FACTORY_NO_POSTER}:
+    elif poster in {"No", MISSING_POSTER, MISSING_POSTER_ONLY, FACTORY_NO_POSTER}:
         poster_present = False
     else:
         poster_present = None
-    stored_notes = notes_with_insert_fact(notes, fact)
+
+    body = notes_without_pack_facts(notes)
+    if poster_only:
+        if poster == MISSING_POSTER_ONLY:
+            poster_fact = MISSING_POSTER_ONLY_NOTE
+        elif poster == "Poster only":
+            poster_fact = POSTER_ONLY_NOTE
+        else:
+            poster_fact = PINUP_POSTER_NOTE
+        packed = f"{FACTORY_NO_INSERT_NOTE}\n{poster_fact}"
+    else:
+        poster_fact = None
+        if force_no_poster:
+            poster_fact = FACTORY_NO_POSTER_NOTE
+        elif poster == MISSING_POSTER:
+            poster_fact = MISSING_POSTER_NOTE
+        parts = [part for part in (insert_fact, poster_fact) if part]
+        packed = "\n".join(parts)
+    if packed and body:
+        stored_notes = f"{packed}\n{body}"
+    else:
+        stored_notes = packed or body
     return {
         "manual_insert_present": insert_present,
         "manual_poster_present": poster_present,
@@ -1821,9 +1937,14 @@ def factory_pack_sentence(obi: str, insert: str, poster: str) -> str:
     """
     obi_yes = obi == "Yes"
     obi_no = obi in {"No", MISSING_OBI, FACTORY_NO_OBI}
-    poster_yes = poster in {"Yes", "Pin-up is the poster"}
-    poster_no = poster in {"No", MISSING_POSTER, FACTORY_NO_POSTER}
-    poster_name = "the poster" if poster == "Yes" else "the pin-up"
+    poster_yes = poster in {"Yes", "Poster only", "Pin-up is the poster"}
+    poster_no = poster in {
+        "No",
+        MISSING_POSTER,
+        MISSING_POSTER_ONLY,
+        FACTORY_NO_POSTER,
+    }
+    poster_name = "the poster" if poster in {"Yes", "Poster only"} else "the pin-up"
     with_copy = "with the sleeve and the record"
 
     if insert == "Insert only":
@@ -1847,6 +1968,12 @@ def factory_pack_sentence(obi: str, insert: str, poster: str) -> str:
             f"Complete means that sheet is here, {with_copy}. "
             "There is no poster and no pin-up. "
             "Set obi if this copy has the Japanese strip."
+        )
+    if insert == MISSING_INSERT_ONLY:
+        return (
+            "This pressing came with the insert only — no poster and no pin-up. "
+            "This copy is missing that sheet, so it is not complete. "
+            "Poster is not involved."
         )
     if insert == "Pin-up is the insert":
         if obi_yes:
@@ -1949,8 +2076,9 @@ def factory_pack_sentence(obi: str, insert: str, poster: str) -> str:
             "This copy is missing the insert. The pressing included one, "
             "so this copy is not complete."
             + still
-            + " Insert only means that sheet is here, with no poster and no pin-up."
-            + " Factory no insert means the pressing never included one."
+            + " Missing the insert does not change the poster answer. "
+            + "Insert only means that sheet is here, with no poster and no pin-up. "
+            + "Factory no insert means the pressing never included one."
         )
     return (
         "Complete is whatever this pressing came with. "
@@ -1958,8 +2086,9 @@ def factory_pack_sentence(obi: str, insert: str, poster: str) -> str:
         "It can be an obi and an insert. "
         "It can be the insert only. "
         "It can be a pin-up that is the insert. "
+        "It can be poster only / a pin-up that is the poster. "
         "It can be factory no insert. "
-        "Missing the insert means the pressing included one and this copy does not have it."
+        "Missing the insert leaves poster alone; missing the poster leaves insert alone."
     )
 
 
@@ -2672,9 +2801,9 @@ def obi_choice_value(selected: str) -> bool | None:
 
 def poster_choice_value(selected: str) -> bool | None:
     """Map the poster menu onto a nullable bool for save."""
-    if selected in {"Yes", "Pin-up is the poster"}:
+    if selected in {"Yes", "Pin-up is the poster", "Poster only"}:
         return True
-    if selected in {"No", MISSING_POSTER, FACTORY_NO_POSTER}:
+    if selected in {"No", MISSING_POSTER, MISSING_POSTER_ONLY, FACTORY_NO_POSTER}:
         return False
     return None
 

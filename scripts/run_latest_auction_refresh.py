@@ -2865,7 +2865,7 @@ def main() -> int:
 
                     "Saved Buyee session needs sign-in. "
 
-                    "Opening the Buyee profile for 8 minutes."
+                    "Opening the Buyee profile for 10 minutes."
 
                 )
 
@@ -2889,7 +2889,7 @@ def main() -> int:
 
                         "--timeout-minutes",
 
-                        "8",
+                        "10",
 
                         "--evidence-dir",
 
@@ -3193,7 +3193,7 @@ def main() -> int:
 
                             "--timeout-minutes",
 
-                            "8",
+                            "10",
 
                             "--evidence-dir",
 
@@ -3217,7 +3217,7 @@ def main() -> int:
 
                             "Open Buyee so WAF recovery can complete "
 
-                            "sign-in"
+                            "sign-in (up to 10 minutes)"
 
                         ),
 

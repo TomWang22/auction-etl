@@ -2,6 +2,7 @@ import type { ColDef, ValueFormatterParams } from 'ag-grid-community'
 import StatusBadge from '../components/StatusBadge'
 import ThumbCell from '../components/ThumbCell'
 import type { Row } from './api'
+import { formatMoney, rowCurrency } from './displayCurrency'
 import { formatCell } from './rows'
 
 /** Columns Streamlit Review shows — not the raw warehouse `id` dump. */
@@ -18,9 +19,14 @@ const REVIEW_COLUMN_ORDER: { field: string; headerName: string; width?: number; 
   { field: 'listing_id', headerName: 'Listing', width: 120 },
   { field: 'auction_format', headerName: 'Sale', width: 100 },
   { field: 'ended_at', headerName: 'Closed', width: 120 },
+  { field: 'gross_price', headerName: 'Total', width: 120 },
+  { field: 'currency', headerName: 'Cur', width: 64 },
   { field: 'gross_price_usd', headerName: 'Total USD', width: 108 },
+  { field: 'final_price', headerName: 'Hammer', width: 110 },
   { field: 'final_price_usd', headerName: 'Hammer USD', width: 110 },
+  { field: 'start_price', headerName: 'Start', width: 100 },
   { field: 'start_price_usd', headerName: 'Start USD', width: 100 },
+  { field: 'tax_amount', headerName: 'Tax', width: 90 },
   { field: 'tax_usd', headerName: 'Tax USD', width: 90 },
   { field: 'buyout_price_usd', headerName: 'Buyout USD', width: 108 },
   { field: 'bid_count', headerName: 'Bids', width: 72 },
@@ -74,12 +80,21 @@ const MEDIA_LABELS: Record<string, string> = {
   SHEET_MUSIC: 'Sheet music lot',
 }
 
-function moneyFormatter(params: ValueFormatterParams): string {
+function usdMoneyFormatter(params: ValueFormatterParams): string {
   const v = params.value
   if (v === null || v === undefined || v === '') return ''
   const n = typeof v === 'number' ? v : Number(v)
   if (Number.isNaN(n)) return formatCell(v)
   return `$${n.toFixed(2)}`
+}
+
+function nativeMoneyFormatter(params: ValueFormatterParams): string {
+  const v = params.value
+  if (v === null || v === undefined || v === '') return ''
+  const n = typeof v === 'number' ? v : Number(v)
+  if (Number.isNaN(n)) return formatCell(v)
+  const data = (params.data || {}) as Record<string, unknown>
+  return formatMoney(n, rowCurrency(data))
 }
 
 function marketplaceFormatter(params: ValueFormatterParams): string {
@@ -90,7 +105,20 @@ function marketplaceFormatter(params: ValueFormatterParams): string {
 function mediaFormatter(params: ValueFormatterParams): string {
   const raw = String(params.value ?? '').trim()
   if (!raw) return ''
-  return MEDIA_LABELS[raw] || MEDIA_LABELS[raw.toUpperCase()] || raw.replace(/_/g, ' ')
+  const upper = raw.toUpperCase().replace(/ /g, '_').replace(/-/g, '_')
+  const base = MEDIA_LABELS[raw] || MEDIA_LABELS[upper] || raw.replace(/_/g, ' ')
+  if (upper.includes('LOT') || upper.includes('BULK') || upper.includes('MIXED')) {
+    return base
+  }
+  const data = (params.data || {}) as Record<string, unknown>
+  const discs = Number(
+    data.manual_disc_count ?? data.effective_disc_count ?? data.disc_count ?? 0,
+  )
+  if (!Number.isFinite(discs) || discs <= 1) return base
+  // Discogs / seller style: 2×LP, not bare LP when qty is 2.
+  const short =
+    upper === 'EP_7_INCH' ? '7″' : upper === 'SINGLE_12_INCH' ? '12″' : base
+  return `${discs}×${short}`
 }
 
 export function reviewColumnDefs(rows: Row[]): ColDef[] {
@@ -105,7 +133,10 @@ export function reviewColumnDefs(rows: Row[]): ColDef[] {
       col.field === 'recent_change_display' || col.field === 'identity_status'
     if (rows.length > 0 && !present.has(col.field) && !alwaysShow) continue
     const isThumb = col.field === 'image_url' || col.field === 'discogs_thumb_url'
-    const isMoney = col.field.endsWith('_usd')
+    const isUsdMoney = col.field.endsWith('_usd')
+    const isNativeMoney = ['gross_price', 'final_price', 'start_price', 'tax_amount'].includes(
+      col.field,
+    )
     const isGlyph = col.field === 'recent_change_display'
     const isStatus = col.field === 'identity_status'
     const isMarketplace = col.field === 'marketplace'
@@ -124,15 +155,17 @@ export function reviewColumnDefs(rows: Row[]): ColDef[] {
         ? '✎ edited collector fields · ✓ processed / matched · blank still open'
         : undefined,
       cellRenderer: isThumb ? ThumbCell : isStatus || isGlyph ? StatusBadge : undefined,
-      valueFormatter: isMoney
-        ? moneyFormatter
-        : isMarketplace
-          ? marketplaceFormatter
-          : isMedia
-            ? mediaFormatter
-            : isThumb || isStatus || isGlyph
-              ? undefined
-              : (p) => formatCell(p.value),
+      valueFormatter: isUsdMoney
+        ? usdMoneyFormatter
+        : isNativeMoney
+          ? nativeMoneyFormatter
+          : isMarketplace
+            ? marketplaceFormatter
+            : isMedia
+              ? mediaFormatter
+              : isThumb || isStatus || isGlyph
+                ? undefined
+                : (p) => formatCell(p.value),
       tooltipValueGetter: isGlyph
         ? (p) => String(p.data?.recent_change_detail || p.value || '')
         : (p) => formatCell(p.value),

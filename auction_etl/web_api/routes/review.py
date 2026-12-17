@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -28,6 +29,7 @@ from auction_etl.services.review_listings import (
     load_review_facets,
     load_review_listing,
     load_review_listings,
+    mark_listing_matched,
     save_collector_overrides,
 )
 from auction_etl.web_api.auth_oidc import require_account
@@ -258,6 +260,63 @@ async def patch_listing(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
+@router.post("/listings/{marketplace}/{listing_id}/mark-matched")
+async def mark_matched(
+    marketplace: str,
+    listing_id: str,
+    request: Request,
+    account: AccountContext = Depends(require_account),
+) -> dict[str, Any]:
+    """Save collector fields and mark Matched without a Discogs release."""
+    values: dict[str, Any] = {}
+    raw = await request.body()
+    if raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="JSON object required.") from exc
+        if not isinstance(parsed, dict):
+            raise HTTPException(status_code=400, detail="JSON object required.")
+        values = parsed
+    try:
+        if values:
+            save_collector_overrides(
+                get_engine(),
+                account_id=str(account.account_id),
+                user_id=str(account.user_id),
+                marketplace=marketplace,
+                listing_id=listing_id,
+                values=values,
+            )
+        marked = mark_listing_matched(
+            get_engine(),
+            account_id=str(account.account_id),
+            user_id=str(account.user_id),
+            marketplace=marketplace,
+            listing_id=listing_id,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    detail = load_review_listing(
+        get_engine(),
+        account_id=str(account.account_id),
+        marketplace=marketplace,
+        listing_id=listing_id,
+    )
+    if marked != 1:
+        raise HTTPException(
+            status_code=409,
+            detail="The form was saved. This sale was not moved to Matched.",
+        )
+    return detail or {
+        "marketplace": marketplace,
+        "listing_id": listing_id,
+        "identity_status": "filled_manual",
+        "marked": marked,
+    }
+
+
 @router.post("/listings/{marketplace}/{listing_id}/discogs/search")
 def discogs_search(
     marketplace: str,
@@ -277,6 +336,13 @@ def discogs_search(
     artist = body.artist or str(row.get("artist") or "") or None
     title = body.title or str(row.get("title") or "") or None
     media = body.media_type or str(row.get("media_type") or "") or None
+    disc_count = (
+        row.get("manual_disc_count")
+        if row.get("manual_disc_count") not in (None, "")
+        else row.get("effective_disc_count")
+        if row.get("effective_disc_count") not in (None, "")
+        else row.get("disc_count")
+    )
     try:
         hits = search_user_catalog(
             DiscogsClient(timeout=10.0),
@@ -284,6 +350,7 @@ def discogs_search(
             title=title,
             query=body.query.strip(),
             listing_media=media,
+            listing_disc_count=disc_count,
         )
     except DiscogsRateLimitError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc

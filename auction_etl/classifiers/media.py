@@ -67,12 +67,18 @@ _MAGAZINE_LOT_RE = re.compile(
 )
 _MAGAZINE_PATTERNS = (
     r"\bmagazines?\b",
+    r"\bzines?\b",
     r"雑誌",
+    r"雜誌",  # Traditional Chinese
+    r"杂志",  # Simplified Chinese
+    r"잡지",  # Korean
     r"マガジン",
     r"週刊",
     r"月刊",
     r"週刊誌",
     r"切り抜き",
+    r"剪報",
+    r"剪报",
     r"\bgoro\b.{0,20}(?:年|冊|号)",
     r"明星",
     r"平凡",
@@ -91,6 +97,9 @@ _MAGAZINE_PATTERNS = (
 )
 _PHOTOBOOK_PATTERNS = (
     r"写真集",
+    r"寫真集",
+    r"写真书",
+    r"화보집",
     r"\bphotobook\b",
     r"\bphoto\s*book\b",
 )
@@ -137,7 +146,8 @@ _USB_PATTERNS = (
     r"flash\s*drive",
 )
 _CASSETTE_CATNO = re.compile(
-    r"\b(?:28TT|30TT|32TX|34TX|35TX|38TT|28MX|CRQ|TATL)[- ]?\d{2,5}\b"
+    # 28MX is Polydor vinyl (Teresa Teng LPs), not cassette — keep it off this list.
+    r"\b(?:28TT|30TT|32TX|34TX|35TX|38TT|CRQ|TATL)[- ]?\d{2,5}\b"
     r"|\b(?:3[0-2]\d{2})\s+\d{3}\b",
     re.IGNORECASE,
 )
@@ -146,7 +156,7 @@ _VINYL_EP_CATNO = re.compile(
     re.IGNORECASE,
 )
 _VINYL_LP_CATNO = re.compile(
-    r"\b(?:MRZ?|DR|TASL|AWK|SOLL)[- ]?\d{2,5}\b",
+    r"\b(?:28MX|MRZ?|DR|TASL|AWK|SOLL)[- ]?\d{2,5}\b",
     re.IGNORECASE,
 )
 _POLYDOR_CD_CATNO = re.compile(
@@ -229,6 +239,9 @@ _MEDIA_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "EP_7_INCH",
         (
             r"(?<![A-Za-z])ep(?![A-Za-z])",
+            r"(?<![A-Za-z])ＥＰ(?![A-Za-z])",  # fullwidth EP
+            r"ＥＰ盤",
+            r"EP盤",
             r"7\s*(?:inch|インチ|[\"”''′″])",
             r"\b45\s*rpm\b",
             r"7インチ",
@@ -643,8 +656,11 @@ def classify_media_details(
                 _VINYL_EP_CATNO.search(text)
                 or re.search(
                     r"7\s*(?:inch|インチ)|ドーナツ|"
+                    r"シングル盤|シングルレコード|ＥＰ盤|EP盤|"
+                    r"(?<![A-Za-z])ＥＰ(?![A-Za-z])|"
                     r"\b\d+(?:st|nd|rd|th)\s+singles?\b|"
-                    r"\d+\s*[x×]\s*7\b",
+                    r"\d+\s*[x×]\s*7\b|"
+                    r"\bsingles?\b(?!\s*collection)",
                     text,
                     re.IGNORECASE,
                 )
@@ -659,7 +675,16 @@ def classify_media_details(
         elif distinct_base_formats <= {"CD", "LP"}:
             media_format = "CD"
         elif distinct_base_formats <= {"CASSETTE", "LP"}:
-            media_format = "CASSETTE"
+            # Catalog-only cassette hits lose to an explicit vinyl/LP title.
+            vinyl_named = bool(
+                re.search(
+                    r"(?<![A-Za-z0-9])lp(?![A-Za-z0-9])|"
+                    r"\bvinyl\b|アナログ|レコード|アルバム|\balbum\b",
+                    text,
+                    re.IGNORECASE,
+                )
+            )
+            media_format = "LP" if vinyl_named else "CASSETTE"
         elif distinct_base_formats <= {"DVD", "LP"}:
             media_format = "DVD"
         else:

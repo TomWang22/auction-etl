@@ -165,6 +165,7 @@ yen_rate_anchor = collection_import.yen_rate_anchor
 fill_record_city_catalogs = collection_import.fill_record_city_catalogs
 classify_purchases = collection_shelf.classify_purchases
 ensure_owned_copy_table = collection_shelf.ensure_owned_copy_table
+fill_owned_purchase_facts = collection_shelf.fill_owned_purchase_facts
 mark_listing_purchased = collection_shelf.mark_listing_purchased
 save_billing_note = collection_shelf.save_billing_note
 save_package_bill = collection_shelf.save_package_bill
@@ -198,6 +199,10 @@ condition_profile = collector_review_support.condition_profile
 edition_values_from_form = collector_review_support.edition_values_from_form
 factory_pack_sentence = collector_review_support.factory_pack_sentence
 insert_owns_poster = collector_review_support.insert_owns_poster
+factory_no_insert_implies_no_poster = (
+    collector_review_support.factory_no_insert_implies_no_poster
+)
+poster_owns_insert = collector_review_support.poster_owns_insert
 notes_insert_fact = collector_review_support.notes_insert_fact
 notes_without_insert_fact = collector_review_support.notes_without_insert_fact
 notes_with_lot_mix = collector_review_support.notes_with_lot_mix
@@ -212,6 +217,8 @@ FACTORY_NO_INSERT_NOTE = collector_review_support.FACTORY_NO_INSERT_NOTE
 FACTORY_NO_POSTER = collector_review_support.FACTORY_NO_POSTER
 INSERT_ONLY_NOTE = collector_review_support.INSERT_ONLY_NOTE
 MISSING_INSERT = collector_review_support.MISSING_INSERT
+MISSING_INSERT_ONLY = collector_review_support.MISSING_INSERT_ONLY
+MISSING_INSERT_ONLY_NOTE = collector_review_support.MISSING_INSERT_ONLY_NOTE
 MISSING_OBI = collector_review_support.MISSING_OBI
 PINUP_INSERT_NOTE = collector_review_support.PINUP_INSERT_NOTE
 LP_INSERT_OPTIONS = collector_review_support.LP_INSERT_OPTIONS
@@ -2493,6 +2500,8 @@ def _lp_insert_choice(row: dict[str, object]) -> str:
         return "Pin-up is the insert"
     if saved == INSERT_ONLY_NOTE:
         return "Insert only"
+    if saved == MISSING_INSERT_ONLY_NOTE:
+        return MISSING_INSERT_ONLY
     if saved == FACTORY_NO_INSERT_NOTE:
         return "Factory no insert"
     flag = _choice_or_unset(row.get("manual_insert_present"), _TRI_OPTIONS)
@@ -2760,13 +2769,19 @@ def _render_anatomy_form(
             poster_options = _LP_POSTER_OPTIONS if lp_pack else _TRI_OPTIONS
             owns_poster = lp_pack and insert_owns_poster(str(insert_choice))
             if owns_poster:
-                _set_widget_if_changed(poster_key, "No")
+                _set_widget_if_changed(poster_key, FACTORY_NO_POSTER)
             elif poster_key not in st.session_state:
                 stored_poster = _choice_or_unset(
                     row.get("manual_poster_present"),
                     _TRI_OPTIONS,
                 )
                 st.session_state[poster_key] = stored_poster
+            session_poster = str(st.session_state.get(poster_key) or _UNSET)
+            if lp_pack and factory_no_insert_implies_no_poster(
+                str(insert_choice),
+                session_poster,
+            ):
+                _set_widget_if_changed(poster_key, FACTORY_NO_POSTER)
             with column_for["poster"]:
                 poster_choice = st.selectbox(
                     str(profile.get("poster_label") or "Poster / pin-up"),
@@ -2774,13 +2789,18 @@ def _render_anatomy_form(
                     key=poster_key,
                     disabled=owns_poster,
                     help=(
-                        "No. Factory no insert, insert only, and pin-up as the insert "
+                        "Insert only, missing insert only, and pin-up as the insert "
                         "have no extra poster or pin-up."
                         if owns_poster
-                        else "Yes means insert and poster together. "
-                        "Pin-up is the poster only means that pin-up is the extra paper."
+                        else "Factory no insert also means factory no poster, unless "
+                        "you pick Poster only / pin-up is the poster / Missing poster only. "
+                        "Yes means insert and poster together. "
+                        "Missing the poster leaves insert alone."
                     ),
                 )
+            if lp_pack and poster_owns_insert(str(poster_choice)):
+                _set_widget_if_changed(insert_key, "Factory no insert")
+                insert_choice = "Factory no insert"
         rental_key = f"collection-anatomy-rental:{identity}"
         if rental_key not in st.session_state:
             st.session_state[rental_key] = _choice_or_unset(
@@ -3500,8 +3520,31 @@ def _run_purchase_sync_apply(account_id: str, user_id: str) -> None:
     st.rerun()
 
 
-def _run_headed_ebay_purchase_import(account_id: str) -> None:
-    """Headed eBay purchase history → pending confirm queue."""
+def _fill_headed_owned_facts(account_id: str, user_id: str, purchases) -> int:
+    """COALESCE empty delivery/cost on copies already owned; leave landing alone."""
+
+    if not purchases or not user_id:
+        return 0
+    matches = classify_purchases(engine, account_id, list(purchases))
+    filled = 0
+    for match in matches:
+        if match.status not in {"already", "backfill"}:
+            continue
+        wrote = fill_owned_purchase_facts(
+            engine,
+            account_id=account_id,
+            purchase=match.purchase,
+            marketplace=str(match.marketplace or match.purchase.source or ""),
+            listing_id=str(match.listing_id or match.purchase.external_id or ""),
+            user_id=user_id,
+        )
+        if wrote:
+            filled += 1
+    return filled
+
+
+def _run_headed_ebay_purchase_import(account_id: str, user_id: str = "") -> None:
+    """Headed eBay purchase history → pending queue + fill empty owned facts."""
 
     state = load_purchase_ingest_state(account_id)
     try:
@@ -3518,22 +3561,34 @@ def _run_headed_ebay_purchase_import(account_id: str) -> None:
         }
     )
     st.session_state["collection-ebay-orders-fetched"] = order_ids
+    filled = 0
     if result.parsed.purchases:
         _merge_headed_purchases_into_pending(
             result.parsed.purchases,
             account_id=account_id,
         )
-        st.success(
+        filled = _fill_headed_owned_facts(
+            account_id, user_id, result.parsed.purchases
+        )
+        msg = (
             f"Queued {len(result.parsed.purchases)} eBay purchases. "
             "Leave out any unrelated rows before adding."
         )
+        if filled:
+            msg = (
+                f"{msg} Filled empty delivery/cost on {filled} "
+                "already-owned copy(ies)."
+            )
+        st.success(msg)
     else:
         st.info(result.note or "No eBay purchases to queue.")
     st.rerun()
 
 
-def _run_headed_buyee_package_import(account_id: str, *, force: bool) -> None:
-    """Headed Buyee mybaggages → package PDFs → pending confirm queue."""
+def _run_headed_buyee_package_import(
+    account_id: str, *, force: bool, user_id: str = ""
+) -> None:
+    """Headed Buyee packages → pending queue + fill empty owned facts."""
 
     state = load_purchase_ingest_state(account_id)
     try:
@@ -3545,10 +3600,14 @@ def _run_headed_buyee_package_import(account_id: str, *, force: bool) -> None:
     st.session_state["collection-buyee-package-fetched"] = list(
         result.packages_fetched
     )
+    filled = 0
     if result.parsed.purchases:
         _merge_headed_purchases_into_pending(
             result.parsed.purchases,
             account_id=account_id,
+        )
+        filled = _fill_headed_owned_facts(
+            account_id, user_id, result.parsed.purchases
         )
     if result.packages_fetched:
         updated = set(state.ingested_package_ids)
@@ -3561,11 +3620,17 @@ def _run_headed_buyee_package_import(account_id: str, *, force: bool) -> None:
             + ", ".join(result.packages_failed)
         )
     if result.parsed.purchases:
-        st.success(
+        msg = (
             f"Queued {len(result.parsed.purchases)} Buyee purchases from "
             f"{len(result.packages_fetched)} package PDF(s). "
             "Leave out any unrelated rows before adding."
         )
+        if filled:
+            msg = (
+                f"{msg} Filled empty delivery/cost on {filled} "
+                "already-owned copy(ies)."
+            )
+        st.success(msg)
     else:
         st.info(result.note or "No new Buyee package purchases to queue.")
     st.rerun()
@@ -3612,19 +3677,21 @@ def _render_import(account_id: str, user_id: str) -> None:
             "does not work in this Chrome. Up to ~10 minutes.",
         )
     force_buyee = st.checkbox(
-        "Re-read already ingested Buyee packages",
+        "Re-read already ingested Buyee packages (fills empty delivery/cost)",
         key="collection-import-buyee-force",
-        value=False,
+        value=True,
     )
     if run_sync:
         with st.spinner("Syncing purchases onto the shelf…"):
             _run_purchase_sync_apply(account_id, user_id)
     if run_buyee:
         with st.spinner("Importing Buyee package invoices…"):
-            _run_headed_buyee_package_import(account_id, force=force_buyee)
+            _run_headed_buyee_package_import(
+                account_id, force=force_buyee, user_id=user_id
+            )
     if run_ebay:
         with st.spinner("Importing eBay purchase history…"):
-            _run_headed_ebay_purchase_import(account_id)
+            _run_headed_ebay_purchase_import(account_id, user_id=user_id)
 
     note = st.session_state.get("collection-buyee-package-ingest-note")
     if note:

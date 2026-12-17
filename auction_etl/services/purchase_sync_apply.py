@@ -13,8 +13,8 @@ from auction_etl.services.collection_shelf import (
     ImportMatch,
     bill_copy_identity,
     classify_purchases,
+    fill_owned_purchase_facts,
     mark_listing_purchased,
-    save_billing_note,
     save_owned_copy,
     save_package_bill,
 )
@@ -114,8 +114,9 @@ def _apply_one_auto(
     paid_currency = str(purchase.paid_currency or "USD")
     paid_on = purchase.paid_on
 
-    if status == "backfill":
-        save_billing_note(
+    if status in {"backfill", "already"}:
+        # Already on the shelf: fill empty shipping/tax notes and delivered_on.
+        fill_owned_purchase_facts(
             engine,
             account_id=account_id,
             purchase=purchase,

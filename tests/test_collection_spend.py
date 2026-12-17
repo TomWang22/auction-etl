@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
+from auction_etl.services.collection_api import _attach_purchase_mark_costs
 from auction_etl.services.collection_spend import (
     copy_cost_breakdown,
     enrich_spend_rows,
@@ -14,6 +17,7 @@ from auction_etl.services.collection_shelf import (
     _row_catalog,
     unmatched_identity_rows,
 )
+from auction_etl.services.fx import FxQuote, clear_rate_cache, rate_on
 
 SPEND_VIEW = Path("app/collection_spend_view.py")
 COLLECTION_PAGE = Path("app/pages/17_My_Collection.py")
@@ -42,6 +46,35 @@ def test_ebay_breakdown_keeps_sales_tax_not_buyee_intl() -> None:
     assert parts["tax_customs"] == Decimal("0")
     assert parts["fees"] == Decimal("0")
     assert parts["total"] == Decimal("174.58")
+
+
+def test_all_in_landed_order_total_does_not_invent_ship_or_tax() -> None:
+    """When the bill is one all-in figure, paid_amount IS landed — no fake split."""
+
+    row = {
+        "marketplace": "discogs",
+        "paid_amount": Decimal("125.57"),
+        "paid_currency": "AUD",
+        "billing_note": (
+            "Order total 125.57 AUD\nAll-in landed (no ship/tax split)."
+        ),
+    }
+    parts = copy_cost_breakdown(row)
+    assert parts["item"] == Decimal("125.57")
+    assert parts["shipping"] == Decimal("0")
+    assert parts["tax"] == Decimal("0")
+    assert parts["fees"] == Decimal("0")
+    assert parts["total"] == Decimal("125.57")
+
+    flat = {
+        "marketplace": "log",
+        "paid_amount": Decimal("110.00"),
+        "paid_currency": "USD",
+        "billing_note": (
+            "Order total 110.00 USD\nAll-in landed (no ship/tax split)."
+        ),
+    }
+    assert copy_cost_breakdown(flat)["total"] == Decimal("110.00")
 
 
 def test_buyee_breakdown_splits_shipping_and_proxy_fees() -> None:
@@ -109,6 +142,69 @@ def test_rollup_parts_sum_to_landed() -> None:
         for key in ("item_usd", "shipping_usd", "tax_usd", "fees_usd")
     )
     assert abs(parts - Decimal(str(rollup["landed_usd"]))) < Decimal("0.02")
+
+
+def test_attach_purchase_mark_costs_batches_fx_lookups() -> None:
+    """Acquisition must enrich once so each (currency, day) hits Frankfurter once."""
+
+    clear_rate_cache()
+    calls: list[tuple[str, date]] = []
+
+    def fake_rate_on(base: str, on: date, quote: str = "USD", **_kwargs):
+        calls.append((base, on))
+        return FxQuote(
+            base=base,
+            quote=quote,
+            rate=Decimal("0.01"),
+            rate_date=on,
+            source="test",
+        )
+
+    rows = [
+        {
+            "marketplace": "buyee",
+            "listing_id": f"j{i}",
+            "manual_purchase_price": Decimal("1000"),
+            "manual_purchase_currency": "JPY",
+            "manual_purchase_date": date(2025, 8, 13),
+            "manual_purchase_notes": "",
+        }
+        for i in range(5)
+    ]
+    with patch("auction_etl.services.collection_spend.rate_on", side_effect=fake_rate_on):
+        out = _attach_purchase_mark_costs(rows)
+    assert len(out) == 5
+    assert all(row.get("landed_usd") is not None for row in out)
+    assert calls == [("JPY", date(2025, 8, 13))]
+
+
+def test_fx_rate_on_reuses_process_cache() -> None:
+    clear_rate_cache()
+    hits = {"n": 0}
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, *_args):
+            return (
+                b'{"amount":1.0,"base":"JPY","date":"2025-08-13",'
+                b'"rates":{"USD":0.0067}}'
+            )
+
+    def fake_urlopen(*args, **kwargs):
+        hits["n"] += 1
+        return _Resp()
+
+    with patch("auction_etl.services.fx.urlopen", side_effect=fake_urlopen):
+        first = rate_on("JPY", date(2025, 8, 13), "USD")
+        second = rate_on("JPY", date(2025, 8, 13), "USD")
+    assert first.rate == second.rate == Decimal("0.0067")
+    assert hits["n"] == 1
+    clear_rate_cache()
 
 
 def test_row_catalog_reads_title_when_field_blank() -> None:

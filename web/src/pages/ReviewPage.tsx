@@ -10,6 +10,16 @@ import Tabs from '../components/Tabs'
 import { ApiError, fetchJson, qs } from '../lib/api'
 import type { Row } from '../lib/api'
 import { reviewColumnDefs } from '../lib/reviewColumns'
+import {
+  buildSaveNotice,
+  listingKey,
+  listingKeyFromRow,
+  nextOpenListing,
+  openKeysAfterSave,
+  parseListingKey,
+  type AdvanceDirection,
+  type SaveNoticeOpts,
+} from '../lib/reviewNav'
 import { extractRows } from '../lib/rows'
 
 const TABS = [
@@ -116,6 +126,7 @@ export default function ReviewPage() {
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [exportNote, setExportNote] = useState<string | null>(null)
+  const [toast, setToast] = useState<{ id: number; text: string; leaving: boolean } | null>(null)
 
   const filterParams = useMemo(
     () => ({
@@ -222,6 +233,20 @@ export default function ReviewPage() {
 
   const { rows, total } = extractRows(payload)
 
+  useEffect(() => {
+    if (!toast || toast.leaving) return
+    const fadeTimer = window.setTimeout(() => {
+      setToast((current) => (current && current.id === toast.id ? { ...current, leaving: true } : current))
+    }, 3200)
+    const clearTimer = window.setTimeout(() => {
+      setToast((current) => (current && current.id === toast.id ? null : current))
+    }, 3900)
+    return () => {
+      window.clearTimeout(fadeTimer)
+      window.clearTimeout(clearTimer)
+    }
+  }, [toast])
+
   async function exportCsv() {
     setExporting(true)
     setExportNote(null)
@@ -304,6 +329,64 @@ export default function ReviewPage() {
       setSelected({ marketplace: String(marketplaceValue), listingId: String(listingId) })
     }
   }
+
+  function advanceAfterSave(
+    fromMarketplace: string,
+    fromListingId: string,
+  ): AdvanceDirection {
+    const from = listingKey(fromMarketplace, fromListingId)
+    const ordered = rows.map(listingKeyFromRow)
+    const currentKey = ordered.includes(from)
+      ? from
+      : listingKeyFromRow(
+          rows.find(
+            (row) =>
+              String(row.listing_id) === String(fromListingId) &&
+              String(row.marketplace || '')
+                .trim()
+                .toLowerCase() === String(fromMarketplace || '').trim().toLowerCase(),
+          ) || {},
+        )
+    if (!currentKey || currentKey === ':' || !ordered.includes(currentKey)) return null
+
+    const remaining = openKeysAfterSave(rows, currentKey)
+    const neighbor = nextOpenListing(ordered, currentKey, remaining)
+    if (!neighbor) return null
+
+    const fromIndex = ordered.indexOf(currentKey)
+    const neighborIndex = ordered.indexOf(neighbor)
+    const moved: AdvanceDirection =
+      neighborIndex > fromIndex ? 'below' : neighborIndex < fromIndex ? 'above' : null
+
+    const inPage = rows.find((row) => listingKeyFromRow(row) === neighbor)
+    if (inPage) {
+      setSelected({
+        marketplace: String(inPage.marketplace),
+        listingId: String(inPage.listing_id),
+      })
+      return moved
+    }
+    const parsed = parseListingKey(neighbor)
+    if (parsed) setSelected(parsed)
+    return moved
+  }
+
+  function handleSaved(opts?: SaveNoticeOpts) {
+    let moved: AdvanceDirection = null
+    if (opts?.advance) {
+      const marketplace = opts.marketplace || selected?.marketplace
+      const listingId = opts.listingId || selected?.listingId
+      if (marketplace && listingId) {
+        moved = advanceAfterSave(marketplace, listingId)
+      }
+    }
+    setToast({ id: Date.now(), text: buildSaveNotice(opts || {}, moved), leaving: false })
+    setReloadKey((k) => k + 1)
+  }
+
+  const selectedRowId = selected
+    ? listingKey(selected.marketplace, selected.listingId)
+    : null
 
   function applyIdentityPile(pile: (typeof IDENTITY_PILES)[number]['id']) {
     setIdentityPile(pile)
@@ -836,6 +919,15 @@ export default function ReviewPage() {
 
           {error && <p className="error">{error}</p>}
           {exportNote && <p className="muted small">{exportNote}</p>}
+          {toast && (
+            <div
+              className={`review-toast${toast.leaving ? ' is-leaving' : ''}`}
+              role="status"
+              aria-live="polite"
+            >
+              {toast.text}
+            </div>
+          )}
 
           {tab === 'data_status' && (
             <p className="muted small">
@@ -873,6 +965,8 @@ export default function ReviewPage() {
                   columns={reviewColumnDefs(rows)}
                   height={selected ? 320 : 'calc(100vh - 280px)'}
                   onRowClick={openRow}
+                  getRowId={listingKeyFromRow}
+                  selectedRowId={selectedRowId}
                 />
               ) : null}
             </div>
@@ -880,7 +974,7 @@ export default function ReviewPage() {
               <ReviewEditor
                 marketplace={selected.marketplace}
                 listingId={selected.listingId}
-                onSaved={() => setReloadKey((k) => k + 1)}
+                onSaved={handleSaved}
                 onClose={() => setSelected(null)}
               />
             )}

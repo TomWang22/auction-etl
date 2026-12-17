@@ -43,6 +43,7 @@ from auction_etl.services.collection_import import (
     listing_title_is_ocr_junk,
     listing_catalog_is_structured,
     line_price_replaces_shelf,
+    merge_billing_note_blanks,
     ocr_promo_item_price,
 )
 from auction_etl.services.discogs_client import (
@@ -215,6 +216,137 @@ def classify_purchases(
     return matches
 
 
+def _ensure_purchase_listing_on_account(
+    connection: Any,
+    *,
+    account_id: str,
+    marketplace: str,
+    listing_id: str,
+    title: str = "",
+) -> None:
+    """Attach a bill's listing to the account so Apply pending can land it.
+
+    eBay purchases often only have a Gripsweat scrape twin in warehouse /
+    account.auction_listing. Purchased marks need marketplace=ebay, so we
+    materialize the ebay auction row (from the twin when needed) and grant
+    visibility with source_kind=purchase-ingest.
+    """
+
+    market = str(marketplace or "").strip()
+    listing = str(listing_id or "").strip()
+    if not market or not listing:
+        raise PermissionError("That listing is not in this account yet.")
+
+    exists = connection.execute(
+        text(
+            """
+            SELECT 1
+            FROM warehouse.auction
+            WHERE lower(btrim(marketplace::text)) = lower(btrim(:marketplace))
+              AND listing_id::text = CAST(:listing_id AS text)
+            """
+        ),
+        {"marketplace": market, "listing_id": listing},
+    ).scalar_one_or_none()
+    if exists is None and market.casefold() == "ebay":
+        twin = connection.execute(
+            text(
+                """
+                SELECT title, seller, catalog_number, currency, auction_url,
+                       artist, media_type, image_url
+                FROM warehouse.auction
+                WHERE lower(btrim(marketplace::text)) = 'gripsweat'
+                  AND listing_id::text = CAST(:listing_id AS text)
+                LIMIT 1
+                """
+            ),
+            {"listing_id": listing},
+        ).mappings().first()
+        if twin is not None:
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO warehouse.auction (
+                        marketplace, listing_id, auction_url, seller, title,
+                        artist, catalog_number, media_type, image_url,
+                        identity_status, identity_source, currency
+                    )
+                    VALUES (
+                        'ebay', :listing_id, :auction_url, :seller, :title,
+                        :artist, :catalog_number, :media_type, :image_url,
+                        'unmatched', 'listing', :currency
+                    )
+                    ON CONFLICT ON CONSTRAINT uq_auction_marketplace_listing
+                    DO NOTHING
+                    """
+                ),
+                {
+                    "listing_id": listing,
+                    "auction_url": twin.get("auction_url")
+                    or f"https://www.ebay.com/itm/{listing}",
+                    "seller": twin.get("seller"),
+                    "title": str(title or twin.get("title") or listing).strip()
+                    or listing,
+                    "artist": twin.get("artist"),
+                    "catalog_number": twin.get("catalog_number"),
+                    "media_type": twin.get("media_type"),
+                    "image_url": twin.get("image_url"),
+                    "currency": twin.get("currency") or "USD",
+                },
+            )
+            exists = True
+    if exists is None:
+        # Bill-only row: still land a stub auction so collector has a parent.
+        connection.execute(
+            text(
+                """
+                INSERT INTO warehouse.auction (
+                    marketplace, listing_id, auction_url, seller, title,
+                    identity_status, identity_source, currency
+                )
+                VALUES (
+                    :marketplace, :listing_id, :auction_url, NULL, :title,
+                    'unmatched', 'listing', :currency
+                )
+                ON CONFLICT ON CONSTRAINT uq_auction_marketplace_listing
+                DO NOTHING
+                """
+            ),
+            {
+                "marketplace": market,
+                "listing_id": listing,
+                "auction_url": (
+                    f"https://www.ebay.com/itm/{listing}"
+                    if market.casefold() == "ebay"
+                    else stub_auction_url(market, listing)
+                ),
+                "title": str(title or listing).strip() or listing,
+                "currency": "USD" if market.casefold() == "ebay" else None,
+            },
+        )
+
+    connection.execute(
+        text(
+            """
+            INSERT INTO account.auction_listing (
+                account_id, marketplace, listing_id, source_kind
+            )
+            VALUES (
+                CAST(:account_id AS uuid), :marketplace, :listing_id,
+                'purchase-ingest'
+            )
+            ON CONFLICT (account_id, marketplace, listing_id)
+            DO NOTHING
+            """
+        ),
+        {
+            "account_id": account_id,
+            "marketplace": market,
+            "listing_id": listing,
+        },
+    )
+
+
 def mark_listing_purchased(
     engine: Engine,
     *,
@@ -236,26 +368,13 @@ def mark_listing_purchased(
         account_id=UUID(str(account_id)),
         user_id=UUID(str(user_id)),
     ) as connection:
-        visible = connection.execute(
-            text(
-                """
-                SELECT 1
-                FROM account.auction_listing
-                WHERE account_id = CAST(:account_id AS uuid)
-                  AND lower(btrim(marketplace)) = lower(btrim(:marketplace))
-                  AND listing_id = :listing_id
-                """
-            ),
-            {
-                "account_id": account_id,
-                "marketplace": marketplace,
-                "listing_id": listing_id,
-            },
-        ).scalar_one_or_none()
-        if visible is None:
-            raise PermissionError(
-                "That listing is not in this account yet."
-            )
+        _ensure_purchase_listing_on_account(
+            connection,
+            account_id=account_id,
+            marketplace=marketplace,
+            listing_id=listing_id,
+            title=title,
+        )
         connection.execute(
             text(
                 """
@@ -1691,7 +1810,11 @@ def save_copy_anatomy(
     listing_id: str,
     values: dict[str, Any],
 ) -> int:
-    """Write Collector Review fields on a purchased copy. Item price stays."""
+    """Write Collector Review fields on a purchased copy.
+
+    Also accepts purchase facts (price / currency / dates / bill note) so
+    logged inventory rows can fill missing Paid the same way Streamlit did.
+    """
 
     marketplace = str(marketplace or "").strip()
     listing_id = str(listing_id or "").strip()
@@ -1711,8 +1834,14 @@ def save_copy_anatomy(
         "manual_poster_present",
         "manual_sealed",
         "manual_rental",
+        "manual_sticker",
         "manual_completeness_notes",
         "manual_collector_notes",
+        "manual_purchase_price",
+        "manual_purchase_currency",
+        "manual_purchase_date",
+        "manual_delivered_on",
+        "manual_purchase_notes",
     }
     payload = {
         key: value
@@ -1754,7 +1883,302 @@ def save_copy_anatomy(
             ),
             parameters,
         )
-        return max(result.rowcount or 0, 0)
+        updated = max(result.rowcount or 0, 0)
+        # Shelf grid reads owned_copy.paid_* for logged copies — keep in sync
+        # with collector purchase facts (Streamlit save_shelf_facts parity).
+        owned_map = {
+            "manual_purchase_price": "paid_amount",
+            "manual_purchase_currency": "paid_currency",
+            "manual_purchase_date": "paid_on",
+            "manual_delivered_on": "delivered_on",
+            "manual_purchase_notes": "billing_note",
+        }
+        owned_sets = [
+            f"{owned_col} = :{src_key}"
+            for src_key, owned_col in owned_map.items()
+            if src_key in payload
+        ]
+        if owned_sets:
+            owned_sets.append("updated_at = now()")
+            owned = connection.execute(
+                text(
+                    f"""
+                    UPDATE warehouse.owned_copy
+                    SET {", ".join(owned_sets)}
+                    WHERE account_id = CAST(:account_id AS uuid)
+                      AND lower(btrim(source)) =
+                          lower(btrim(:marketplace))
+                      AND external_id::text = CAST(:listing_id AS text)
+                    """
+                ),
+                parameters,
+            )
+            updated += max(owned.rowcount or 0, 0)
+        return updated
+
+
+_PLACEHOLDER_SELLERS = frozenset({"", "log", "discogs", "typed", "collection inventory"})
+
+
+def fill_purchase_blanks_only(
+    engine: Engine,
+    *,
+    account_id: str,
+    purchase: ParsedPurchase,
+    marketplace: str = "",
+    listing_id: str = "",
+    user_id: str = "",
+) -> int:
+    """Fill empty purchase facts only — never overwrite a set field.
+
+    Used by Apply pending so bill re-reads cannot clobber shelf prices/dates.
+    """
+
+    market = str(marketplace or purchase.source or "").strip()
+    listing = str(listing_id or purchase.external_id or "").strip()
+    if not market or not listing or listing.lower() in {"nan", "none"}:
+        return 0
+    bill_note = str(purchase.billing_note or "").strip()
+    seller = str(purchase.seller or "").strip()
+    if seller.casefold() in _PLACEHOLDER_SELLERS:
+        seller = ""
+    params = {
+        "account_id": account_id,
+        "marketplace": market,
+        "listing_id": listing,
+        "paid_on": purchase.paid_on,
+        "delivered_on": purchase.delivered_on,
+        "paid_amount": purchase.paid_amount,
+        "paid_currency": (
+            str(purchase.paid_currency or "").strip().upper() or None
+        ),
+        "seller": seller or None,
+        "billing_note": bill_note or None,
+    }
+    updated = 0
+
+    def _run(connection: Any) -> None:
+        nonlocal updated
+        # Merge notes in Python so we never replace existing cost lines.
+        row = connection.execute(
+            text(
+                """
+                SELECT manual_purchase_notes
+                FROM warehouse.auction_collector
+                WHERE account_id = CAST(:account_id AS uuid)
+                  AND lower(btrim(marketplace::text)) =
+                      lower(btrim(:marketplace))
+                  AND listing_id::text = CAST(:listing_id AS text)
+                  AND manual_purchased IS TRUE
+                """
+            ),
+            params,
+        ).mappings().first()
+        merged_note = None
+        if bill_note:
+            existing_note = str((row or {}).get("manual_purchase_notes") or "")
+            merged = merge_billing_note_blanks(existing_note, bill_note)
+            if merged != existing_note.strip():
+                merged_note = merged
+        result = connection.execute(
+            text(
+                """
+                UPDATE warehouse.auction_collector
+                SET manual_purchase_date = COALESCE(
+                        manual_purchase_date,
+                        CAST(:paid_on AS date)
+                    ),
+                    manual_delivered_on = COALESCE(
+                        manual_delivered_on,
+                        CAST(:delivered_on AS date)
+                    ),
+                    manual_purchase_price = COALESCE(
+                        manual_purchase_price,
+                        CAST(:paid_amount AS numeric)
+                    ),
+                    manual_purchase_currency = COALESCE(
+                        NULLIF(BTRIM(manual_purchase_currency), ''),
+                        :paid_currency
+                    ),
+                    manual_purchase_notes = COALESCE(
+                        :merged_note,
+                        manual_purchase_notes
+                    ),
+                    purchase_updated_at = now(),
+                    updated_at = now()
+                WHERE account_id = CAST(:account_id AS uuid)
+                  AND lower(btrim(marketplace::text)) =
+                      lower(btrim(:marketplace))
+                  AND listing_id::text = CAST(:listing_id AS text)
+                  AND manual_purchased IS TRUE
+                """
+            ),
+            {**params, "merged_note": merged_note},
+        )
+        updated += max(result.rowcount or 0, 0)
+        owned = connection.execute(
+            text(
+                """
+                UPDATE warehouse.owned_copy
+                SET paid_on = COALESCE(paid_on, CAST(:paid_on AS date)),
+                    delivered_on = COALESCE(
+                        delivered_on,
+                        CAST(:delivered_on AS date)
+                    ),
+                    paid_amount = COALESCE(
+                        paid_amount,
+                        CAST(:paid_amount AS numeric)
+                    ),
+                    paid_currency = COALESCE(
+                        NULLIF(BTRIM(paid_currency), ''),
+                        :paid_currency
+                    ),
+                    seller = CASE
+                        WHEN :seller IS NULL THEN seller
+                        WHEN seller IS NULL
+                          OR lower(btrim(seller)) = ANY(
+                               ARRAY['log','discogs','typed','']
+                             )
+                        THEN :seller
+                        ELSE seller
+                    END,
+                    billing_note = COALESCE(:merged_note, billing_note),
+                    updated_at = now()
+                WHERE account_id = CAST(:account_id AS uuid)
+                  AND lower(btrim(source)) = lower(btrim(:marketplace))
+                  AND external_id::text = CAST(:listing_id AS text)
+                """
+            ),
+            {**params, "merged_note": merged_note},
+        )
+        updated += max(owned.rowcount or 0, 0)
+        if seller:
+            connection.execute(
+                text(
+                    """
+                    UPDATE warehouse.auction
+                    SET seller = :seller
+                    WHERE lower(btrim(marketplace::text)) =
+                          lower(btrim(:marketplace))
+                      AND listing_id::text = CAST(:listing_id AS text)
+                      AND (
+                        seller IS NULL
+                        OR lower(btrim(seller)) IN ('log', 'discogs', 'typed', '')
+                      )
+                    """
+                ),
+                params,
+            )
+
+    if user_id:
+        with account_transaction(
+            engine,
+            account_id=UUID(str(account_id)),
+            user_id=UUID(str(user_id)),
+        ) as connection:
+            _run(connection)
+    else:
+        with engine.begin() as connection:
+            _run(connection)
+    return updated
+
+
+def fill_owned_purchase_facts(
+    engine: Engine,
+    *,
+    account_id: str,
+    purchase: ParsedPurchase,
+    marketplace: str = "",
+    listing_id: str = "",
+    user_id: str = "",
+) -> int:
+    """Fill empty paid / delivered / bill facts on a copy already owned.
+
+    Sync eBay / Buyee re-reads the order page for rows already in the DB.
+    Charges go through ``save_billing_note``; date-only pages still COALESCE
+    empty ``paid_on`` / ``delivered_on`` without wiping an existing note.
+    """
+
+    note = str(purchase.billing_note or "").strip()
+    if note:
+        return save_billing_note(
+            engine,
+            account_id=account_id,
+            purchase=purchase,
+            marketplace=marketplace,
+            listing_id=listing_id,
+            user_id=user_id,
+        )
+    if purchase.paid_on is None and purchase.delivered_on is None:
+        return 0
+    market = str(marketplace or purchase.source or "").strip()
+    listing = str(listing_id or purchase.external_id or "").strip()
+    if not market or not listing or listing.lower() in {"nan", "none"}:
+        return 0
+    updated = 0
+    params = {
+        "account_id": account_id,
+        "marketplace": market,
+        "listing_id": listing,
+        "paid_on": purchase.paid_on,
+        "delivered_on": purchase.delivered_on,
+    }
+
+    def _run(connection: Any) -> None:
+        nonlocal updated
+        result = connection.execute(
+            text(
+                """
+                UPDATE warehouse.auction_collector
+                SET manual_purchase_date = COALESCE(
+                        CAST(:paid_on AS date),
+                        manual_purchase_date
+                    ),
+                    manual_delivered_on = COALESCE(
+                        CAST(:delivered_on AS date),
+                        manual_delivered_on
+                    ),
+                    purchase_updated_at = now()
+                WHERE account_id = CAST(:account_id AS uuid)
+                  AND lower(btrim(marketplace::text)) =
+                      lower(btrim(:marketplace))
+                  AND listing_id::text = CAST(:listing_id AS text)
+                  AND manual_purchased IS TRUE
+                """
+            ),
+            params,
+        )
+        updated += max(result.rowcount or 0, 0)
+        owned = connection.execute(
+            text(
+                """
+                UPDATE warehouse.owned_copy
+                SET paid_on = COALESCE(CAST(:paid_on AS date), paid_on),
+                    delivered_on = COALESCE(
+                        CAST(:delivered_on AS date),
+                        delivered_on
+                    ),
+                    updated_at = now()
+                WHERE account_id = CAST(:account_id AS uuid)
+                  AND lower(btrim(source)) = lower(btrim(:marketplace))
+                  AND external_id::text = CAST(:listing_id AS text)
+                """
+            ),
+            params,
+        )
+        updated += max(owned.rowcount or 0, 0)
+
+    if user_id:
+        with account_transaction(
+            engine,
+            account_id=UUID(str(account_id)),
+            user_id=UUID(str(user_id)),
+        ) as connection:
+            _run(connection)
+    else:
+        with engine.begin() as connection:
+            _run(connection)
+    return updated
 
 
 def save_billing_note(
@@ -3417,15 +3841,48 @@ def _visible_listing(
     purchase: ParsedPurchase,
     listings: dict[tuple[str, str], dict[str, Any]],
 ) -> dict[str, Any] | None:
+    """Prefer real purchase shops; never land an eBay buy onto Gripsweat."""
+
     keys = _identity_keys(purchase.source, purchase.external_id)
+    source = str(purchase.source or "").strip().lower()
+
+    def _usable(key: tuple[str, str]) -> bool:
+        market = str(key[0] or "").strip().lower()
+        # Gripsweat mirrors eBay sold comps — not a My collection shop.
+        if market == "gripsweat":
+            return False
+        if source == "ebay" and market not in {"ebay", "gripsweat"}:
+            return False
+        return True
+
     for key in keys:
+        if not _usable(key):
+            continue
         hit = listings.get(key)
         if hit is not None and hit.get("visible"):
             return hit
     for key in keys:
+        if not _usable(key):
+            continue
         hit = listings.get(key)
         if hit is not None:
             return hit
+    # eBay purchase with only a Gripsweat scrape twin: still land on ebay.
+    if source == "ebay":
+        listing_id = str(purchase.external_id or "").strip()
+        if listing_id and not listing_id.lower().startswith(("detail:", "package:", "log:")):
+            for prefer in ("ebay",):
+                hit = listings.get((prefer, listing_id))
+                if hit is not None:
+                    return {**hit, "marketplace": prefer, "listing_id": listing_id}
+            grip = listings.get(("gripsweat", listing_id))
+            if grip is not None:
+                return {
+                    **grip,
+                    "marketplace": "ebay",
+                    "listing_id": listing_id,
+                    "visible": True,
+                }
     return None
 
 
@@ -3985,3 +4442,369 @@ def _pressings_for(
                 )
             )
     return {key: tuple(value) for key, value in grouped.items()}
+
+
+# Distinctive title phrases that link inventory log stubs to shop orders.
+_INVENTORY_TITLE_PHRASES = (
+    "千言萬語",
+    "彩雲飛",
+    "永相愛",
+    "沒有愛怎麼活",
+    "第一次見到你",
+    "一個小心願",
+    "鬼馬俏醫生",
+    "你可知道我愛誰",
+    "風從那裡來",
+    "悲哀的夢",
+    "青山綠水我和你",
+    "心中喜歡就說愛",
+    "我就是愛你",
+    "當我已經知道愛",
+    "娜奴娃情歌",
+    "假如我是真的",
+    "少年愛姑娘",
+    "鄧麗君之歌",
+    "南遊紀念金唱片",
+    "一封情書",
+    "漫步人生路",
+    "淡淡幽情",
+    "小城故事",
+    "愛情更美麗",
+    "香港之戀",
+    "LOVE IN HONG KONG",
+    "福建名曲",
+    "Fujian Famous",
+    "今夜想起你",
+    "淚的小雨",
+    "一見你就笑",
+    "暢銷歌曲第七集",
+    "暢銷歌曲 第七集",
+    "GREATEST HITSVOL.7",
+    "GREATEST HITS VOL.7",
+    "15週年",
+    "2664475",
+    "Best 20",
+    "BEST 20",
+    "ベスト20",
+)
+
+# Inventory stubs the operator fills from Discogs separately — never shop-match.
+_DISCOGS_INVENTORY_LOG_IDS = frozenset(
+    {
+        "log:awk014::",
+        "log:ls2162::",
+    }
+)
+
+_CATALOG_TOKEN_RE = re.compile(
+    r"(?i)\b("
+    r"MRM[\s\-]?\d{3,4}|MR[\s\-]?\d{3,4}|"
+    r"LFLP[\s\-]?\d{2,4}|"
+    r"18TR[\s\-]?\d{3,4}|28TR[\s\-]?\d{3,4}|"
+    r"2427[\s\-]?\d{3}|2488[\s\-]?\d{3}|"
+    r"811[\s\-]?\d{3,4}[\s\-]?\d?|813[\s\-]?\d{3,4}[\s\-]?\d?|817[\s\-]?\d{3,4}[\s\-]?\d?|"
+    r"2664475"
+    r")\b"
+)
+
+
+# Cross-language / marketing-title aliases so eBay English titles hit CJK inventory.
+_INVENTORY_PHRASE_ALIASES: tuple[tuple[str, ...], ...] = (
+    ("福建名曲", "Fujian Famous", "fujianfamous"),
+    ("香港之戀", "LOVE IN HONG KONG", "loveinhongkong"),
+    ("淡淡幽情", "Dandan Youqing"),
+    ("一封情書", "A Love Letter"),
+    ("小城故事", "Small Town Story"),
+    ("ベスト20", "Best 20", "BEST 20", "best20"),
+)
+
+
+def inventory_title_keys(title: object) -> set[str]:
+    """Chinese / catalog phrases used to match inventory stubs to shop bills."""
+
+    text_value = str(title or "")
+    folded = text_value.casefold()
+    compact = re.sub(r"\s+", "", folded)
+    keys: set[str] = set()
+    for phrase in _INVENTORY_TITLE_PHRASES:
+        phrase_fold = phrase.casefold()
+        phrase_compact = re.sub(r"\s+", "", phrase_fold)
+        if phrase in text_value or phrase_fold in folded or phrase_compact in compact:
+            keys.add(phrase)
+            if phrase_compact:
+                keys.add(phrase_compact)
+    for group in _INVENTORY_PHRASE_ALIASES:
+        hit = False
+        for alias in group:
+            alias_fold = alias.casefold()
+            alias_compact = re.sub(r"\s+", "", alias_fold)
+            if alias in text_value or alias_fold in folded or alias_compact in compact:
+                hit = True
+                break
+        if hit:
+            for alias in group:
+                keys.add(alias)
+                keys.add(re.sub(r"\s+", "", alias.casefold()))
+    return keys
+
+
+def inventory_catalog_keys(*parts: object) -> set[str]:
+    """Folded catalog tokens from catno / title / log listing id."""
+
+    keys: set[str] = set()
+    for part in parts:
+        text_value = str(part or "")
+        if not text_value:
+            continue
+        # Dedicated cat fields fold cleanly; never fold a full listing title
+        # (that invents one giant alnum blob and false-matches).
+        looks_like_title = len(text_value) > 40 or " " in text_value.strip()
+        if not looks_like_title:
+            folded = fold_catalog(text_value)
+            if folded and len(folded) <= 24:
+                keys.add(folded)
+        for match in _CATALOG_TOKEN_RE.finditer(text_value):
+            token = fold_catalog(match.group(1))
+            if token:
+                keys.add(token)
+        # log:mrm1002:: / log:2488656::
+        if text_value.casefold().startswith("log:"):
+            body = text_value.split(":", 2)[1] if ":" in text_value else text_value
+            token = fold_catalog(body)
+            if token:
+                keys.add(token)
+    return keys
+
+
+def match_shop_owned_to_empty_log_stubs(
+    shop_rows: Sequence[dict[str, Any]],
+    log_rows: Sequence[dict[str, Any]],
+) -> list[tuple[dict[str, Any], dict[str, Any], int]]:
+    """Pair shop bills with empty log inventory stubs by title or catalog.
+
+    Each shop row and each log stub is used at most once. Catalog equality
+    scores above title-phrase overlap.
+    """
+
+    remaining = [dict(row) for row in log_rows]
+    matches: list[tuple[dict[str, Any], dict[str, Any], int]] = []
+    for shop in shop_rows:
+        shop_title_keys = inventory_title_keys(shop.get("title"))
+        shop_cats = inventory_catalog_keys(
+            shop.get("cat") or shop.get("catalog_number"),
+            shop.get("title"),
+            shop.get("external_id") or shop.get("id"),
+        )
+        if not shop_title_keys and not shop_cats:
+            continue
+        best: dict[str, Any] | None = None
+        best_score = 0
+        best_index = -1
+        best_tie = -1
+        for index, log_row in enumerate(remaining):
+            log_title_keys = inventory_title_keys(log_row.get("title")) | inventory_title_keys(
+                log_row.get("cat") or log_row.get("catalog_number")
+            )
+            log_cats = inventory_catalog_keys(
+                log_row.get("cat") or log_row.get("catalog_number"),
+                log_row.get("title"),
+                log_row.get("listing_id"),
+            )
+            title_score = len(shop_title_keys & log_title_keys)
+            cat_score = 10 * len(shop_cats & log_cats)
+            score = title_score + cat_score
+            listing = str(log_row.get("listing_id") or "").casefold()
+            # Prefer the with-insert twin when two inventory stubs share a catno.
+            tie = 1 if "withinsert" in listing or "with_insert" in listing else 0
+            if score > best_score or (score == best_score and tie > best_tie):
+                best_score = score
+                best = log_row
+                best_index = index
+                best_tie = tie
+        if best is None or best_score <= 0 or best_index < 0:
+            continue
+        remaining.pop(best_index)
+        matches.append((dict(shop), best, best_score))
+    return matches
+
+
+def backfill_empty_log_facts_from_shop_owned(
+    engine: Engine,
+    *,
+    account_id: str,
+    user_id: str,
+) -> dict[str, Any]:
+    """Fill empty log inventory purchase facts from matching eBay/Buyee bills.
+
+    Inventory was logged without paid/delivered; headed sync later stored the
+    same physical copies under ebay/buyee owned_copy (or an ebay collector
+    mark). Copy money facts onto the log stub (anatomy home). Delete a matched
+    owned_copy so shelf/spend do not double-count; collector marks stay and the
+    log note points at them.
+    """
+
+    with engine.connect() as connection:
+        shop_rows = list(
+            connection.execute(
+                text(
+                    """
+                    SELECT
+                        'owned'::text AS layer,
+                        lower(btrim(source)) AS source,
+                        external_id,
+                        title,
+                        catalog_number AS cat,
+                        paid_on,
+                        delivered_on,
+                        paid_amount,
+                        paid_currency,
+                        coalesce(billing_note, '') AS billing_note,
+                        coalesce(seller, '') AS seller
+                    FROM warehouse.owned_copy
+                    WHERE account_id = CAST(:account_id AS uuid)
+                      AND lower(btrim(source)) IN ('ebay', 'buyee')
+                      AND paid_on IS NOT NULL
+                      AND paid_amount IS NOT NULL
+
+                    UNION ALL
+
+                    SELECT
+                        'collector'::text AS layer,
+                        lower(btrim(owned.marketplace::text)) AS source,
+                        owned.listing_id::text AS external_id,
+                        coalesce(a.title, owned.listing_id::text) AS title,
+                        coalesce(
+                            owned.manual_catalog_number,
+                            a.catalog_number
+                        ) AS cat,
+                        owned.manual_purchase_date AS paid_on,
+                        owned.manual_delivered_on AS delivered_on,
+                        owned.manual_purchase_price AS paid_amount,
+                        owned.manual_purchase_currency AS paid_currency,
+                        coalesce(owned.manual_purchase_notes, '') AS billing_note,
+                        coalesce(a.seller, '') AS seller
+                    FROM warehouse.auction_collector owned
+                    LEFT JOIN warehouse.auction a
+                      ON a.marketplace::text = owned.marketplace::text
+                     AND a.listing_id::text = owned.listing_id::text
+                    WHERE owned.account_id = CAST(:account_id AS uuid)
+                      AND lower(btrim(owned.marketplace::text)) IN ('ebay', 'buyee')
+                      AND COALESCE(owned.manual_purchased, false) = true
+                      AND owned.manual_purchase_date IS NOT NULL
+                      AND owned.manual_purchase_price IS NOT NULL
+                    """
+                ),
+                {"account_id": account_id},
+            ).mappings()
+        )
+        log_rows = list(
+            connection.execute(
+                text(
+                    """
+                    SELECT owned.listing_id,
+                           COALESCE(
+                               owned.manual_catalog_number,
+                               sale.effective_catalog_number,
+                               a.catalog_number
+                           ) AS cat,
+                           COALESCE(sale.title, a.title, '') AS title
+                    FROM warehouse.auction_collector owned
+                    LEFT JOIN warehouse.auction_collector_effective sale
+                      ON sale.marketplace::text = owned.marketplace::text
+                     AND sale.listing_id::text = owned.listing_id::text
+                    LEFT JOIN warehouse.auction a
+                      ON a.marketplace::text = owned.marketplace::text
+                     AND a.listing_id::text = owned.listing_id::text
+                    WHERE owned.account_id = CAST(:account_id AS uuid)
+                      AND lower(btrim(owned.marketplace::text)) = 'log'
+                      AND COALESCE(owned.manual_purchased, false) = true
+                      AND owned.manual_purchase_date IS NULL
+                      AND owned.listing_id::text <> ALL(:discogs_skip)
+                    """
+                ),
+                {
+                    "account_id": account_id,
+                    "discogs_skip": list(_DISCOGS_INVENTORY_LOG_IDS),
+                },
+            ).mappings()
+        )
+
+    pairs = match_shop_owned_to_empty_log_stubs(
+        [dict(row) for row in shop_rows],
+        [dict(row) for row in log_rows],
+    )
+    filled = 0
+    removed = 0
+    details: list[dict[str, Any]] = []
+    for shop, log_row, score in pairs:
+        listing_id = str(log_row.get("listing_id") or "").strip()
+        if not listing_id:
+            continue
+        source = str(shop.get("source") or "").strip().lower()
+        external_id = str(shop.get("external_id") or "").strip()
+        layer = str(shop.get("layer") or "owned").strip().lower()
+        currency = str(shop.get("paid_currency") or "USD").strip() or "USD"
+        prior_note = str(shop.get("billing_note") or "").strip()
+        link = (
+            f"Filled from {source} {external_id}"
+            f" (seller {shop.get('seller') or 'unknown'}; match score {score}"
+            f"; via {layer})."
+        )
+        note = f"{link}\n{prior_note}".strip() if prior_note else link
+        wrote = save_copy_anatomy(
+            engine,
+            account_id=account_id,
+            user_id=user_id,
+            marketplace="log",
+            listing_id=listing_id,
+            values={
+                "manual_purchase_price": shop.get("paid_amount"),
+                "manual_purchase_currency": currency,
+                "manual_purchase_date": shop.get("paid_on"),
+                "manual_delivered_on": shop.get("delivered_on"),
+                "manual_purchase_notes": note[:4000],
+            },
+        )
+        if not wrote:
+            continue
+        filled += 1
+        if layer == "owned":
+            with account_transaction(
+                engine,
+                account_id=UUID(str(account_id)),
+                user_id=UUID(str(user_id)),
+            ) as connection:
+                deleted = connection.execute(
+                    text(
+                        """
+                        DELETE FROM warehouse.owned_copy
+                        WHERE account_id = CAST(:account_id AS uuid)
+                          AND lower(btrim(source)) = lower(btrim(:source))
+                          AND external_id = :external_id
+                        """
+                    ),
+                    {
+                        "account_id": account_id,
+                        "source": source,
+                        "external_id": external_id,
+                    },
+                )
+                removed += max(deleted.rowcount or 0, 0)
+        details.append(
+            {
+                "log_listing_id": listing_id,
+                "shop_source": source,
+                "shop_external_id": external_id,
+                "shop_layer": layer,
+                "paid_on": str(shop.get("paid_on") or ""),
+                "paid_amount": str(shop.get("paid_amount") or ""),
+                "score": score,
+            }
+        )
+    return {
+        "ok": True,
+        "matched": len(pairs),
+        "filled": filled,
+        "removed_owned_copies": removed,
+        "details": details,
+    }

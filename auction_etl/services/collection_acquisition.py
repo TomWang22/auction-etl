@@ -28,7 +28,15 @@ _DEFAULT_DELIVERY_LAG = {
     "gripsweat": 7,
 }
 _TYPE_ORDER = ("Auction", "Fixed", "OBO", "Unlabeled")
-_SHOP_ORDER = ("eBay", "Buyee", "Discogs", "Other")
+_SHOP_ORDER = (
+    "eBay",
+    "Buyee",
+    "Record City",
+    "Facebook",
+    "Discogs",
+    "Logged",
+    "Other",
+)
 _PACKAGE_ORDER = (
     "EP",
     "Single sleeve LP",
@@ -136,12 +144,20 @@ def shop_bucket(marketplace: object) -> str:
     """Gripsweat is the same eBay item. Everything else keeps its shop."""
 
     market = str(marketplace or "").strip().lower()
-    if market in {"ebay", "gripsweat"}:
+    if market == "ebay":
         return "eBay"
+    # Gripsweat is sold-comp scrape data — never a My collection shop bucket.
     if market == "buyee":
         return "Buyee"
-    if market in {"discogs", "log"}:
+    if market in {"recordcity", "record city", "record_city"}:
+        return "Record City"
+    if "facebook" in market or market in {"fb", "fbmp", "fb marketplace"}:
+        return "Facebook"
+    if market == "discogs":
         return "Discogs"
+    # Hand-typed / year-inventory rows that are not Jerry Facebook.
+    if market in {"log", "typed", "inventory"}:
+        return "Logged"
     return "Other"
 
 
@@ -168,15 +184,48 @@ def _period_key(paid_on: date, grain: str) -> str:
     return f"{paid_on.year}-{paid_on.month:02d}"
 
 
-def collection_artist_label(row: dict[str, Any]) -> str:
-    """One bar per artist, even when Discogs and bills spell the name differently."""
+def _row_is_multi_artist(row: dict[str, Any]) -> bool:
+    """VA / multi-artist comps from the Jerry Facebook inventory block."""
 
+    blob = " ".join(
+        str(row.get(key) or "")
+        for key in (
+            "artist_name",
+            "artist_section",
+            "marketplace",
+            "source",
+            "billing_note",
+            "manual_completeness_notes",
+            "completeness_notes",
+            "title",
+            "album_title",
+        )
+    ).casefold()
+    return "multi-artist" in blob or "multiartist" in blob
+
+
+def collection_artist_label(row: dict[str, Any]) -> str:
+    """One bar per artist, even when Discogs and bills spell the name differently.
+
+    Prefer a known tracked credit in the listing title over a Discogs primary
+    that is only a composer/arranger (e.g. 高田弘 on a Momoe Yamaguchi LP).
+    """
+
+    if _row_is_multi_artist(row):
+        return "Multi-artist"
+    for field in ("artist_section", "artist_name"):
+        raw = str(row.get(field) or "").strip()
+        if raw.casefold() == "multi-artist":
+            return "Multi-artist"
+        known = canonical_artist_display(row.get(field), known_only=True)
+        if known and known.casefold() != "unknown":
+            return known
+    for field in ("listing_title", "album_title", "title"):
+        known = canonical_artist_display(row.get(field), known_only=True)
+        if known and known.casefold() != "unknown":
+            return known
     for field in ("artist_section", "artist_name"):
         label = canonical_artist_display(row.get(field))
-        if label and label.casefold() != "unknown":
-            return label
-    for field in ("album_title", "listing_title"):
-        label = canonical_artist_display(row.get(field), known_only=True)
         if label and label.casefold() != "unknown":
             return label
     return "Unknown"

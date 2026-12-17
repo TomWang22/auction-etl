@@ -1697,6 +1697,25 @@ def test_disc_count_comes_from_release_qty_or_the_format_name() -> None:
     assert cassette_box == "CASSETTE_BOX_SET"
 
 
+def test_map_formats_keeps_7inch_and_bare_vinyl_out_of_lp() -> None:
+    from auction_etl.services.discogs_identity import _map_formats
+
+    seven, *_ = _map_formats(
+        [{"name": "Vinyl", "descriptions": ['7"', "Single"]}]
+    )
+    assert seven == "EP_7_INCH"
+    single, *_ = _map_formats(
+        [{"name": "Vinyl", "descriptions": ["Single", "45 RPM"]}]
+    )
+    assert single == "EP_7_INCH"
+    bare, *_ = _map_formats([{"name": "Vinyl", "descriptions": []}])
+    assert bare == "VINYL"
+    album, *_ = _map_formats(
+        [{"name": "Vinyl", "descriptions": ["LP", "Album"]}]
+    )
+    assert album == "LP"
+
+
 def test_two_label_entities_require_explicit_choice() -> None:
     payload = json.loads(
         RELEASE_FIXTURE.read_text(encoding="utf-8")
@@ -2881,6 +2900,13 @@ def test_ferry_boat_single_uses_discogs_spelling() -> None:
         )
         is None
     )
+
+
+def test_listing_search_artist_skips_multi_artist_comp_title() -> None:
+    """Shelf Multi-artist must not invent 寶麗星 from the compilation title."""
+    assert listing_search_artist("Multi-artist", "寶麗星5號") is None
+    assert listing_search_artist("Various", "Polystar 5") == "Various"
+    assert listing_search_artist("various artists", "寶麗星5號") is None
 
 
 def test_listing_search_artist_maps_cjk_and_ebay_english() -> None:

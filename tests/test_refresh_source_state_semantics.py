@@ -100,7 +100,7 @@ def test_saved_buyee_session_opens_a_sign_in_window() -> None:
     block = source[start:start + 2200]
     assert '"--skip-http-preflight"' in block
     assert '"--headless"' not in block
-    assert '"8"' in block
+    assert '"10"' in block
     assert "Buyee sign-in was saved" in block
 
 

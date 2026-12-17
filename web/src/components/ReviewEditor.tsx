@@ -5,24 +5,44 @@ import {
   LP_INSERT_OPTIONS,
   LP_OBI_OPTIONS,
   LP_POSTER_OPTIONS,
+  MEDIA_TYPE_LABELS,
+  MEDIA_TYPE_OPTIONS,
   REGION_OPTIONS,
   TRI_STATE_OPTIONS,
   autoConditionGrade,
   conditionGradeOptions,
   conditionProfile,
   editionPayload,
+  factoryNoInsertImpliesNoPoster,
   gradesWhenSealed,
   insertChoiceFromRow,
+  discCountFromDiscogsFormat,
   insertOwnsPoster,
-  mediaFromDiscogs,
+  mediaLabelWithDiscCount,
+  mergePackFactsIntoNotes,
+  notesWithoutPackFacts,
   obiChoiceFromRow,
   obiForRegion,
+  packageFromDiscogsFormat,
   posterChoiceFromRow,
-  regionFromDiscogsCountry,
+  posterOwnsInsert,
+  resolveReviewMediaType,
+  resolveReviewRegion,
   sealedAllowedForGrades,
   sealedChoiceForGrades,
   triChoiceFromRow,
 } from '../lib/completeness'
+import {
+  amountInDisplayCurrency,
+  formatMoney,
+  nativeAmount,
+  readDisplayCurrency,
+  rowCurrency,
+  writeDisplayCurrency,
+  type DisplayCurrency,
+} from '../lib/displayCurrency'
+import { isMatchedIdentity, mediaTypeLabel, saveSubject } from '../lib/reviewNav'
+import type { SaveNoticeOpts } from '../lib/reviewNav'
 import { formatCell } from '../lib/rows'
 
 function SelectField({
@@ -32,6 +52,7 @@ function SelectField({
   onChange,
   disabled,
   help,
+  formatLabel,
 }: {
   label: string
   value: string
@@ -39,6 +60,7 @@ function SelectField({
   onChange: (next: string) => void
   disabled?: boolean
   help?: string
+  formatLabel?: (option: string) => string
 }) {
   return (
     <label className="field" title={help}>
@@ -46,7 +68,7 @@ function SelectField({
       <select value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)}>
         {options.map((option) => (
           <option key={option} value={option}>
-            {option}
+            {formatLabel ? formatLabel(option) : option}
           </option>
         ))}
       </select>
@@ -59,14 +81,16 @@ function TextField({
   value,
   onChange,
   type = 'text',
+  help,
 }: {
   label: string
   value: string
   onChange: (next: string) => void
   type?: string
+  help?: string
 }) {
   return (
-    <label className="field">
+    <label className="field" title={help}>
       <span>{label}</span>
       <input type={type} value={value} onChange={(e) => onChange(e.target.value)} />
     </label>
@@ -91,7 +115,7 @@ export default function ReviewEditor({
 }: {
   marketplace: string
   listingId: string
-  onSaved: () => void
+  onSaved: (opts?: SaveNoticeOpts) => void
   onClose: () => void
 }) {
   const url = `/api/review/listings/${encodeURIComponent(marketplace)}/${encodeURIComponent(listingId)}`
@@ -112,11 +136,16 @@ export default function ReviewEditor({
   const [rental, setRental] = useState('Automatic / unset')
   const [sticker, setSticker] = useState('Automatic / unset')
   const [sealed, setSealed] = useState('Automatic / unset')
+  const [completenessNotes, setCompletenessNotes] = useState('')
+  const [collectorNotes, setCollectorNotes] = useState('')
 
   const [pressingQuery, setPressingQuery] = useState('')
   const [hits, setHits] = useState<Row[]>([])
   const [searching, setSearching] = useState(false)
   const [applying, setApplying] = useState<number | null>(null)
+  const [displayCurrency, setDisplayCurrency] = useState<DisplayCurrency>(() =>
+    readDisplayCurrency('USD'),
+  )
 
   useEffect(() => {
     let cancelled = false
@@ -129,9 +158,8 @@ export default function ReviewEditor({
       .then((row) => {
         if (cancelled) return
         setDetail(row)
-        setMediaType(
-          String(row.manual_media_type || row.effective_media_type || row.media_type || ''),
-        )
+        const resolvedMedia = resolveReviewMediaType(row)
+        setMediaType(resolvedMedia)
         setCatalogNumber(
           String(
             row.manual_catalog_number ||
@@ -140,22 +168,17 @@ export default function ReviewEditor({
               '',
           ),
         )
-        const regionValue = String(
-          row.manual_region || row.effective_region || row.region || 'Automatic / unset',
-        )
-        setRegion(regionValue || 'Automatic / unset')
-        setDiscCount(
-          row.manual_disc_count != null
-            ? String(row.manual_disc_count)
-            : row.effective_disc_count != null
-              ? String(row.effective_disc_count)
-              : row.disc_count != null
-                ? String(row.disc_count)
-                : '',
-        )
-        const mediaForGrades = String(
-          row.manual_media_type || row.effective_media_type || row.media_type || '',
-        )
+        const regionValue =
+          resolveReviewRegion({
+            manual_region: row.manual_region || row.effective_region,
+            region: row.region,
+            country: row.country,
+          }) || 'Automatic / unset'
+        setRegion(regionValue)
+        const discRaw =
+          row.manual_disc_count ?? row.effective_disc_count ?? row.disc_count ?? null
+        setDiscCount(discRaw != null && discRaw !== '' ? String(discRaw) : '')
+        const mediaForGrades = resolvedMedia === 'Automatic / unset' ? '' : resolvedMedia
         const gradeOptions = conditionGradeOptions(conditionProfile(mediaForGrades).scale)
         setConditionMedia(
           autoConditionGrade(
@@ -187,6 +210,8 @@ export default function ReviewEditor({
         setRental(triChoiceFromRow(row, 'manual_rental', 'effective_rental'))
         setSticker(triChoiceFromRow(row, 'manual_sticker', 'effective_sticker'))
         setSealed(triChoiceFromRow(row, 'manual_sealed', 'effective_sealed'))
+        setCompletenessNotes(notesWithoutPackFacts(row.manual_completeness_notes))
+        setCollectorNotes(String(row.manual_collector_notes || ''))
         const shortlist = row.discogs_shortlist
         if (Array.isArray(shortlist)) setHits(shortlist as Row[])
       })
@@ -200,8 +225,24 @@ export default function ReviewEditor({
   const showObi = profile.showObi && obiForRegion(region)
   const showPoster =
     profile.showPoster ||
-    (profile.kind === 'ep' && (poster === 'Yes' || poster === 'Missing the poster'))
-  const posterLocked = insertOwnsPoster(insert)
+    (profile.kind === 'ep' &&
+      (poster === 'Yes' ||
+        poster === 'Missing the poster' ||
+        posterOwnsInsert(poster)))
+  const insertLocked = posterOwnsInsert(poster)
+  const effectiveInsert = insertLocked ? 'Factory no insert' : insert
+  // Insert-only packs disable the poster control. Factory no insert also
+  // forces factory no poster unless poster is explicitly poster-only /
+  // pin-up is the poster — leave the control enabled so that override works.
+  const posterLocked = insertOwnsPoster(effectiveInsert)
+  const forceFactoryNoPoster =
+    posterLocked || factoryNoInsertImpliesNoPoster(effectiveInsert, poster)
+  const listingDiscCount = Number(
+    discCount || detail?.manual_disc_count || detail?.effective_disc_count || detail?.disc_count || 0,
+  )
+  const wantsMultiDisc =
+    (Number.isFinite(listingDiscCount) && listingDiscCount >= 2) ||
+    /\b2\s*lp\b|2枚組|3枚組|2\s*[x×]/i.test(String(detail?.title || ''))
   const hasCoverGrade = Boolean(profile.coverLabel) && profile.kind !== 'lot'
   const canSeal =
     profile.kind !== 'lot' &&
@@ -213,8 +254,16 @@ export default function ReviewEditor({
   }, [profile.scale, copyIsSealed])
 
   useEffect(() => {
-    if (posterLocked) setPoster('Factory no poster')
-  }, [posterLocked])
+    if (forceFactoryNoPoster && poster !== 'Factory no poster') {
+      setPoster('Factory no poster')
+    }
+  }, [forceFactoryNoPoster, poster])
+
+  useEffect(() => {
+    if (insertLocked && insert !== 'Factory no insert') {
+      setInsert('Factory no insert')
+    }
+  }, [insertLocked, insert])
 
   useEffect(() => {
     if (rental === 'Yes') setSticker('Yes')
@@ -268,35 +317,101 @@ export default function ReviewEditor({
     }
   }, [detail, gradeOptions, profile.coverLabel])
 
+  function collectorBody(): Row {
+    const edition = editionPayload({
+      insert: insertLocked ? 'Factory no insert' : insert,
+      poster: forceFactoryNoPoster ? 'Factory no poster' : poster,
+      obi: showObi ? obi : 'No',
+      region,
+      rental,
+      sticker,
+      sealed,
+    })
+    const gradeOrNull = (value: string) =>
+      !value || value === 'Automatic / unset' ? null : value
+    return {
+      ...edition,
+      manual_media_type: mediaType || null,
+      manual_catalog_number: catalogNumber || null,
+      manual_disc_count: discCount === '' ? null : Number(discCount),
+      manual_condition_media: gradeOrNull(conditionMedia),
+      manual_condition_cover: gradeOrNull(conditionCover),
+      manual_completeness_notes: mergePackFactsIntoNotes(
+        String(edition.manual_completeness_notes || ''),
+        completenessNotes,
+      ),
+      manual_collector_notes: collectorNotes.trim() || null,
+    }
+  }
+
+  function subjectRow(overrides?: Row): Row {
+    return {
+      ...(detail || {}),
+      ...overrides,
+      marketplace,
+      listing_id: listingId,
+      // Form values win for the toast — same as Streamlit reading the widgets.
+      manual_catalog_number: catalogNumber || detail?.manual_catalog_number,
+      catalog_number: catalogNumber || detail?.catalog_number,
+      manual_media_type: mediaType || detail?.manual_media_type,
+      media_type: mediaType || detail?.media_type,
+      manual_disc_count: discCount === '' ? detail?.manual_disc_count : Number(discCount),
+      seller: detail?.seller,
+      artist: detail?.artist,
+      album_title:
+        detail?.album_title ||
+        detail?.display_title ||
+        detail?.discogs_title ||
+        detail?.pressing_title ||
+        null,
+      matrix: detail?.matrix || detail?.matrix_number || detail?.matrix_display || null,
+    }
+  }
+
+  function noticeBase(extra?: Partial<SaveNoticeOpts>, rowOverrides?: Row): SaveNoticeOpts {
+    return {
+      marketplace,
+      listingId,
+      subject: saveSubject(subjectRow(rowOverrides), marketplace, mediaType),
+      mediaLabel: mediaTypeLabel(mediaType),
+      ...extra,
+    }
+  }
+
   async function save() {
     if (!detail) return
     setSaving(true)
     setError(null)
     setStatus(null)
     try {
-      const edition = editionPayload({
-        insert,
-        poster: posterLocked ? 'Factory no poster' : poster,
-        obi: showObi ? obi : 'No',
-        region,
-        rental,
-        sticker,
-        sealed,
-      })
-      const gradeOrNull = (value: string) =>
-        !value || value === 'Automatic / unset' ? null : value
-      const body: Row = {
-        ...edition,
-        manual_media_type: mediaType || null,
-        manual_catalog_number: catalogNumber || null,
-        manual_disc_count: discCount === '' ? null : Number(discCount),
-        manual_condition_media: gradeOrNull(conditionMedia),
-        manual_condition_cover: gradeOrNull(conditionCover),
-      }
+      const body = collectorBody()
       const updated = await fetchJson<Row>(url, { method: 'PATCH', body: JSON.stringify(body) })
       setDetail(updated && typeof updated === 'object' ? { ...detail, ...updated } : { ...detail, ...body })
-      setStatus('Saved')
-      onSaved()
+      onSaved(noticeBase({ advance: true }))
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function markMatched() {
+    if (!detail) return
+    setSaving(true)
+    setError(null)
+    setStatus(null)
+    try {
+      const body = collectorBody()
+      const updated = await fetchJson<Row>(`${url}/mark-matched`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      })
+      setDetail(
+        updated && typeof updated === 'object'
+          ? { ...detail, ...updated, identity_status: updated.identity_status || 'filled_manual' }
+          : { ...detail, ...body, identity_status: 'filled_manual' },
+      )
+      onSaved(noticeBase({ advance: true, markMatched: true }))
     } catch (e) {
       setError((e as Error).message)
     } finally {
@@ -329,28 +444,30 @@ export default function ReviewEditor({
     }
   }
 
-  function resolveRegion(source: Row, fallbackCountry?: unknown): string | null {
-    return (
-      regionFromDiscogsCountry(source.manual_region) ||
-      regionFromDiscogsCountry(source.region) ||
-      regionFromDiscogsCountry(source.country) ||
-      regionFromDiscogsCountry(fallbackCountry)
-    )
-  }
-
   function paintFromDiscogs(source: Row, fallbackCountry?: unknown) {
     const catalog = String(source.catno || source.catalog_number || source.manual_catalog_number || '').trim()
     if (catalog) setCatalogNumber(catalog)
 
-    const media =
-      mediaFromDiscogs(source.format || source.format_detail, source.media_type || source.manual_media_type) ||
-      String(source.manual_media_type || source.media_type || '').trim()
-    if (media) setMediaType(media)
+    const media = resolveReviewMediaType({
+      manual_media_type: source.manual_media_type,
+      media_type: source.media_type,
+      effective_media_type: source.effective_media_type,
+      format_detail: source.format_detail || source.format,
+      format: source.format,
+      title_media_hint: source.title_media_hint,
+    })
+    if (media && media !== 'Automatic / unset') setMediaType(media)
 
-    const nextRegion = resolveRegion(source, fallbackCountry)
+    const nextRegion = resolveReviewRegion(source, fallbackCountry)
     if (nextRegion) setRegion(nextRegion)
 
-    if (source.disc_count != null && source.disc_count !== '') {
+    const inferredDiscs = discCountFromDiscogsFormat(
+      source.format_detail || source.format,
+      source.disc_count ?? source.manual_disc_count ?? source.effective_disc_count,
+    )
+    if (inferredDiscs != null) {
+      setDiscCount(String(inferredDiscs))
+    } else if (source.disc_count != null && source.disc_count !== '') {
       setDiscCount(String(source.disc_count))
     }
 
@@ -393,9 +510,16 @@ export default function ReviewEditor({
       const applied = payload.applied || {}
       const listing = payload.listing || {}
       const nextRegion =
-        resolveRegion(applied, hitCountry) ||
-        resolveRegion(listing, hitCountry) ||
-        resolveRegion({ country: hitCountry } as Row)
+        resolveReviewRegion(applied, hitCountry) ||
+        resolveReviewRegion(listing, hitCountry) ||
+        resolveReviewRegion({ country: hitCountry })
+      const formatBlob =
+        hit?.format ||
+        hit?.format_detail ||
+        applied.format_detail ||
+        applied.format ||
+        listing.format_detail ||
+        listing.format
       const merged: Row = {
         ...(detail || {}),
         ...listing,
@@ -403,6 +527,8 @@ export default function ReviewEditor({
         catalog_number: applied.catalog_number || listing.catalog_number || listing.manual_catalog_number,
         manual_catalog_number:
           applied.catalog_number || listing.manual_catalog_number || listing.catalog_number,
+        format: formatBlob,
+        format_detail: formatBlob,
         media_type: applied.media_type || listing.media_type || listing.manual_media_type,
         manual_media_type: applied.media_type || listing.manual_media_type || listing.media_type,
         region: nextRegion || applied.region || listing.region || listing.manual_region,
@@ -416,7 +542,27 @@ export default function ReviewEditor({
       setDetail(merged)
       setHits([])
       setStatus('Matched from Discogs. Confirm condition below, then Save.')
-      onSaved()
+      onSaved(
+        noticeBase(
+          {
+            advance: false,
+            message: `Filled ${saveSubject(
+              subjectRow({
+                ...merged,
+                album_title:
+                  merged.album_title ||
+                  merged.display_title ||
+                  merged.discogs_title ||
+                  merged.title ||
+                  detail?.album_title,
+              }),
+              marketplace,
+              String(merged.manual_media_type || mediaType),
+            )} from Discogs.`,
+          },
+          merged,
+        ),
+      )
     } catch (e) {
       setError((e as Error).message)
     } finally {
@@ -426,6 +572,35 @@ export default function ReviewEditor({
 
   const listingImage = String(detail?.image_url || detail?.listing_image_url || '')
   const discogsThumb = String(detail?.discogs_thumb_url || '')
+  const alreadyMatched = isMatchedIdentity(detail?.identity_status)
+  const lotMode = profile.kind === 'lot'
+  const canMarkMatched = Boolean(detail) && !alreadyMatched && !lotMode
+  const sellerDescription = String(detail?.seller_report_text || detail?.description || '').trim()
+  const observedCondition = String(detail?.condition_text || '').trim()
+  const observedFromDescription = [String(detail?.title || '').trim(), sellerDescription]
+    .filter(Boolean)
+    .join('\n')
+    .trim()
+  const formatText = String(detail?.format_detail || detail?.format || '').trim()
+  const packageLabel = packageFromDiscogsFormat({
+    ...(detail || {}),
+    media_type: mediaType || detail?.media_type,
+    format_detail: detail?.format_detail || detail?.format,
+    disc_count: discCount || detail?.disc_count,
+    manual_disc_count: discCount || detail?.manual_disc_count,
+    format_package: detail?.format_package,
+  })
+
+  function importDescriptionIntoNotes() {
+    if (!sellerDescription) return
+    setCollectorNotes((current) => {
+      const existing = current.trim()
+      if (!existing) return sellerDescription
+      if (existing.includes(sellerDescription)) return existing
+      return `${existing}\n\n— Seller description —\n${sellerDescription}`
+    })
+    setStatus('Imported seller description into collector notes.')
+  }
 
   return (
     <section className="bottom-editor" aria-label="Listing editor">
@@ -446,6 +621,15 @@ export default function ReviewEditor({
           <button className="btn primary" disabled={saving || !detail} onClick={() => void save()}>
             {saving ? 'Saving…' : 'Save collector record'}
           </button>
+          <button
+            className="btn"
+            type="button"
+            disabled={saving || !canMarkMatched}
+            title="Save this form and file the sale under the media type chosen here. Discogs does not have to list the release."
+            onClick={() => void markMatched()}
+          >
+            Mark matched
+          </button>
           <button className="btn" onClick={onClose}>
             Close
           </button>
@@ -458,22 +642,104 @@ export default function ReviewEditor({
 
       {detail && (
         <>
+          <div className="toolbar" style={{ marginBottom: '0.35rem' }}>
+            <span className="muted small">Display currency</span>
+            <div className="pill-row" role="group" aria-label="Display currency">
+              {(['USD', 'JPY'] as DisplayCurrency[]).map((code) => (
+                <button
+                  key={code}
+                  type="button"
+                  className={displayCurrency === code ? 'pill active' : 'pill'}
+                  aria-pressed={displayCurrency === code}
+                  onClick={() => {
+                    setDisplayCurrency(code)
+                    writeDisplayCurrency(code)
+                  }}
+                >
+                  {code}
+                </button>
+              ))}
+            </div>
+          </div>
           <div className="stat-row compact">
             {(
               [
-                ['Starting', detail.start_price_usd ?? detail.starting_local],
-                ['Sale', detail.final_price_usd ?? detail.hammer_local],
-                ['Tax', detail.tax_usd ?? detail.tax_local],
-                ['Total USD', detail.gross_price_usd ?? detail.total_usd],
-                ['Bids', detail.bid_count],
-                ['Identity', detail.identity_status],
-              ] as Array<[string, unknown]>
-            ).map(([label, value]) => (
-              <div className="stat-chip" key={label}>
-                <span className="muted small">{label}</span>
-                <strong>{formatCell(value)}</strong>
-              </div>
-            ))}
+                ['Starting', 'start'],
+                ['Sale', 'sale'],
+                ['Tax', 'tax'],
+                ['Total', 'total'],
+              ] as const
+            ).map(([label, kind]) => {
+              const native = nativeAmount(detail, kind)
+              const nativeCode = rowCurrency(detail)
+              const converted = amountInDisplayCurrency(detail, kind, displayCurrency)
+              const sameAsNative =
+                converted != null &&
+                native != null &&
+                nativeCode === displayCurrency &&
+                Math.abs(converted - native) < 0.005
+              return (
+                <div className="stat-chip" key={label}>
+                  <span className="muted small">{label}</span>
+                  <strong>{formatMoney(native, nativeCode)}</strong>
+                  {!sameAsNative && converted != null ? (
+                    <span className="muted small">
+                      ≈ {formatMoney(converted, displayCurrency)}
+                    </span>
+                  ) : null}
+                </div>
+              )
+            })}
+            <div className="stat-chip">
+              <span className="muted small">Bids</span>
+              <strong>{formatCell(detail.bid_count)}</strong>
+            </div>
+            <div className="stat-chip">
+              <span className="muted small">Identity</span>
+              <strong title={String(detail.identity_status || 'unmatched')}>
+                <span
+                  className={`status-badge status-${
+                    alreadyMatched
+                      ? 'ok'
+                      : ['needs_review', 'need_decision', 'review', 'ambiguous'].includes(
+                            String(detail.identity_status || '')
+                              .trim()
+                              .toLowerCase(),
+                          )
+                        ? 'warn'
+                        : 'muted'
+                  }`}
+                >
+                  {alreadyMatched
+                    ? 'Matched'
+                    : ['needs_review', 'need_decision', 'review', 'ambiguous'].includes(
+                          String(detail.identity_status || '')
+                            .trim()
+                            .toLowerCase(),
+                        )
+                      ? 'Need decision'
+                      : 'Unmatched'}
+                </span>
+              </strong>
+            </div>
+            <div className="stat-chip">
+              <span className="muted small">Status</span>
+              <strong
+                title={String(detail.recent_change_detail || detail.recent_change_display || '')}
+              >
+                {String(detail.recent_change_display || '').trim() === '✓' ? (
+                  <span className="status-glyph" aria-label="Complete">
+                    ✓
+                  </span>
+                ) : String(detail.recent_change_display || '').trim() ? (
+                  <span className="status-glyph" aria-label="Edited">
+                    {String(detail.recent_change_display).trim()}
+                  </span>
+                ) : (
+                  <span className="status-badge status-warn">Incomplete</span>
+                )}
+              </strong>
+            </div>
           </div>
 
           <h3>Photos</h3>
@@ -519,6 +785,13 @@ export default function ReviewEditor({
             </button>
           </div>
 
+          {wantsMultiDisc && (
+            <p className="muted small">
+              This listing looks like a {listingDiscCount >= 2 ? `${listingDiscCount}×` : 'multi-disc '}
+              set. Prefer a Discogs catno that covers every disc (for example MR9949/50, not only
+              MR9949).
+            </p>
+          )}
           {hits.length > 0 && (
             <div className="discogs-hits">
               {hits.map((hit, index) => {
@@ -527,8 +800,12 @@ export default function ReviewEditor({
                 const formats = Array.isArray(hit.format)
                   ? hit.format.join(', ')
                   : formatCell(hit.format)
+                const multiHint = hit.covers_multi_disc ? ' · covers multi-disc' : ''
                 return (
-                  <div className="discogs-hit" key={`${id || 'hit'}-${index}`}>
+                  <div
+                    className={`discogs-hit${hit.covers_multi_disc ? ' discogs-hit-preferred' : ''}`}
+                    key={`${id || 'hit'}-${index}`}
+                  >
                     {thumb ? (
                       <img src={thumb} alt="" referrerPolicy="no-referrer" />
                     ) : (
@@ -538,6 +815,7 @@ export default function ReviewEditor({
                       <strong>{formatCell(hit.title)}</strong>
                       <span className="muted small">
                         {[hit.catno, hit.year, hit.country, formats].filter(Boolean).join(' · ')}
+                        {multiHint}
                       </span>
                     </div>
                     <button
@@ -556,16 +834,54 @@ export default function ReviewEditor({
 
           <h3>Pressing identification</h3>
           <div className="form form-4">
-            <TextField label="Catalog / matrix number" value={catalogNumber} onChange={setCatalogNumber} />
+            <TextField
+              label="Catalog / matrix number"
+              value={catalogNumber}
+              onChange={setCatalogNumber}
+              help="Optional for magazines, photos, and photobooks — classify from the title."
+            />
             <SelectField
               label="Region"
               value={REGION_OPTIONS.includes(region as (typeof REGION_OPTIONS)[number]) ? region : 'Other'}
               options={REGION_OPTIONS}
               onChange={setRegion}
             />
-            <TextField label="Disc count" value={discCount} onChange={setDiscCount} type="number" />
-            <TextField label="Media type" value={mediaType} onChange={setMediaType} />
+            <TextField
+              label="Disc count"
+              value={discCount}
+              onChange={setDiscCount}
+              type="number"
+              help="1 is a single sleeve. 2 is a double LP / gatefold. 3 is a trifold. 4 or 5 is a box set. Discogs Gatefold / Trifold descriptions map here."
+            />
+            <SelectField
+              label="Media type"
+              value={
+                MEDIA_TYPE_OPTIONS.includes(mediaType as (typeof MEDIA_TYPE_OPTIONS)[number])
+                  ? mediaType
+                  : 'Automatic / unset'
+              }
+              options={MEDIA_TYPE_OPTIONS}
+              onChange={setMediaType}
+              formatLabel={(option) => {
+                const base = MEDIA_TYPE_LABELS[option] || option
+                // Selected value shows 2×LP when disc count > 1 (Discogs qty).
+                if (option === mediaType) {
+                  return mediaLabelWithDiscCount(option, discCount) || base
+                }
+                return base
+              }}
+              help={
+                'Discogs Vinyl + 7" / Maxi-Single / EP becomes EP / 7" or 12". A 2-disc LP stays media LP with disc count 2 (shown as 2×LP). Magazines classify from the title without a catalog number.'
+              }
+            />
           </div>
+          {(packageLabel || formatText) && (
+            <p className="muted small">
+              {packageLabel ? `Package: ${packageLabel}` : null}
+              {packageLabel && formatText ? ' · ' : null}
+              {formatText ? `Discogs format: ${formatText}` : null}
+            </p>
+          )}
 
           <h3>Condition and assessment</h3>
           {profile.caption && <p className="muted small">{profile.caption}</p>}
@@ -621,19 +937,20 @@ export default function ReviewEditor({
             )}
             <SelectField
               label={profile.insertLabel}
-              value={insert}
+              value={insertLocked ? 'Factory no insert' : insert}
               options={LP_INSERT_OPTIONS}
               onChange={setInsert}
-              help="Insert only / pin-up as the insert means there is no separate poster."
+              disabled={insertLocked}
+              help="Missing the insert: pressing included an insert (poster still independent). Missing insert only: pressing was insert-only and this copy lacks that sheet — poster stays out. Insert only / pin-up as the insert: sheet is here, no separate poster."
             />
             {showPoster && (
               <SelectField
                 label={profile.posterLabel || 'Poster / pin-up'}
-                value={posterLocked ? 'Factory no poster' : poster}
+                value={forceFactoryNoPoster ? 'Factory no poster' : poster}
                 options={LP_POSTER_OPTIONS}
                 onChange={setPoster}
                 disabled={posterLocked}
-                help="Some copies have an insert but no poster. Factory no poster means the pressing never included one."
+                help="Factory no insert also means factory no poster, unless you pick Poster only / pin-up is the poster / Missing poster only. Missing the poster: pressing included a poster (insert still independent). Poster only / pin-up as the poster: that sheet is here, no insert."
               />
             )}
             <SelectField label="Rental" value={rental} options={TRI_STATE_OPTIONS} onChange={setRental} />
@@ -656,6 +973,61 @@ export default function ReviewEditor({
                   : 'No. A copy graded below mint is not sealed. Set both grades to M or S first.'
               }
             />
+          </div>
+
+          <h3>Notes</h3>
+          <label className="field">
+            <span>Observed condition</span>
+            <input
+              type="text"
+              value={
+                observedCondition &&
+                !['used', 'pre-owned', 'preowned'].includes(observedCondition.toLowerCase())
+                  ? observedCondition
+                  : observedFromDescription
+                    ? observedFromDescription.slice(0, 180)
+                    : 'Not available'
+              }
+              disabled
+              readOnly
+            />
+          </label>
+          <label className="field">
+            <span>Completeness / pressing notes</span>
+            <textarea
+              value={completenessNotes}
+              onChange={(e) => setCompletenessNotes(e.target.value)}
+              rows={4}
+              placeholder="Pressing quirks, missing parts, matrix notes…"
+            />
+          </label>
+          <label className="field">
+            <span>Collector notes</span>
+            <textarea
+              value={collectorNotes}
+              onChange={(e) => setCollectorNotes(e.target.value)}
+              rows={5}
+              placeholder="Your notes on this copy…"
+            />
+          </label>
+          <div className="notes-description">
+            <div className="toolbar" style={{ marginBottom: '0.4rem' }}>
+              <strong className="small">Seller description</strong>
+              <button
+                className="btn"
+                type="button"
+                disabled={!sellerDescription}
+                title="Copy the listing description into Collector notes"
+                onClick={importDescriptionIntoNotes}
+              >
+                Import into collector notes
+              </button>
+            </div>
+            {sellerDescription ? (
+              <pre className="seller-description">{sellerDescription}</pre>
+            ) : (
+              <p className="muted small">No seller description stored for this listing yet.</p>
+            )}
           </div>
         </>
       )}

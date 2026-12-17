@@ -108,15 +108,34 @@ def test_pick_pressing_is_review() -> None:
     assert decision.outcome == "review"
 
 
-def test_left_out_and_already_are_skip() -> None:
+def test_left_out_is_skip() -> None:
     assert (
         decide_sync_outcome(_match("left_out"), tracked_names=TRACKED).outcome
         == "skip"
     )
-    assert (
-        decide_sync_outcome(_match("already"), tracked_names=TRACKED).outcome
-        == "skip"
+
+
+def test_already_with_facts_is_auto_shelf() -> None:
+    """Re-sync fills empty delivered_on / paid_on / bill on owned copies."""
+    decision = decide_sync_outcome(
+        _match("already", marketplace="ebay", listing_id="m111"),
+        tracked_names=TRACKED,
     )
+    assert decision.outcome == "auto_shelf"
+    assert "fill" in decision.reason
+
+
+def test_already_without_facts_is_skip() -> None:
+    decision = decide_sync_outcome(
+        _match(
+            "already",
+            _purchase(paid_on=None, delivered_on=None, billing_note=""),
+            marketplace="ebay",
+            listing_id="m111",
+        ),
+        tracked_names=TRACKED,
+    )
+    assert decision.outcome == "skip"
 
 
 def test_incomplete_parse_is_review() -> None:
@@ -134,10 +153,19 @@ def test_partition_groups_outcomes() -> None:
     matches = [
         _match("ready", _purchase(external_id="a"), marketplace="buyee", listing_id="a"),
         _match("new_copy", _purchase(external_id="b", title="Unknown Band LP")),
-        _match("already", _purchase(external_id="c")),
+        _match(
+            "already",
+            _purchase(external_id="c", paid_on=None, billing_note=""),
+        ),
         _match("left_out", _purchase(external_id="d", title="Pin badge")),
+        _match(
+            "already",
+            _purchase(external_id="e", delivered_on=date(2026, 11, 1)),
+            marketplace="ebay",
+            listing_id="e",
+        ),
     ]
     parts = partition_sync_decisions(matches, tracked_names=TRACKED)
-    assert [d.match.purchase.external_id for d in parts.auto_shelf] == ["a"]
+    assert [d.match.purchase.external_id for d in parts.auto_shelf] == ["a", "e"]
     assert [d.match.purchase.external_id for d in parts.review] == ["b"]
     assert {d.match.purchase.external_id for d in parts.skip} == {"c", "d"}

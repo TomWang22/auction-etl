@@ -71,6 +71,19 @@ def decode_purchase(payload: dict[str, Any]) -> ParsedPurchase | None:
     source = str(payload.get("source") or "").strip() or "unknown"
     if not external_id and not title:
         return None
+    def _optional_bool(key: str) -> bool | None:
+        if key not in payload or payload.get(key) is None or payload.get(key) == "":
+            return None
+        value = payload.get(key)
+        if isinstance(value, bool):
+            return value
+        text = str(value).strip().casefold()
+        if text in {"1", "true", "yes"}:
+            return True
+        if text in {"0", "false", "no"}:
+            return False
+        return None
+
     return ParsedPurchase(
         source=source,
         external_id=external_id,
@@ -91,6 +104,14 @@ def decode_purchase(payload: dict[str, Any]) -> ParsedPurchase | None:
         package_tax=_decode_decimal(payload.get("package_tax")),
         package_total=_decode_decimal(payload.get("package_total")),
         delivered_on=_decode_day(payload.get("delivered_on")),
+        condition_media=str(payload.get("condition_media") or ""),
+        condition_cover=str(payload.get("condition_cover") or ""),
+        insert_present=_optional_bool("insert_present"),
+        poster_present=_optional_bool("poster_present"),
+        obi=_optional_bool("obi"),
+        completeness_notes=str(payload.get("completeness_notes") or ""),
+        seller_notes=str(payload.get("seller_notes") or ""),
+        artist_name=str(payload.get("artist_name") or ""),
     )
 
 

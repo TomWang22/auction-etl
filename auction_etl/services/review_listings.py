@@ -74,6 +74,13 @@ LIST_GRID_COLUMNS = (
     "opening_at",
     "ended_at",
     "created_at",
+    # Native sale currency first — USD columns are the converted view.
+    "currency",
+    "start_price",
+    "final_price",
+    "tax_amount",
+    "gross_price",
+    "fx_rate_to_usd",
     "start_price_usd",
     "final_price_usd",
     "tax_usd",
@@ -85,6 +92,10 @@ LIST_GRID_COLUMNS = (
     "condition_media",
     "condition_cover",
     "pressing_id",
+    # Disc count so the Media column can show Discogs-style 2×LP, not bare LP.
+    "disc_count",
+    "effective_disc_count",
+    "manual_disc_count",
 )
 
 LISTING_COLUMNS = LIST_GRID_COLUMNS
@@ -251,12 +262,223 @@ _LOT_DISPLAY_FROM_BASE = {
 }
 
 
-def _coalesce_media_type(row: dict[str, Any]) -> str:
-    for key in ("manual_media_type", "effective_media_type", "media_type"):
-        text = str(row.get(key) or "").strip()
-        if text:
-            return text
+_REVIEW_MEDIA_CODES = frozenset(
+    {
+        "LP",
+        "EP_7_INCH",
+        "SINGLE_12_INCH",
+        "CD",
+        "CD_BOX_SET",
+        "CASSETTE",
+        "DVD",
+        "VHS",
+        "MAGAZINE",
+        "PHOTO",
+        "PHOTOBOOK",
+        "OTHER",
+        "LP_BULK_LOT",
+        "CD_BULK_LOT",
+        "EP_BULK_LOT",
+        "CASSETTE_BULK_LOT",
+        "MIXED_BULK_LOT",
+        "MAGAZINE_BULK_LOT",
+        "BULK_LOT",
+    }
+)
+
+
+def _format_detail_items(formats: Any) -> list[str]:
+    if isinstance(formats, (list, tuple)):
+        return [str(item).strip() for item in formats if str(item).strip()]
+    return [part.strip() for part in str(formats or "").split(",") if part.strip()]
+
+
+def _media_from_format_detail(formats: Any) -> str:
+    """Map Discogs format_detail (Vinyl, 7\", Gatefold, Maxi-Single, …) onto Review codes.
+
+    Discogs stores the carrier as name + descriptions. Size/shape (7\", 12\",
+    Maxi-Single, EP) wins over bare Vinyl. Sleeve words like Gatefold / Trifold
+    do not change media type — they feed package / disc-count helpers instead.
+    """
+    items = _format_detail_items(formats)
+    if not items:
+        return ""
+    folded = " ".join(items).casefold()
+    # Non-audio Discogs rows are rare in format_detail; keep music mapping first.
+    if "cassette" in folded or "two-cassette" in folded:
+        return "CASSETTE"
+    if "laserdisc" in folded:
+        return "DVD"
+    if "dvd" in folded or "blu-ray" in folded or "bluray" in folded:
+        return "DVD"
+    if "file" in folded or "mp3" in folded or "flac" in folded:
+        return "OTHER"
+    if "flexi" in folded:
+        return "OTHER"
+    if (
+        '7"' in folded
+        or "7”" in folded
+        or "7-inch" in folded
+        or "7 inch" in folded
+        or re.search(r"\bep\b", folded)
+    ) and "lp" not in folded and "album" not in folded and '12"' not in folded:
+        return "EP_7_INCH"
+    if (
+        '12"' in folded
+        or "12”" in folded
+        or "12-inch" in folded
+        or "12 inch" in folded
+        or "maxi-single" in folded
+        or re.search(r"\bmaxi\b", folded)
+    ) and "lp" not in folded and "album" not in folded:
+        return "SINGLE_12_INCH"
+    if "cd" in folded or "sacd" in folded or "hdcd" in folded:
+        if "box" in folded:
+            return "CD_BOX_SET"
+        return "CD"
+    if "box set" in folded or "box-set" in folded:
+        return "LP"
+    if "lp" in folded or "album" in folded or "mini-album" in folded:
+        return "LP"
+    if "vinyl" in folded or "shellac" in folded or "lathe" in folded:
+        return "LP"
+    if '10"' in folded or "10-inch" in folded:
+        return "LP"
     return ""
+
+
+def _disc_count_from_format_detail(formats: Any, existing: Any = None) -> int | None:
+    """Discogs qty first; else sleeve/shape hints (trifold, 2×LP, two-cassette)."""
+    try:
+        if existing not in (None, ""):
+            count = int(existing)
+            if count > 0:
+                return count
+    except (TypeError, ValueError):
+        pass
+    items = _format_detail_items(formats)
+    if not items:
+        return None
+    folded = " ".join(items).casefold()
+    qty_match = re.search(r"(?<!\d)(\d{1,2})\s*[x×]", folded)
+    if qty_match:
+        count = int(qty_match.group(1))
+        return count if count > 0 else None
+    if "trifold" in folded or "tri-fold" in folded:
+        return 3
+    if "two-cassette" in folded or "double lp" in folded or "2lp" in folded or "1lp" in folded:
+        if "1lp" in folded:
+            return 1
+        return 2
+    # Gatefold alone is sleeve style (often 1 disc) — do not invent a count.
+    return None
+
+
+def _package_from_format_detail(
+    *,
+    media_type: Any,
+    format_detail: Any,
+    disc_count: Any,
+) -> str:
+    """Streamlit/collection sleeve readout: Single sleeve / Gatefold / Trifold / Box."""
+    media = str(media_type or "").strip().upper().replace(" ", "_").replace("-", "_")
+    detail = " ".join(_format_detail_items(format_detail)).casefold()
+    try:
+        discs = int(disc_count) if disc_count not in (None, "") else None
+    except (TypeError, ValueError):
+        discs = None
+    if "LOT" in media or "BULK" in media:
+        return "Bulk lot"
+    if media in {"LP_BOX_SET", "CD_BOX_SET", "CASSETTE_BOX_SET", "BOX_SET"} or "box set" in detail:
+        return "Box set"
+    if media in {"EP_7_INCH", "EP"}:
+        return "EP"
+    if media in {"CD", "SHM_CD", "SACD", "BLU_SPEC_CD", "CD_SINGLE_8CM", "CD_BOX_SET"}:
+        return "CD"
+    if media in {"CASSETTE", "CASSETTE_BOX_SET"}:
+        return "Cassette"
+    if media in {"DVD", "VHS"}:
+        return "DVD"
+    if media in {"MAGAZINE", "PHOTO", "PHOTOBOOK", "PRINT"}:
+        return "Magazine" if media == "MAGAZINE" else media.replace("_", " ").title()
+    vinyl = media in {"LP", "VINYL", "SINGLE_12_INCH", "12_INCH_SINGLE"} or "vinyl" in detail
+    if not vinyl:
+        return ""
+    gatefold = "gatefold" in detail or "gate-fold" in detail
+    trifold = "trifold" in detail or "tri-fold" in detail
+    if discs is not None and discs >= 4:
+        return "Box set"
+    if discs == 3 or trifold:
+        return "Trifold"
+    if discs == 2:
+        # Only say gatefold when Discogs tagged it — qty alone is Double LP.
+        return "Double LP gatefold" if gatefold else "Double LP"
+    if gatefold:
+        return "Single gatefold"
+    if discs == 1:
+        return "Single sleeve LP"
+    return ""
+
+
+def _normalize_media_code(value: Any, *, format_detail: Any = None) -> str:
+    """Drop bare Discogs Vinyl when format/listing already knows EP / LP / CD."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    upper = text.upper().replace(" ", "_").replace("-", "_")
+    if upper in _REVIEW_MEDIA_CODES:
+        return upper
+    refined = _media_from_format_detail(format_detail)
+    if refined:
+        return refined
+    if upper == "VINYL":
+        return "LP"
+    return text
+
+
+def _coalesce_media_type(row: dict[str, Any]) -> str:
+    """Streamlit order: manual → effective → warehouse media → format → title.
+
+    Preferring warehouse media_type over effective_media_type put 7\" fills
+    under the LP chip whenever auction.media_type was still LP.
+    """
+    format_detail = row.get("format_detail") or row.get("format")
+    for key in ("manual_media_type", "effective_media_type", "media_type"):
+        normalized = _normalize_media_code(row.get(key), format_detail=format_detail)
+        if not normalized:
+            continue
+        upper = normalized.upper().replace(" ", "_").replace("-", "_")
+        # Bare Vinyl is not a Review select option — keep looking for listing EP_7_INCH.
+        if upper == "VINYL" or (
+            upper == "LP"
+            and str(row.get(key) or "").strip().casefold() == "vinyl"
+            and _media_from_format_detail(format_detail) in {"EP_7_INCH", "SINGLE_12_INCH"}
+        ):
+            refined = _media_from_format_detail(format_detail)
+            if refined:
+                return refined
+            continue
+        return normalized
+    refined = _media_from_format_detail(format_detail)
+    if refined:
+        return refined
+    # Magazines / photobooks / prints: no Discogs catno — title language still classifies.
+    return _title_media_hint(row.get("title"))
+
+
+def _resolved_media_sql(review_cols: set[str]) -> str:
+    """SQL expression matching _coalesce_media_type without title/format refine."""
+    parts: list[str] = []
+    if "manual_media_type" in review_cols:
+        parts.append("NULLIF(btrim(COALESCE(r.manual_media_type::text, '')), '')")
+    if "effective_media_type" in review_cols:
+        parts.append("NULLIF(btrim(COALESCE(r.effective_media_type::text, '')), '')")
+    if "media_type" in review_cols:
+        parts.append("NULLIF(btrim(COALESCE(r.media_type::text, '')), '')")
+    if not parts:
+        return "''"
+    inner = ", ".join(parts)
+    return f"upper(btrim(COALESCE({inner}, '')))"
 
 
 def _row_is_lot(row: dict[str, Any]) -> bool:
@@ -670,20 +892,22 @@ def _extra_filter_sql(
             clauses.append(f" AND {lot_sql} ")
         else:
             clauses.append(
-                " AND lower(btrim(COALESCE(r.media_type::text, ''))) = lower(btrim(:media_type)) "
+                f" AND lower({_resolved_media_sql(review_cols)}) = lower(btrim(:media_type)) "
             )
             params["media_type"] = media_value
 
     group = (media_group or "").strip().lower()
+    resolved_media = _resolved_media_sql(review_cols)
     if group and group not in {"", "everything"}:
-        # Keep media chips aligned with Streamlit MEDIA_* sets + bulk_lot flag.
+        # Chip filters use resolved media (manual → effective → warehouse), same
+        # as the Media column — not raw auction.media_type alone.
         if group in {"all music", "all"}:
             clauses.append(
                 f"""
                   AND NOT {lot_sql}
                   AND (
-                    btrim(COALESCE(r.media_type::text, '')) = ''
-                    OR upper(btrim(COALESCE(r.media_type::text, ''))) IN (
+                    {resolved_media} = ''
+                    OR {resolved_media} IN (
                       'LP', 'LP_BOX_SET', 'EP_7_INCH', 'SINGLE_12_INCH', '12_INCH_SINGLE',
                       'CD', 'CD_BOX_SET', 'CD_SINGLE_8CM', 'SHM_CD', 'SACD', 'BLU_SPEC_CD',
                       'CASSETTE', 'CASSETTE_BOX_SET', 'REEL_TO_REEL', 'MIXED_MEDIA', 'VINYL'
@@ -695,7 +919,7 @@ def _extra_filter_sql(
             clauses.append(
                 f"""
                   AND NOT {lot_sql}
-                  AND upper(btrim(COALESCE(r.media_type::text, ''))) IN (
+                  AND {resolved_media} IN (
                     'LP', 'LP_BOX_SET', 'SINGLE_12_INCH', '12_INCH_SINGLE'
                   )
                 """
@@ -704,7 +928,7 @@ def _extra_filter_sql(
             clauses.append(
                 f"""
                   AND NOT {lot_sql}
-                  AND upper(btrim(COALESCE(r.media_type::text, ''))) IN (
+                  AND {resolved_media} IN (
                     'CD', 'CD_BOX_SET', 'CD_SINGLE_8CM', 'SHM_CD', 'SACD', 'BLU_SPEC_CD'
                   )
                 """
@@ -713,7 +937,7 @@ def _extra_filter_sql(
             clauses.append(
                 f"""
                   AND NOT {lot_sql}
-                  AND upper(btrim(COALESCE(r.media_type::text, ''))) IN (
+                  AND {resolved_media} IN (
                     'CASSETTE', 'CASSETTE_BOX_SET'
                   )
                 """
@@ -722,8 +946,8 @@ def _extra_filter_sql(
             clauses.append(
                 f"""
                   AND NOT {lot_sql}
-                  AND upper(btrim(COALESCE(r.media_type::text, ''))) IN (
-                    'EP_7_INCH'
+                  AND {resolved_media} IN (
+                    'EP_7_INCH', 'EP'
                   )
                 """
             )
@@ -733,7 +957,7 @@ def _extra_filter_sql(
             clauses.append(
                 f"""
                   AND NOT {lot_sql}
-                  AND upper(btrim(COALESCE(r.media_type::text, ''))) = 'MAGAZINE'
+                  AND {resolved_media} = 'MAGAZINE'
                 """
             )
 
@@ -1066,6 +1290,8 @@ def load_review_listings(
 
     _attach_review_progress(rows)
 
+    wanted_group = (media_group or "").strip()
+    kept: list[dict[str, Any]] = []
     for row in rows:
         row["artist"] = _display_artist_for_row(
             title=row.get("title"),
@@ -1073,10 +1299,33 @@ def load_review_listings(
             tracked_names=tracked_names,
         )
         row["media_type"] = _display_media_for_row(row)
+        # Prefer collector → warehouse effective → pressing qty for 2×LP labels.
+        disc = (
+            row.get("manual_disc_count")
+            if row.get("manual_disc_count") not in (None, "")
+            else None
+        )
+        if disc is None:
+            disc = (
+                row.get("effective_disc_count")
+                if row.get("effective_disc_count") not in (None, "")
+                else row.get("disc_count")
+            )
+        if disc not in (None, ""):
+            row["disc_count"] = disc
         row["is_lot"] = _row_is_lot(row)
+        # Safety net: account overlay / title refine must still match the chip.
+        if wanted_group and wanted_group not in {"", "Everything"}:
+            membership = _media_group_membership(str(row.get("media_type") or ""))
+            if row["is_lot"]:
+                membership = {"Lots", "Everything"}
+            if wanted_group not in membership:
+                continue
         # Drop lot helper columns from the grid payload; keep account manual_*.
         for key in _LOT_PROGRESS_HELPER_KEYS:
             row.pop(key, None)
+        kept.append(row)
+    rows = kept
 
     return {"rows": rows, "total": total, "limit": limit, "offset": offset}
 
@@ -1165,8 +1414,8 @@ def _is_lot_media(media: str) -> bool:
 
 
 def _media_group_membership(media: str) -> set[str]:
-    """Which media chips a raw media_type value belongs on."""
-    upper = (media or "").strip().upper()
+    """Which media chips a resolved media_type value belongs on."""
+    upper = (media or "").strip().upper().replace(" ", "_").replace("-", "_")
     groups = {"Everything"}
     if _is_lot_media(upper):
         groups.add("Lots")
@@ -1174,7 +1423,10 @@ def _media_group_membership(media: str) -> set[str]:
     if upper == "MAGAZINE":
         groups.add("Magazines")
         return groups
-    if not upper or upper in _MUSIC_MEDIA:
+    if upper == "VINYL":
+        # Bare Discogs Vinyl counts as LP until format/title refines it.
+        upper = "LP"
+    if not upper or upper in _MUSIC_MEDIA or upper == "EP":
         groups.add("All music")
     if upper in _LP_MEDIA:
         groups.add("LP")
@@ -1182,7 +1434,7 @@ def _media_group_membership(media: str) -> set[str]:
         groups.add("CD")
     if upper in _CASSETTE_MEDIA:
         groups.add("Cassette")
-    if upper in _SEVEN_MEDIA:
+    if upper in _SEVEN_MEDIA or upper == "EP":
         groups.add('7"')
     return groups
 
@@ -1258,11 +1510,7 @@ def load_review_facets(
         activity_through=activity_through,
     )
     tab_sql = _tab_predicate(tab)
-    media_select = (
-        "upper(btrim(COALESCE(r.media_type::text, '')))"
-        if "media_type" in review_cols
-        else "''"
-    )
+    media_select = _resolved_media_sql(review_cols)
     identity_select = (
         "lower(btrim(COALESCE(r.identity_status::text, '')))"
         if "identity_status" in review_cols
@@ -1470,6 +1718,245 @@ def load_review_facets(
     }
 
 
+def _pair_key(marketplace: Any, listing_id: Any) -> tuple[str, str]:
+    return (
+        str(marketplace or "").strip().casefold(),
+        str(listing_id or "").strip(),
+    )
+
+
+def _region_from_country(country: Any) -> str | None:
+    """Map Discogs/pressing country onto Review region options."""
+    token = str(country or "").strip()
+    if not token:
+        return None
+    folded = token.casefold()
+    for option in (
+        "Japan",
+        "Hong Kong",
+        "Taiwan",
+        "USA",
+        "UK",
+        "Europe",
+        "Other",
+    ):
+        if option.casefold() == folded:
+            return option
+    if "japan" in folded or token in {"日本", "国内"} or folded == "jp":
+        return "Japan"
+    if "hong kong" in folded or "香港" in token or folded == "hk":
+        return "Hong Kong"
+    if "taiwan" in folded or "台湾" in token or "台灣" in token or folded == "tw":
+        return "Taiwan"
+    if folded in {"us", "usa"} or "united states" in folded or "america" in folded:
+        return "USA"
+    if folded in {"uk"} or "united kingdom" in folded or "britain" in folded:
+        return "UK"
+    if any(
+        name in folded
+        for name in (
+            "europe",
+            "germany",
+            "france",
+            "italy",
+            "netherlands",
+            "spain",
+            "sweden",
+        )
+    ):
+        return "Europe"
+    return "Other"
+
+
+def _attach_seller_reports(engine: Engine, rows: list[dict[str, Any]]) -> None:
+    """Join warehouse.auction_detail descriptions (Streamlit seller_report_text)."""
+    if not rows:
+        return
+    pairs = [
+        _pair_key(row.get("marketplace"), row.get("listing_id"))
+        for row in rows
+        if _pair_key(row.get("marketplace"), row.get("listing_id"))[0]
+        and _pair_key(row.get("marketplace"), row.get("listing_id"))[1]
+    ]
+    if not pairs:
+        return
+    marketplaces = sorted({marketplace for marketplace, _ in pairs})
+    listing_ids = sorted({listing_id for _, listing_id in pairs})
+    with engine.connect() as connection:
+        reports = connection.execute(
+            text(
+                """
+                SELECT
+                    marketplace,
+                    listing_id,
+                    description AS seller_report_text,
+                    updated_at AS seller_report_updated_at
+                FROM warehouse.auction_detail
+                WHERE description IS NOT NULL
+                  AND btrim(description) <> ''
+                  AND marketplace = ANY(:marketplaces)
+                  AND listing_id = ANY(:listing_ids)
+                """
+            ),
+            {
+                "marketplaces": marketplaces,
+                "listing_ids": listing_ids,
+            },
+        ).mappings().all()
+    by_key = {
+        _pair_key(row.get("marketplace"), row.get("listing_id")): row
+        for row in reports
+    }
+    for row in rows:
+        report = by_key.get(_pair_key(row.get("marketplace"), row.get("listing_id")))
+        if not report:
+            continue
+        row["seller_report_text"] = _jsonable(report.get("seller_report_text"))
+        row["seller_report_updated_at"] = _jsonable(report.get("seller_report_updated_at"))
+
+
+def _attach_pressing_fill(engine: Engine, rows: list[dict[str, Any]]) -> None:
+    """Paint matched pressing region / disc count / media onto filled rows.
+
+    Streamlit reads these as effective_* after Discogs fill. React detail must
+    do the same join so Region / Disc count / Media type are not blank.
+    """
+    if not rows:
+        return
+    pairs = [
+        _pair_key(row.get("marketplace"), row.get("listing_id"))
+        for row in rows
+        if _pair_key(row.get("marketplace"), row.get("listing_id"))[0]
+        and _pair_key(row.get("marketplace"), row.get("listing_id"))[1]
+    ]
+    if not pairs:
+        return
+    marketplaces = sorted({marketplace for marketplace, _ in pairs})
+    listing_ids = sorted({listing_id for _, listing_id in pairs})
+    with engine.connect() as connection:
+        fills = connection.execute(
+            text(
+                """
+                SELECT
+                    assignment.marketplace,
+                    assignment.listing_id,
+                    assignment.pressing_id,
+                    pressing.region,
+                    pressing.country,
+                    pressing.media_type,
+                    pressing.format_detail,
+                    pressing.disc_count,
+                    pressing.catalog_number,
+                    pressing.matrix_number,
+                    pressing.label_name,
+                    pressing.release_year,
+                    family.display_title AS album_title,
+                    family.display_artist AS pressing_artist
+                FROM warehouse.auction_pressing_assignment AS assignment
+                JOIN warehouse.pressing_identity AS pressing
+                  ON pressing.id = assignment.pressing_id
+                LEFT JOIN warehouse.release_family AS family
+                  ON family.id = pressing.release_family_id
+                WHERE assignment.marketplace = ANY(:marketplaces)
+                  AND assignment.listing_id = ANY(:listing_ids)
+                """
+            ),
+            {
+                "marketplaces": marketplaces,
+                "listing_ids": listing_ids,
+            },
+        ).mappings().all()
+    by_key = {
+        _pair_key(row.get("marketplace"), row.get("listing_id")): row
+        for row in fills
+    }
+    for row in rows:
+        fill = by_key.get(_pair_key(row.get("marketplace"), row.get("listing_id")))
+        if not fill:
+            continue
+        if fill.get("pressing_id") is not None:
+            row.setdefault("pressing_id", _jsonable(fill.get("pressing_id")))
+        country = str(fill.get("country") or "").strip() or None
+        region = (
+            str(fill.get("region") or "").strip()
+            or _region_from_country(country)
+            or None
+        )
+        if region and not str(row.get("manual_region") or "").strip():
+            row["effective_region"] = region
+            row.setdefault("region", region)
+        if country:
+            row.setdefault("country", country)
+        format_detail = str(fill.get("format_detail") or "").strip()
+        if format_detail:
+            row.setdefault("format_detail", format_detail)
+        format_blob = format_detail or row.get("format_detail")
+        disc_count = _disc_count_from_format_detail(format_blob, fill.get("disc_count"))
+        try:
+            disc_int = int(disc_count) if disc_count is not None else 0
+        except (TypeError, ValueError):
+            disc_int = 0
+        if disc_int > 0 and row.get("manual_disc_count") in (None, ""):
+            row["effective_disc_count"] = disc_int
+            row.setdefault("disc_count", disc_int)
+        refined_media = _normalize_media_code(
+            fill.get("media_type"),
+            format_detail=format_blob,
+        )
+        listing_media = _normalize_media_code(
+            row.get("media_type"),
+            format_detail=format_blob,
+        )
+        # Listing EP / LP / CD wins over Discogs Vinyl (Streamlit automatic_media_type).
+        if listing_media and listing_media.upper().replace(" ", "_") in _REVIEW_MEDIA_CODES:
+            row["effective_media_type"] = listing_media
+            if not str(row.get("manual_media_type") or "").strip():
+                row["media_type"] = listing_media
+        elif refined_media and not str(row.get("manual_media_type") or "").strip():
+            row["effective_media_type"] = refined_media
+            row["media_type"] = refined_media
+        coalesced = _coalesce_media_type(row)
+        if coalesced and not str(row.get("manual_media_type") or "").strip():
+            row["effective_media_type"] = coalesced
+            row["media_type"] = coalesced
+        package = _package_from_format_detail(
+            media_type=coalesced or listing_media or refined_media,
+            format_detail=format_blob,
+            disc_count=row.get("manual_disc_count")
+            or row.get("effective_disc_count")
+            or row.get("disc_count")
+            or disc_int
+            or None,
+        )
+        if package:
+            row["format_package"] = package
+        catalog = str(fill.get("catalog_number") or "").strip()
+        if catalog and not str(
+            row.get("manual_catalog_number") or row.get("catalog_number") or ""
+        ).strip():
+            row["effective_catalog_number"] = catalog
+            row.setdefault("catalog_number", catalog)
+        matrix = str(fill.get("matrix_number") or "").strip()
+        if matrix:
+            row.setdefault("matrix", matrix)
+            row.setdefault("matrix_number", matrix)
+        album = str(fill.get("album_title") or "").strip()
+        if album:
+            row.setdefault("album_title", album)
+            row.setdefault("display_title", album)
+        artist = str(fill.get("pressing_artist") or "").strip()
+        if artist and not str(row.get("artist") or "").strip():
+            row["artist"] = artist
+        label = str(fill.get("label_name") or "").strip()
+        if label:
+            row.setdefault("label_display", label)
+            row.setdefault("effective_label", label)
+        year = fill.get("release_year")
+        if year not in (None, ""):
+            row.setdefault("effective_release_year", _jsonable(year))
+            row.setdefault("release_year", _jsonable(year))
+
+
 def load_review_listing(
     engine: Engine,
     *,
@@ -1477,22 +1964,11 @@ def load_review_listing(
     marketplace: str,
     listing_id: str,
 ) -> dict[str, Any] | None:
-    """One listing detail row, or None if not visible."""
-    result = load_review_listings(
-        engine,
-        account_id=account_id,
-        limit=1,
-        offset=0,
-        tab="recent",
-        q=listing_id,
-    )
-    for row in result["rows"]:
-        if (
-            str(row.get("marketplace") or "").casefold() == marketplace.casefold()
-            and str(row.get("listing_id") or "") == listing_id
-        ):
-            return row
-    # Exact fetch without search noise
+    """One listing detail row, or None if not visible.
+
+    Always loads the full relation row (native currency + USD), not the
+    grid-trimmed list payload — Review needs original sale prices.
+    """
     relation = resolve_review_relation(engine)
     with engine.connect() as connection:
         row = connection.execute(
@@ -1533,7 +2009,43 @@ def load_review_listing(
         tracked_names=tuple(tracked_names),
     )
     _attach_review_progress([payload])
+    _attach_seller_reports(engine, [payload])
+    _attach_pressing_fill(engine, [payload])
+    _finalize_review_media(payload)
     return payload
+
+
+def _finalize_review_media(row: dict[str, Any]) -> None:
+    """Title-classed magazines and Discogs package readout for the Review form."""
+    title_hint = _title_media_hint(row.get("title"))
+    if title_hint:
+        row["title_media_hint"] = title_hint
+    if not str(row.get("manual_media_type") or "").strip():
+        coalesced = _coalesce_media_type(row)
+        if coalesced:
+            row["effective_media_type"] = coalesced
+            row["media_type"] = coalesced
+    if not row.get("disc_count") and not row.get("effective_disc_count"):
+        inferred = _disc_count_from_format_detail(
+            row.get("format_detail") or row.get("format"),
+            row.get("manual_disc_count"),
+        )
+        if inferred:
+            row["effective_disc_count"] = inferred
+            row.setdefault("disc_count", inferred)
+    if row.get("format_package"):
+        return
+    package = _package_from_format_detail(
+        media_type=row.get("manual_media_type")
+        or row.get("effective_media_type")
+        or row.get("media_type"),
+        format_detail=row.get("format_detail") or row.get("format"),
+        disc_count=row.get("manual_disc_count")
+        or row.get("effective_disc_count")
+        or row.get("disc_count"),
+    )
+    if package:
+        row["format_package"] = package
 
 
 def save_collector_overrides(
@@ -1655,3 +2167,62 @@ def save_collector_overrides(
         listing_id=listing_id,
     )
     return detail or {"marketplace": marketplace, "listing_id": listing_id, **allowed}
+
+
+def mark_listing_matched(
+    engine: Engine,
+    *,
+    account_id: str,
+    user_id: str,
+    marketplace: str,
+    listing_id: str,
+) -> int:
+    """Move a filled sale to Matched without a Discogs release.
+
+    The catalog and grades saved on the form are the identity. Discogs is
+    not the only catalog, so a sale can be matched from the listing itself.
+    """
+    with account_transaction(
+        engine,
+        account_id=account_id,
+        user_id=user_id,
+    ) as connection:
+        visible = connection.execute(
+            text(
+                """
+                SELECT 1
+                FROM account.auction_listing
+                WHERE account_id = CAST(:account_id AS uuid)
+                  AND lower(btrim(marketplace)) = lower(btrim(:marketplace))
+                  AND listing_id = :listing_id
+                """
+            ),
+            {
+                "account_id": account_id,
+                "marketplace": marketplace,
+                "listing_id": listing_id,
+            },
+        ).scalar_one_or_none()
+        if visible is None:
+            raise PermissionError(
+                "The selected listing is not visible to this account."
+            )
+        result = connection.execute(
+            text(
+                """
+                UPDATE warehouse.auction
+                SET identity_status = 'filled_manual',
+                    identity_source = 'listing',
+                    identity_filled_at = COALESCE(identity_filled_at, now()),
+                    identity_status_changed_at = now()
+                WHERE lower(btrim(marketplace)) = lower(btrim(:marketplace))
+                  AND listing_id = :listing_id
+                  AND identity_status IN ('unmatched', 'needs_review')
+                """
+            ),
+            {
+                "marketplace": marketplace,
+                "listing_id": listing_id,
+            },
+        )
+        return int(result.rowcount or 0)

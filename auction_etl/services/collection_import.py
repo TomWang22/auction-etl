@@ -145,6 +145,16 @@ class ParsedPurchase:
     package_tax: Decimal | None = None
     package_total: Decimal | None = None
     delivered_on: date | None = None
+    # Same anatomy fields Review / My Collection conditions menu uses.
+    condition_media: str = ""
+    condition_cover: str = ""
+    insert_present: bool | None = None
+    poster_present: bool | None = None
+    obi: bool | None = None
+    completeness_notes: str = ""
+    seller_notes: str = ""
+    # Optional display artist for VA / multi-artist comps (shelf graphs).
+    artist_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -201,17 +211,30 @@ def hold_import_purchases(
     return [_with_included_consumption_tax(row) for row in kept]
 
 
+_PACK_NOTE_PAREN = re.compile(
+    r"\([^)]*\b(?:"
+    r"insert|poster|obi|booklet|gatefold|shrink|complete|wlp|"
+    r"no\s+obi|no\s+poster|no\s+insert|with\s+obi|with\s+insert|"
+    r"with\s+poster|lyric|帯"
+    r")\b[^)]*\)",
+    re.IGNORECASE,
+)
+
+
 def is_collected_music(title: str | None) -> bool:
     """Keep an LP, EP, 12-inch, CD, cassette, or magazine.
 
     A poster or a pin stays out. The format is stored on the copy when
-    the lot is added.
+    the lot is added. Inventory pack notes like ``(insert and poster)``
+    must not turn a Polydor LP into non-music.
     """
 
-    media = purchase_media(title)
+    cleaned = _PACK_NOTE_PAREN.sub(" ", str(title or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    media = purchase_media(cleaned)
     if media in _KEEP_MEDIA:
         return True
-    if media is None and not _EXTRA_NON_MUSIC.search(str(title or "")):
+    if media is None and not _EXTRA_NON_MUSIC.search(cleaned):
         return True
     return False
 
@@ -499,7 +522,19 @@ def detect_purchase_source(raw: str) -> str:
     """Name the shop from the page itself."""
 
     lowered = raw.lower()
-    if re.search(r"subtotal", lowered) and re.search(r"\btax\b", lowered):
+    # Discogs marketplace order: Subtotal+Tax, or Order # with Media Condition.
+    if (
+        (re.search(r"subtotal", lowered) and re.search(r"\btax\b", lowered))
+        or (
+            re.search(r"order\s*#\s*\d+", lowered)
+            and re.search(r"media\s*condition", lowered)
+        )
+        or (
+            re.search(r"last\s+activity", lowered)
+            and re.search(r"%\s*positive", lowered)
+            and re.search(r"(?:item\s+price|sleeve\s*condition)", lowered)
+        )
+    ):
         return "discogs"
     if (
         "recordcity.jp" in lowered
@@ -2040,6 +2075,592 @@ def _normalize_ocr_bill_text(text: str) -> str:
     return cleaned
 
 
+
+def _parse_logged_export(text: str) -> ParseResult | None:
+    """CSV/TSV hand log: Where, Catalog, Title, Paid, Currency, Date."""
+
+    if "<" in text[:800] and ">" in text[:800]:
+        return None
+    lines = text.splitlines()
+    first = lines[0] if lines else ""
+    if "," not in first and "\t" not in first:
+        return None
+    delimiter = "\t" if first.count("\t") > first.count(",") else ","
+    reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
+    if not reader.fieldnames:
+        return None
+    headers = {
+        (name or "").strip().lower(): name
+        for name in reader.fieldnames
+        if name
+    }
+    where_header = _log_header(headers, "where", "from", "source", "shop", "seller")
+    catalog_header = _log_header(headers, "catalog", "catalogue", "cat no", "品番")
+    title_header = _log_header(headers, "title", "album", "record")
+    if where_header is None or (catalog_header is None and title_header is None):
+        return None
+    purchases = parse_logged_table(text)
+    if not purchases:
+        return None
+    return ParseResult(source="log", purchases=purchases, note="")
+
+
+_INVENTORY_YEAR = re.compile(r"^(19|20)\d{2}\s*:?\s*$")
+_INVENTORY_LOT = re.compile(
+    r"^\((J[12]|discogs)\)\s*",
+    re.IGNORECASE,
+)
+_INVENTORY_DISCOGS = re.compile(r"^discogs\s*:\s*", re.IGNORECASE)
+_INVENTORY_MONEY = re.compile(
+    r"(?i)"
+    r"(?:HKD\s*)?\$\s*(\d+(?:\.\d{1,2})?)"
+    r"|(?:USD|JPY)\s*\$?\s*(\d+(?:\.\d{1,2})?)"
+    r"|[¥￥]\s*\$?\s*(\d+(?:\.\d{1,2})?)"
+    r"|\b(\d+(?:\.\d{1,2})?)\s*(?:HKD|USD|JPY)\b"
+)
+_MULTI_ARTIST_HEADER = re.compile(
+    r"(?i)^and the\s+multi+artists?\b|^multi[- ]?artists?\s*\(",
+)
+_MULTI_ARTIST_SKU = re.compile(
+    r"^([A-Za-z]{0,4}\d{1,6}[A-Za-z]?)\s+(.+)$",
+)
+
+
+def _inventory_looks_like(text: str) -> bool:
+    """Year sections + Jerry/Discogs markers from a written collection inventory."""
+
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) < 3:
+        return False
+    year_hits = sum(1 for line in lines if _INVENTORY_YEAR.match(line))
+    markers = sum(
+        1
+        for line in lines
+        if _INVENTORY_LOT.match(line) or _INVENTORY_DISCOGS.match(line)
+    )
+    multi = any(
+        _MULTI_ARTIST_HEADER.search(line)
+        or line.lower().startswith("and the mulitiartist")
+        or line.lower().startswith("and the multiartist")
+        for line in lines
+    )
+    if year_hits >= 2 and markers >= 1:
+        return True
+    # Multi-artist HKD block + at least one year/Jerry marker still counts.
+    return multi and year_hits >= 1 and (markers >= 1 or multi)
+
+
+def _inventory_split_copies(line: str) -> list[str]:
+    """Split same-line duplicate pressings (mr2259 …, mr2259 …)."""
+
+    text = re.sub(r"\s+", " ", line).strip()
+    if not text:
+        return []
+    # Keep commas inside catalog ranges; split when a new label/catno restarts.
+    parts = re.split(
+        r"\s*,\s*(?=(?:polydor|taurus|lflp|haishan|ruicheng|yeu\s*jow|"
+        r"cheung\s*yuen|polygram)\b)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    parts = [part.strip(" ,") for part in parts if part.strip(" ,")]
+    return parts or [text]
+
+
+def _inventory_money(line: str) -> tuple[Decimal | None, str]:
+    match = _INVENTORY_MONEY.search(line)
+    if not match:
+        return None, "USD"
+    amount_text = next(group for group in match.groups() if group)
+    try:
+        amount = Decimal(amount_text)
+    except Exception:
+        return None, "USD"
+    if re.search(r"\bUSD\b", line, re.IGNORECASE):
+        currency = "USD"
+    elif re.search(r"\bJPY\b|[¥￥]", line, re.IGNORECASE) and "HKD" not in line.upper():
+        # bare yen mark without HKD — treat as JPY; HKD lines often use $ 
+        currency = "JPY" if re.search(r"\bJPY\b", line, re.IGNORECASE) else "HKD"
+    elif re.search(r"\bHKD\b", line, re.IGNORECASE) or "$" in line or "¥" in line or "￥" in line:
+        currency = "HKD"
+    else:
+        currency = "HKD"
+    return amount, currency
+
+
+def _inventory_where(prefix: str, line: str) -> str:
+    key = prefix.strip().upper()
+    if key in {"J1", "J2"}:
+        # auction.marketplace is varchar(32) — keep a short shop code.
+        return "facebook"
+    if key == "DISCOGS" or _INVENTORY_DISCOGS.match(line):
+        return "discogs"
+    return "log"
+
+
+def _inventory_multiartist_purchase(
+    line: str,
+    *,
+    index: int,
+    seen: dict[str, int],
+) -> ParsedPurchase | None:
+    """One VA/comp line from the multi-artist HKD block (O49 / L9 / LP5874…)."""
+
+    cleaned = re.sub(r"\s+", " ", line).strip()
+    if not cleaned:
+        return None
+    package = parse_informal_seller_list(
+        cleaned,
+        currency="HKD",
+        shop="facebook",
+    )
+    lot_line = package.lines[0] if package.lines else None
+    sku = ""
+    title = cleaned
+    amount: Decimal | None = None
+    media = ""
+    cover = ""
+    if lot_line is not None:
+        sku = str(lot_line.seller_sku or lot_line.catalog_number or "").strip()
+        title = str(lot_line.title or "").strip() or cleaned
+        amount = lot_line.list_amount
+        media = str(lot_line.condition_media or "").strip()
+        cover = str(lot_line.condition_cover or media).strip()
+    else:
+        match = _MULTI_ARTIST_SKU.match(cleaned)
+        if match is None:
+            return None
+        sku = match.group(1).strip()
+        rest = match.group(2).strip()
+        amount, _currency = _inventory_money(cleaned)
+        title = _INVENTORY_MONEY.sub(" ", rest)
+        title = re.sub(
+            r"\s+(近?\d{1,3}成新|全新)\s*$",
+            "",
+            title,
+        ).strip(" ,")
+        hint = re.search(r"(近?\d{1,3}成新|全新)", cleaned)
+        grade = hk_condition_to_grade(hint.group(1) if hint else "")
+        media = grade or ""
+        cover = media
+    # Truncated "… 9" (meant 9成新) must not become a $9 price.
+    if amount is not None and not re.search(r"[\$¥￥]|HKD|USD|JPY", cleaned, re.I):
+        amount = None
+        title = re.sub(r"\s+\d{1,3}\s*$", "", title).strip()
+    if not sku and not title:
+        return None
+    purchase = logged_purchase(
+        where="facebook",
+        catalog=sku,
+        title=title or sku,
+        paid=amount,
+        currency="HKD" if amount is not None else "HKD",
+        paid_on=None,
+    )
+    if purchase is None:
+        return None
+    seen[purchase.external_id] = seen.get(purchase.external_id, 0) + 1
+    copy_number = seen[purchase.external_id]
+    if copy_number > 1:
+        purchase = replace(
+            purchase,
+            external_id=f"{purchase.external_id}:{copy_number}",
+        )
+    note_bits = [
+        "Artist: Multi-artist",
+        "Jerry Facebook multi-artist",
+        f"Seller SKU {sku}".strip(),
+    ]
+    if lot_line and lot_line.condition_hint:
+        note_bits.append(lot_line.condition_hint)
+    return replace(
+        purchase,
+        seller="teresatengpage2004",
+        artist_name="Multi-artist",
+        condition_media=media,
+        condition_cover=cover,
+        billing_note=" · ".join(bit for bit in note_bits if bit),
+        completeness_notes=(
+            "Multi-artist / VA compilation from Jerry Facebook list."
+        ),
+    )
+
+
+# Jerry Facebook Marketplace settlements (PayPal goods + optional shipping).
+# Round 1: negotiated 6200 + 10% = 6820 HKD. Round 2 + multi-artist:
+# negotiated 4300 + 10% = 4730 HKD goods, plus 運費 1476 HKD.
+_JERRY_LIST_ROUND1: dict[str, Decimal] = {
+    "第五集": Decimal("530"),
+    "第十二集": Decimal("470"),
+    "幾時再回頭": Decimal("380"),
+    "第二集": Decimal("760"),
+    "第三集": Decimal("650"),
+    "愛情123": Decimal("650"),
+    "把愛埋藏": Decimal("290"),
+    "島國情歌第八集": Decimal("2940"),
+    "第八集": Decimal("2940"),
+}
+_JERRY_LIST_ROUND2: dict[str, Decimal] = {
+    "o2": Decimal("590"),
+    "cy-1001": Decimal("590"),
+    "cy1001": Decimal("590"),
+    "蔓莉": Decimal("590"),
+    "o25": Decimal("470"),
+    "ls-3082": Decimal("470"),
+    "ls3082": Decimal("470"),
+    "忘不了": Decimal("470"),
+    "o36": Decimal("260"),
+    "ls-2214": Decimal("260"),
+    "ls2214": Decimal("260"),
+    "轟動": Decimal("260"),
+    "o49": Decimal("180"),
+    "迷人歌聲": Decimal("180"),
+    "l9": Decimal("180"),
+    "彩雲飛": Decimal("180"),
+    "l10": Decimal("650"),
+    "暢銷歌曲第五集": Decimal("650"),
+    "lflp9": Decimal("650"),
+    "l11": Decimal("210"),
+    "麗風之星": Decimal("210"),
+    "l43": Decimal("260"),
+    "水漣漪": Decimal("260"),
+    "l44": Decimal("290"),
+    "近水樓台": Decimal("290"),
+    "lp5874": Decimal("90"),
+    "寶麗星5": Decimal("90"),
+    "lp6077": Decimal("120"),
+    "寶麗星3": Decimal("120"),
+    "lp6337": Decimal("120"),
+    "寶麗星7": Decimal("120"),
+    "lp6374": Decimal("140"),
+    "紅歌星": Decimal("140"),
+}
+
+
+def _jerry_list_amount(
+    purchase: ParsedPurchase,
+    table: dict[str, Decimal],
+) -> Decimal | None:
+    """Match a Facebook copy to its seller sticker by SKU / title token."""
+
+    catalog = (
+        str(purchase.catalog_number or "")
+        .casefold()
+        .replace(" ", "")
+        .replace("-", "")
+    )
+    external = str(purchase.external_id or "")
+    sku_from_id = ""
+    if external.lower().startswith("log:"):
+        sku_from_id = external.split(":", 2)[1].casefold().replace("-", "")
+    title = str(purchase.title or "")
+    # Prefer exact catalog / log SKU — never scan settlement notes for short
+    # codes like l10 (they match inside ``PayPal10%``).
+    sku_keys = {
+        token.casefold().replace(" ", "").replace("-", ""): amount
+        for token, amount in table.items()
+        if re.fullmatch(r"[a-z]{0,4}\d{1,6}[a-z]?", token.casefold().replace("-", ""))
+    }
+    for key in (catalog, sku_from_id):
+        if key and key in sku_keys:
+            return sku_keys[key]
+    # Title / Chinese album tokens only (第十二集 before 第二集).
+    title_fold = title.casefold().replace(" ", "").replace("-", "")
+    for token, amount in sorted(
+        table.items(),
+        key=lambda item: (-len(item[0]), item[0]),
+    ):
+        key = token.casefold().replace(" ", "").replace("-", "")
+        if not key or key in sku_keys:
+            continue
+        if key in title_fold:
+            return amount
+    if purchase.paid_amount is not None and purchase.paid_amount > 0:
+        return purchase.paid_amount
+    return None
+
+
+def apply_jerry_facebook_settlements(
+    purchases: Sequence[ParsedPurchase],
+) -> list[ParsedPurchase]:
+    """Keep Jerry sticker prices; record negotiated PayPal lot totals in notes.
+
+    Each copy keeps the seller's original list HKD. The asked-for discount and
+    PayPal 10% live on the lot note only — e.g. round 2 is ``$4300+10%=$4730``
+    goods plus 運費 ``$1476``, not a rewrite of every line price.
+    """
+
+    rows = list(purchases)
+    round1_idx = [
+        i
+        for i, row in enumerate(rows)
+        if str(row.source or "").casefold() == "facebook"
+        and "round 1" in str(row.billing_note or "").casefold()
+    ]
+    round2_idx = [
+        i
+        for i, row in enumerate(rows)
+        if str(row.source or "").casefold() == "facebook"
+        and (
+            "round 2" in str(row.billing_note or "").casefold()
+            or "multi-artist" in str(row.billing_note or "").casefold()
+            or str(row.artist_name or "").casefold() == "multi-artist"
+        )
+    ]
+
+    def _settle(
+        indices: list[int],
+        *,
+        list_table: dict[str, Decimal],
+        merchandise: Decimal,
+        fee_percent: Decimal,
+        shipping: Decimal,
+        paid_on: date,
+        delivered_on: date,
+        round_label: str,
+    ) -> None:
+        if not indices:
+            return
+        stickers: list[Decimal] = []
+        for index in indices:
+            weight = _jerry_list_amount(rows[index], list_table)
+            stickers.append(weight if weight is not None else Decimal("0"))
+        goods_total = (
+            merchandise * (Decimal("100") + fee_percent) / Decimal("100")
+        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        fee_amount = (goods_total - merchandise).quantize(
+            Decimal("0.01"),
+            rounding=ROUND_HALF_UP,
+        )
+        list_subtotal = sum(stickers)
+        for offset, index in enumerate(indices):
+            row = rows[index]
+            list_amount = stickers[offset]
+            ship_share = package_charge_share(
+                list_amount if list_amount > 0 else None,
+                list_subtotal if list_subtotal > 0 else None,
+                shipping if shipping > 0 else None,
+            )
+            fee_share = package_charge_share(
+                list_amount if list_amount > 0 else None,
+                list_subtotal if list_subtotal > 0 else None,
+                fee_amount if fee_amount > 0 else None,
+            )
+            # Multiline charge lines so copy_costs / Spend can read Shipping
+            # and PayPal fee shares the same way as eBay bills.
+            note_lines = [
+                f"Jerry Facebook lot {round_label} (teresatengpage2004)",
+                f"List {list_amount} HKD (seller sticker)",
+                (
+                    f"Lot discount negotiated {merchandise} HKD + PayPal "
+                    f"{fee_percent}% = {goods_total} HKD "
+                    f"(${merchandise}+{fee_percent}%=${goods_total})"
+                ),
+            ]
+            if list_subtotal > 0:
+                note_lines.append(f"Lot list subtotal {list_subtotal} HKD")
+            if ship_share is not None:
+                note_lines.append(f"Shipping {ship_share} HKD")
+            if fee_share is not None:
+                note_lines.append(f"Service fee {fee_share} HKD")
+            if shipping > 0:
+                note_lines.append(f"Package shipping {shipping} HKD")
+                note_lines.append(
+                    f"Lot PayPal goods + shipping = {goods_total + shipping} HKD"
+                )
+            prior = str(row.billing_note or "")
+            extras: list[str] = []
+            for extra in re.split(r"\s*·\s*|\n+", prior):
+                bit = extra.strip()
+                if not bit:
+                    continue
+                if bit.startswith(
+                    (
+                        "Jerry Facebook",
+                        "List ",
+                        "Lot discount",
+                        "Lot list",
+                        "Shipping ",
+                        "Service fee ",
+                        "Package shipping ",
+                        "Lot PayPal",
+                        "Negotiated ",
+                        "Allocated ",
+                    )
+                ):
+                    continue
+                if bit.startswith("Artist:"):
+                    note_lines.insert(0, bit)
+                    continue
+                if bit.startswith("Seller SKU"):
+                    extras.append(bit)
+                    continue
+                if re.search(r"成新|全新", bit) and bit not in extras:
+                    extras.append(bit)
+            note_lines.extend(extras)
+            artist = row.artist_name
+            if "multi-artist" in prior.casefold() or (
+                str(artist or "").casefold() == "multi-artist"
+            ):
+                artist = "Multi-artist"
+            rows[index] = replace(
+                row,
+                # Keep the seller's original sticker — discount is lot-level.
+                paid_amount=list_amount if list_amount > 0 else row.paid_amount,
+                paid_currency="HKD",
+                paid_on=paid_on,
+                delivered_on=delivered_on,
+                seller="teresatengpage2004",
+                artist_name=artist or row.artist_name,
+                billing_note="\n".join(note_lines),
+                package_item=list_subtotal if list_subtotal > 0 else None,
+                package_shipping=shipping if shipping > 0 else None,
+                package_total=(
+                    (goods_total + shipping) if shipping > 0 else goods_total
+                ),
+            )
+
+    _settle(
+        round1_idx,
+        list_table=_JERRY_LIST_ROUND1,
+        merchandise=Decimal("6200"),
+        fee_percent=Decimal("10"),
+        shipping=Decimal("0"),
+        paid_on=date(2026, 10, 15),
+        delivered_on=date(2026, 10, 19),
+        round_label="round 1",
+    )
+    _settle(
+        round2_idx,
+        list_table=_JERRY_LIST_ROUND2,
+        merchandise=Decimal("4300"),
+        fee_percent=Decimal("10"),
+        shipping=Decimal("1476"),
+        paid_on=date(2026, 10, 23),
+        delivered_on=date(2026, 11, 2),
+        round_label="round 2",
+    )
+    return rows
+
+
+def parse_collection_inventory(raw: str) -> ParseResult:
+    """Parse a year-by-year Teresa collection inventory (Jerry J1/J2, Discogs, …)."""
+
+    text = raw.lstrip("﻿").strip()
+    if not text or not _inventory_looks_like(text):
+        return ParseResult(source="", purchases=(), note="")
+
+    purchases: list[ParsedPurchase] = []
+    seen: dict[str, int] = {}
+    in_multiartist = False
+    multi_index = 0
+    for original in text.splitlines():
+        line = original.strip()
+        if not line:
+            continue
+        if _INVENTORY_YEAR.match(line):
+            in_multiartist = False
+            continue
+        if _MULTI_ARTIST_HEADER.search(line) or line.lower().startswith(
+            "and the mulitiartist"
+        ) or line.lower().startswith("and the multiartist"):
+            in_multiartist = True
+            continue
+        if line.startswith("(") and "negotated" in line.casefold():
+            continue
+        if line.startswith("(") and "negotiated" in line.casefold():
+            continue
+
+        if in_multiartist:
+            multi_index += 1
+            purchase = _inventory_multiartist_purchase(
+                line,
+                index=multi_index,
+                seen=seen,
+            )
+            if purchase is not None:
+                purchases.append(purchase)
+            continue
+
+        prefix = ""
+        lot = _INVENTORY_LOT.match(line)
+        if lot:
+            prefix = lot.group(1)
+            line = line[lot.end() :].strip()
+        elif _INVENTORY_DISCOGS.match(line):
+            prefix = "DISCOGS"
+            line = _INVENTORY_DISCOGS.sub("", line).strip()
+
+        where = _inventory_where(prefix, original)
+        for piece in _inventory_split_copies(line):
+            amount, currency = _inventory_money(piece)
+            # Drop explicit prices before catalog detection so HKD $2940
+            # cannot become part of the catno.
+            title = _INVENTORY_MONEY.sub(" ", piece)
+            title = re.sub(r"\s+", " ", title).strip(" ,")
+            if not title:
+                continue
+            row_where = where
+            if "from discogs" in piece.casefold() and row_where in {"log", "Collection inventory"}:
+                row_where = "discogs"
+            catalog = catalog_token(title=title)
+            purchase = logged_purchase(
+                where=row_where,
+                catalog=catalog or "",
+                title=title,
+                paid=amount,
+                currency=currency if amount is not None else "USD",
+                paid_on=None,
+            )
+            if purchase is None:
+                continue
+            seen[purchase.external_id] = seen.get(purchase.external_id, 0) + 1
+            copy_number = seen[purchase.external_id]
+            if copy_number > 1:
+                purchase = replace(
+                    purchase,
+                    external_id=f"{purchase.external_id}:{copy_number}",
+                )
+            # Preserve Jerry seller handle on Facebook rows.
+            if prefix.upper() in {"J1", "J2"}:
+                round_label = "round 1" if prefix.upper() == "J1" else "round 2"
+                hint = re.search(r"(近?\d{1,3}成新|全新)", piece)
+                grade = hk_condition_to_grade(hint.group(1) if hint else "")
+                note = f"Jerry Facebook lot {round_label} (teresatengpage2004)"
+                if hint:
+                    note = f"{note} · {hint.group(1)}"
+                # Operator-confirmed ship / delivery for Jerry batches.
+                if prefix.upper() == "J1":
+                    paid_on = date(2026, 10, 15)
+                    delivered_on = date(2026, 10, 19)
+                else:
+                    paid_on = date(2026, 10, 23)
+                    delivered_on = date(2026, 11, 2)
+                purchase = replace(
+                    purchase,
+                    seller="teresatengpage2004",
+                    billing_note=note,
+                    condition_media=grade or purchase.condition_media,
+                    condition_cover=grade or purchase.condition_cover,
+                    paid_on=paid_on,
+                    delivered_on=delivered_on,
+                )
+            purchases.append(purchase)
+
+    if not purchases:
+        return ParseResult(
+            source="inventory",
+            purchases=(),
+            note="No inventory rows were recognized.",
+        )
+    settled = apply_jerry_facebook_settlements(purchases)
+    return ParseResult(
+        source="inventory",
+        purchases=tuple(settled),
+        note=f"Parsed {len(settled)} row(s) from collection inventory.",
+    )
+
+
 def parse_purchase_export(raw: str) -> ParseResult:
     """Read one saved order page or a pasted table."""
 
@@ -2047,9 +2668,17 @@ def parse_purchase_export(raw: str) -> ParseResult:
     if not text:
         return ParseResult(source="", purchases=(), note="")
 
+    logged = _parse_logged_export(text)
+    if logged is not None:
+        return logged
+
     from_csv = _parse_csv(text)
     if from_csv is not None:
         return from_csv
+
+    inventory = parse_collection_inventory(text)
+    if inventory.purchases:
+        return inventory
 
     source = detect_purchase_source(text)
     if source == "ebay":
@@ -3128,7 +3757,40 @@ _ORDER_TOTAL_IN_NOTE = re.compile(
     r"Order total\s+(?:US\s*\$\s*)?(-?[0-9][0-9,]*(?:\.[0-9]+)?)",
     re.IGNORECASE,
 )
-_MONEY_CODE = r"(SEK|USD|EUR|GBP|JPY|HKD|TWD)"
+_MONEY_CODE = r"(?:SEK|USD|EUR|GBP|JPY|HKD|TWD|CAD)"
+
+
+def _labeled_money(label: str, plain: str) -> tuple[Decimal, str] | None:
+    """Pull amount + currency from a Discogs/eBay money line.
+
+    Accepts ``SEK 500.00``, ``$49.00``, ``€59.46``, ``CA$150.00``, ``¥2,200``.
+    """
+
+    window = rf"{label}[^\n]{{0,100}}"
+    patterns = (
+        (
+            rf"{window}?\b({_MONEY_CODE})\s*([0-9][0-9,]*(?:\.[0-9]{{2}})?)",
+            None,
+        ),
+        (rf"{window}?CA\$\s*([0-9][0-9,]*(?:\.[0-9]{{2}})?)", "CAD"),
+        (rf"{window}?€\s*([0-9][0-9,]*(?:\.[0-9]{{2}})?)", "EUR"),
+        (rf"{window}?[¥￥]\s*([0-9][0-9,]*(?:\.[0-9]{{2}})?)", "JPY"),
+        (rf"{window}?\$\s*([0-9][0-9,]*(?:\.[0-9]{{2}})?)", "USD"),
+    )
+    for pattern, fixed_currency in patterns:
+        match = re.search(pattern, plain, re.IGNORECASE)
+        if match is None:
+            continue
+        if fixed_currency is None:
+            amount = _decimal(match.group(2))
+            currency = match.group(1).upper()
+        else:
+            amount = _decimal(match.group(1))
+            currency = fixed_currency
+        if amount is None:
+            continue
+        return amount, currency
+    return None
 
 
 def _ebay_detail_amounts(chunk: str) -> dict[str, Decimal | None]:
@@ -3553,75 +4215,319 @@ def _ebay_detail_rows(plain: str) -> list[ParsedPurchase]:
     ]
 
 
+def _discogs_shipping_refund(plain: str) -> Decimal | None:
+    """Discogs ``Shipping Refund -$4.00`` — always returned as a negative cut."""
+
+    match = re.search(
+        r"(?i)shipping\s+refund[^\n]{0,80}?"
+        r"(?:(?P<code>" + _MONEY_CODE + r")\s*)?"
+        r"(?P<sign>-)?\s*"
+        r"(?:CA\$|US\$|€|¥|￥|\$)?\s*"
+        r"(?P<amount>[0-9][0-9,]*(?:\.[0-9]{2})?)",
+        plain,
+    )
+    if match is None:
+        return None
+    amount = _decimal(match.group("amount"))
+    if amount is None or amount == 0:
+        return None
+    # Printed amount is the cut; force negative even when the page omits '-'.
+    return -abs(amount)
+
+
+def _discogs_grade(raw: str) -> str | None:
+    """Map Discogs ``Near Mint (NM or M-)`` lines to a Goldmine grade token."""
+
+    text = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if not text:
+        return None
+    paren = re.search(
+        r"\((NM(?:\s+or\s+M-)?|M|VG\+\+|VG\+|VG|G\+|G|F|P)\)",
+        text,
+        re.IGNORECASE,
+    )
+    if paren:
+        token = re.split(r"\s+or\s+", paren.group(1), flags=re.IGNORECASE)[0]
+        return token.upper().replace("VG++", "VG++")
+    lowered = text.casefold()
+    mapping = (
+        ("near mint", "NM"),
+        ("mint", "M"),
+        ("very good plus", "VG+"),
+        ("very good", "VG"),
+        ("good plus", "G+"),
+        ("good", "G"),
+        ("fair", "F"),
+        ("poor", "P"),
+    )
+    for needle, grade in mapping:
+        if needle in lowered:
+            return grade
+    return None
+
+
+def _discogs_pack_from_notes(notes: str) -> dict[str, Any]:
+    """Infer insert / poster / obi presence from the seller description."""
+
+    text = str(notes or "")
+    lowered = text.casefold()
+    out: dict[str, Any] = {"seller_notes": text.strip()[:2000]}
+    if re.search(r"\bobi\b|帯", lowered):
+        missing = bool(re.search(r"no obi|without obi|missing obi|obi\s*[:：]?\s*n/?a", lowered))
+        out["obi"] = not missing
+    if re.search(r"\bposter\b|ポスター|ピンナップ|pin-?up", lowered):
+        missing = bool(
+            re.search(r"no poster|without poster|missing poster|poster not included", lowered)
+        )
+        out["poster_present"] = not missing
+    if re.search(r"\binsert\b|lyric\s*sheet|booklet|歌詞", lowered):
+        missing = bool(
+            re.search(
+                r"no insert|without insert|missing insert|insert not included|"
+                r"no booklet|without booklet|missing booklet",
+                lowered,
+            )
+        )
+        out["insert_present"] = not missing
+    facts: list[str] = []
+    if out.get("insert_present") is True:
+        facts.append("Insert included (Discogs seller notes).")
+    if out.get("poster_present") is True:
+        facts.append("Poster included (Discogs seller notes).")
+    if out.get("obi") is True:
+        facts.append("Obi included (Discogs seller notes).")
+    if facts:
+        out["completeness_notes"] = " ".join(facts)
+    return out
+
+
+def _discogs_order_meta(plain: str) -> dict[str, Any]:
+    """Order id, created/last-activity dates, and seller username."""
+
+    meta: dict[str, Any] = {}
+    order = re.search(
+        r"(?i)\border\s*#\s*([0-9]+(?:-[0-9]+)?)",
+        plain,
+    )
+    if order:
+        meta["order_id"] = order.group(1)
+    created = re.search(
+        r"(?i)\bcreated\b\s*[:：]?\s*([A-Za-z]+\s+\d{1,2},\s*\d{4})",
+        plain,
+    )
+    if created:
+        meta["paid_on"] = _date(created.group(1))
+    activity = re.search(
+        r"(?i)\blast\s+activity\b\s*[:：]?\s*([A-Za-z]+\s+\d{1,2},\s*\d{4})",
+        plain,
+    )
+    if activity:
+        meta["delivered_on"] = _date(activity.group(1))
+    seller = re.search(
+        r"(?i)(?:^|\n)\s*seller\s*[:：]\s*([A-Za-z0-9._-]{3,40})\b",
+        plain,
+    )
+    if seller is None:
+        # Sidebar often prints the username alone above rating percentages.
+        seller = re.search(
+            r"(?i)(?:^|\n)\s*([A-Za-z][A-Za-z0-9._-]{2,39})\s*\n\s*\d{1,3}(?:\.\d)?%\s*positive",
+            plain,
+        )
+    if seller:
+        meta["seller"] = seller.group(1).strip()
+    return meta
+
+
 def _discogs_rows(raw: str) -> list[ParsedPurchase]:
-    """Read a Discogs marketplace order: item, shipping, and tax."""
+    """Read a Discogs marketplace order: item, shipping, tax, grades, pack."""
 
     plain = _plain_text(raw)
+    # Prefer the item line; fall back to Subtotal when Discogs only prints one.
+    item = _labeled_money(r"(?:Item\s+Price|Price)", plain)
     subtotal = _labeled_money(r"Subtotal", plain)
-    if subtotal is None:
+    amount_currency = item or subtotal
+    if amount_currency is None:
         return []
-    amount, currency = subtotal
-    shipping = _labeled_money(r"Shipping", plain)
+    amount, currency = amount_currency
+    shipping_refund = _discogs_shipping_refund(plain)
+    # Drop refund lines before reading Shipping so "Shipping Refund" cannot win.
+    shipping_plain = re.sub(
+        r"(?im)^[^\n]*shipping\s+refund[^\n]*$",
+        "",
+        plain,
+    )
+    shipping = _labeled_money(r"Shipping", shipping_plain)
     tax = _labeled_money(r"\bTax\b", plain)
-    total = _labeled_money(r"(?<!Sub)Total", plain)
-    order_id = re.search(r"(?m)^\s*(\d{6,})\s*$", plain)
-    title = _discogs_title(plain)
-    identity = order_id.group(1) if order_id else _plain_amount(amount)
+    total = _labeled_money(r"(?<!Sub)(?<!Order )Total", plain)
+    if total is None:
+        total = _labeled_money(r"Total", plain)
+    # Net postage after a Discogs shipping refund so Spend lands on Order total.
+    if shipping is not None and shipping_refund is not None:
+        net_ship = (shipping[0] + shipping_refund).quantize(Decimal("0.01"))
+        shipping = (net_ship, shipping[1])
+    meta = _discogs_order_meta(plain)
+    title, catalog = _discogs_title_and_catalog(plain)
+    media_line = re.search(
+        r"(?i)media\s*condition\s*[:：]\s*([^\n]+)",
+        plain,
+    )
+    sleeve_line = re.search(
+        r"(?i)sleeve\s*condition\s*[:：]\s*([^\n]+)",
+        plain,
+    )
+    condition_media = _discogs_grade(media_line.group(1) if media_line else "")
+    condition_cover = _discogs_grade(sleeve_line.group(1) if sleeve_line else "")
+    notes_match = re.search(
+        r"(?i)(?:seller(?:'s)?\s+(?:description|notes)|description)\s*[:：]?\s*(.+?)(?=\n\s*(?:subtotal|shipping|tax|total|buyer|timeline|accepted)\b|\Z)",
+        plain,
+        re.DOTALL,
+    )
+    seller_notes = ""
+    if notes_match:
+        seller_notes = re.sub(r"\s+", " ", notes_match.group(1)).strip()[:2000]
+    pack = _discogs_pack_from_notes(seller_notes)
+    order_id = str(meta.get("order_id") or "").strip()
+    item_id = re.search(r"(?m)^\s*(\d{7,})\s*$", plain)
+    identity = order_id or (item_id.group(1) if item_id else _plain_amount(amount))
+    seller = str(meta.get("seller") or "").strip() or "Discogs"
+    note = _charge_note(
+        (
+            ("Shipping", None if shipping is None else shipping[0]),
+            ("Tax", None if tax is None else tax[0]),
+            ("Order total", None if total is None else total[0]),
+        ),
+        currency,
+    )
+    if condition_media or condition_cover:
+        note = (
+            f"{note}\n"
+            f"Media {condition_media or '—'} · Sleeve {condition_cover or '—'}"
+        ).strip()
+    if seller_notes:
+        note = f"{note}\nSeller notes: {seller_notes[:500]}".strip()
     return [
         ParsedPurchase(
             source="discogs",
             external_id=identity,
             title=title,
-            seller="Discogs",
+            seller=seller,
             paid_amount=amount,
             paid_currency=currency,
-            paid_on=None,
-            catalog_number=catalog_token(title=title),
-            billing_note=_charge_note(
-                (
-                    ("Shipping", None if shipping is None else shipping[0]),
-                    ("Tax", None if tax is None else tax[0]),
-                    ("Order total", None if total is None else total[0]),
-                ),
-                currency,
-            ),
+            paid_on=meta.get("paid_on"),
+            catalog_number=catalog,
+            billing_note=note,
+            order_id=order_id,
+            package_item=amount,
+            package_shipping=None if shipping is None else shipping[0],
+            package_tax=None if tax is None else tax[0],
+            package_total=None if total is None else total[0],
+            delivered_on=meta.get("delivered_on"),
+            condition_media=condition_media or "",
+            condition_cover=condition_cover or "",
+            insert_present=pack.get("insert_present"),
+            poster_present=pack.get("poster_present"),
+            obi=pack.get("obi"),
+            completeness_notes=str(pack.get("completeness_notes") or ""),
+            seller_notes=seller_notes,
         )
     ]
 
 
-def _labeled_money(label: str, plain: str) -> tuple[Decimal, str] | None:
-    match = re.search(
-        rf"{label}[^\n]{{0,80}}?\b{_MONEY_CODE}\s*([0-9][0-9,]*(?:\.[0-9]{{2}})?)",
-        plain,
-        re.IGNORECASE,
-    )
-    if match is None:
-        return None
-    amount = _decimal(match.group(2))
-    if amount is None:
-        return None
-    return amount, match.group(1).upper()
+def _discogs_title_and_catalog(plain: str) -> tuple[str, str | None]:
+    """Prefer the release title line; catalog from title or label – catno."""
 
-
-def _discogs_title(plain: str) -> str:
     kept: list[str] = []
     for line in plain.splitlines():
         cleaned = re.sub(r"\s+", " ", line).strip()
         if len(cleaned) < 4:
             continue
         if re.search(
-            r"subtotal|shipping|\btax\b|\btotal\b|condition|^price$|^item$|^id$",
+            r"subtotal|shipping|\btax\b|\btotal\b|condition|^price$|^item$|^id$|"
+            r"^created\b|^last activity\b|^seller\b|^buyer\b|payment sent|"
+            r"order #|%\s*positive",
             cleaned,
             re.IGNORECASE,
         ):
             continue
         kept.append(cleaned)
+    title = ""
+    catalog: str | None = None
+
+    def _release_title_line(line: str) -> bool:
+        return bool(
+            re.search(
+                r"\([^)]*\b(?:LP|Album|EP|12\"|7\"|Comp|Gat)",
+                line,
+                re.IGNORECASE,
+            )
+            or (
+                re.search(r"[\u4e00-\u9fff\u3040-\u30ff]", line)
+                and re.search(r"\s[-–—]\s", line)
+            )
+        )
+
     for line in kept:
-        if catalog_token(title=line):
-            return line[:180]
-    if not kept:
-        return ""
-    return max(kept, key=len)[:180]
+        if not _release_title_line(line):
+            continue
+        token = catalog_token(title=line)
+        title = line[:180]
+        catalog = token
+        break
+    if not title:
+        for line in kept:
+            token = catalog_token(title=line)
+            if token:
+                title = line[:180]
+                catalog = token
+                break
+    if not title and kept:
+        title = max(kept, key=len)[:180]
+        catalog = catalog_token(title=title)
+    # Label – catno on its own line (Yeu Jow Record - AWK-014).
+    # Discogs may list several: "Polydor – MRM 1005, 2488 666" → prefer MRM 1005.
+    if not catalog:
+        for line in kept:
+            if _release_title_line(line):
+                continue
+            after_dash = re.search(r"[-–—]\s*(.+)$", line)
+            if after_dash is None:
+                continue
+            for part in after_dash.group(1).split(","):
+                chunk = part.strip()
+                if not chunk:
+                    continue
+                # Prefer letter+digit catalog tokens over bare numeric barcodes.
+                if not re.search(r"[A-Za-z].*\d|\d.*[A-Za-z]", chunk):
+                    continue
+                token = catalog_token(catalog_number=chunk)
+                if token:
+                    catalog = token
+                    if not title:
+                        title = line[:180]
+                    break
+            if catalog:
+                break
+        if not catalog:
+            for line in kept:
+                if _release_title_line(line):
+                    continue
+                label_cat = re.search(
+                    r"[-–—]\s*([A-Z0-9][A-Z0-9 ./-]{1,20})$",
+                    line,
+                    re.IGNORECASE,
+                )
+                if label_cat:
+                    catalog = catalog_token(catalog_number=label_cat.group(1)) or catalog
+                    if catalog and not title:
+                        title = line[:180]
+                    break
+    return title, catalog
+
+
+def _discogs_title(plain: str) -> str:
+    title, _catalog = _discogs_title_and_catalog(plain)
+    return title
+
 
 
 def _charge_note(
@@ -3737,6 +4643,38 @@ def note_order_total(note: str) -> Decimal | None:
     return _decimal(match.group(1))
 
 
+def merge_billing_note_blanks(existing: str, bill: str) -> str:
+    """Keep existing note; append only cost lines the shelf is still missing.
+
+    Never replaces amounts already printed (blanks-only Apply pending).
+    """
+
+    current = str(existing or "").strip()
+    incoming = str(bill or "").strip()
+    if not incoming:
+        return current
+    if not current:
+        return incoming
+    have = copy_costs(current)
+    want = copy_costs(incoming)
+    currency = copy_cost_currency(incoming) or copy_cost_currency(current) or "USD"
+    additions: list[str] = []
+    for key, label in _COPY_COST:
+        if have.get(key) is not None:
+            continue
+        amount = want.get(key)
+        if amount is None:
+            continue
+        additions.append(f"{label} {_plain_amount(amount)} {currency}")
+    if note_order_total(current) is None:
+        order_total = note_order_total(incoming)
+        if order_total is not None:
+            additions.append(f"Order total {_plain_amount(order_total)} {currency}")
+    if not additions:
+        return current
+    return f"{current}\n" + "\n".join(additions)
+
+
 def copy_refund(
     note: str,
     *,
@@ -3763,16 +4701,38 @@ def copy_refund(
     return None
 
 
+_INLINE_COST = re.compile(
+    r"(?P<label>International shipping|Domestic shipping|Plan fee|Service fee|"
+    r"Shipping|Tax included|Tax|Customs clearance|Customs|Discount|Refund)"
+    r"\s+(?P<amount>-?[0-9][0-9,]*(?:\.[0-9]+)?)"
+    r"(?:\s+(?P<currency>[A-Za-z]{3}))?",
+    re.IGNORECASE,
+)
+
+
 def copy_costs(note: str) -> dict[str, Decimal | None]:
     """Per-copy charges already assigned on a bill. Package totals stay in the note."""
 
     found: dict[str, Decimal | None] = {key: None for key, _label in _COPY_COST}
-    for line in note.splitlines():
-        match = _matched_copy_cost(line)
+    # Middot Jerry notes and pasted one-liners still carry Shipping / Tax.
+    chunks: list[str] = []
+    for line in (note or "").splitlines():
+        chunks.extend(part.strip() for part in re.split(r"\s*·\s*", line) if part.strip())
+    for chunk in chunks:
+        match = _matched_copy_cost(chunk)
         if match is None:
-            continue
-        key = _COST_KEYS[match.group("label").lower()]
-        amount = _decimal(match.group("amount"))
+            # Allow trailing context: ``Shipping 1476 HKD (package, fixed)``.
+            match = _INLINE_COST.search(chunk)
+            if match is None or chunk.casefold().startswith("package "):
+                continue
+            label = match.group("label").lower()
+            if label not in _COST_KEYS:
+                continue
+            key = _COST_KEYS[label]
+            amount = _decimal(match.group("amount"))
+        else:
+            key = _COST_KEYS[match.group("label").lower()]
+            amount = _decimal(match.group("amount"))
         if amount is None:
             continue
         current = found[key]
@@ -3873,12 +4833,18 @@ def buyee_package_display_lines(
     """
 
     by_label = dict(buyee_invoice_lines(note))
-    intl_share = package_charge_share(paid, package_item, package_shipping)
-    if intl_share is not None:
-        by_label["International"] = intl_share
-    customs_share = package_charge_share(paid, package_item, package_tax)
-    if customs_share is not None:
-        by_label["Customs"] = customs_share
+    # Keep an explicit International / Customs line from the invoice. Only
+    # fall back to a package share when the note never printed that fee —
+    # overwriting 3,900 intl with a combined 4,085 package total double-counted
+    # domestic into Spend / Landed.
+    if "International" not in by_label:
+        intl_share = package_charge_share(paid, package_item, package_shipping)
+        if intl_share is not None:
+            by_label["International"] = intl_share
+    if "Customs" not in by_label:
+        customs_share = package_charge_share(paid, package_item, package_tax)
+        if customs_share is not None:
+            by_label["Customs"] = customs_share
     if not by_label:
         return ()
     order = (

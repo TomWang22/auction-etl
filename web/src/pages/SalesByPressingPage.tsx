@@ -1,15 +1,23 @@
 import { useEffect, useMemo, useState } from 'react'
-import type { ChangeEvent, FormEvent } from 'react'
+import type { FormEvent } from 'react'
 import type { ColDef, ICellRendererParams } from 'ag-grid-community'
 import BarChart from '../components/BarChart'
 import DataGrid from '../components/DataGrid'
 import DistributionChart from '../components/DistributionChart'
-import ScatterChart from '../components/ScatterChart'
+import PriceHistoryChart from '../components/PriceHistoryChart'
+import type { PriceHistoryPoint } from '../components/PriceHistoryChart'
 import Tabs from '../components/Tabs'
 import ThumbCell from '../components/ThumbCell'
 import { fetchJson, qs } from '../lib/api'
 import type { Row } from '../lib/api'
+import { mediaTypeLabel } from '../lib/reviewNav'
 import { extractRows, formatCell } from '../lib/rows'
+
+import {
+  readDisplayCurrency,
+  writeDisplayCurrency,
+  type DisplayCurrency,
+} from '../lib/displayCurrency'
 
 const ANALYSIS_TABS = [
   { id: 'history', label: 'Price history' },
@@ -21,37 +29,115 @@ const ANALYSIS_TABS = [
 
 type AnalysisTab = (typeof ANALYSIS_TABS)[number]['id']
 
-const marketplaceColumns: ColDef[] = [
-  { field: 'marketplace', headerName: 'Marketplace', flex: 1, minWidth: 140 },
-  { field: 'sales', headerName: 'Sales', width: 90 },
-  { field: 'minimum', headerName: 'Minimum (USD)', width: 130, valueFormatter: (p) => money(p.value) },
-  { field: 'median', headerName: 'Median (USD)', width: 120, valueFormatter: (p) => money(p.value) },
-  { field: 'average', headerName: 'Average (USD)', width: 130, valueFormatter: (p) => money(p.value) },
-  { field: 'maximum', headerName: 'Maximum (USD)', width: 130, valueFormatter: (p) => money(p.value) },
-]
+function moneyColumns(currency: DisplayCurrency): { marketplace: ColDef[]; seller: ColDef[] } {
+  const fmt = (value: unknown) => money(value, currency)
+  const unit = currency
+  return {
+    marketplace: [
+      { field: 'marketplace', headerName: 'Marketplace', flex: 1, minWidth: 140 },
+      { field: 'sales', headerName: 'Sales', width: 90 },
+      { field: 'minimum', headerName: `Minimum (${unit})`, width: 130, valueFormatter: (p) => fmt(p.value) },
+      { field: 'median', headerName: `Median (${unit})`, width: 120, valueFormatter: (p) => fmt(p.value) },
+      { field: 'average', headerName: `Average (${unit})`, width: 130, valueFormatter: (p) => fmt(p.value) },
+      { field: 'maximum', headerName: `Maximum (${unit})`, width: 130, valueFormatter: (p) => fmt(p.value) },
+    ],
+    seller: [
+      { field: 'marketplace', headerName: 'Marketplace', width: 130 },
+      { field: 'seller', headerName: 'Seller', flex: 1, minWidth: 160 },
+      { field: 'sales', headerName: 'Sales', width: 90 },
+      { field: 'median', headerName: `Median (${unit})`, width: 120, valueFormatter: (p) => fmt(p.value) },
+      { field: 'average', headerName: `Average (${unit})`, width: 130, valueFormatter: (p) => fmt(p.value) },
+      { field: 'latest', headerName: `Latest (${unit})`, width: 120, valueFormatter: (p) => fmt(p.value) },
+    ],
+  }
+}
 
-const sellerColumns: ColDef[] = [
-  { field: 'marketplace', headerName: 'Marketplace', width: 130 },
-  { field: 'seller', headerName: 'Seller', flex: 1, minWidth: 160 },
-  { field: 'sales', headerName: 'Sales', width: 90 },
-  { field: 'median', headerName: 'Median (USD)', width: 120, valueFormatter: (p) => money(p.value) },
-  { field: 'average', headerName: 'Average (USD)', width: 130, valueFormatter: (p) => money(p.value) },
-  { field: 'latest', headerName: 'Latest (USD)', width: 120, valueFormatter: (p) => money(p.value) },
-]
-
-function money(v: unknown): string {
-  if (v === null || v === undefined || v === '') return ''
+function money(v: unknown, currency: DisplayCurrency = 'USD'): string {
+  if (v === null || v === undefined || v === '') return '—'
   const n = typeof v === 'number' ? v : Number(v)
   if (Number.isNaN(n)) return formatCell(v)
+  if (currency === 'JPY') return `¥${Math.round(n).toLocaleString()}`
   return `$${n.toFixed(2)}`
 }
 
+function nativeMoney(amount: unknown, currencyCode: unknown): string {
+  const code = String(currencyCode || '').trim().toUpperCase() || '—'
+  const n = typeof amount === 'number' ? amount : Number(amount)
+  if (!Number.isFinite(n)) return '—'
+  if (code === 'JPY') return `¥${Math.round(n).toLocaleString()}`
+  if (code === 'USD') return `$${n.toFixed(2)}`
+  return `${n.toLocaleString(undefined, { maximumFractionDigits: 2 })} ${code}`
+}
+
+function sessionJpyPerUsd(rows: Row[]): number | null {
+  const rates: number[] = []
+  for (const row of rows) {
+    const code = String(row.currency || '').trim().toUpperCase()
+    const rate = Number(row.fx_rate_to_usd)
+    if (code === 'JPY' && Number.isFinite(rate) && rate > 0) rates.push(1 / rate)
+  }
+  if (!rates.length) return null
+  rates.sort((a, b) => a - b)
+  return rates[Math.floor((rates.length - 1) / 2)]
+}
+
+/** Convert a sale into the page display currency using stored FX when needed. */
+function displayPrice(
+  row: Row,
+  currency: DisplayCurrency,
+  fallbackJpyPerUsd: number | null,
+): number | null {
+  const native = Number(row.gross_price)
+  const usd = Number(row.gross_price_usd)
+  const code = String(row.currency || '').trim().toUpperCase()
+  const rate = Number(row.fx_rate_to_usd)
+
+  if (currency === 'USD') {
+    if (code === 'USD' && Number.isFinite(native)) return native
+    if (Number.isFinite(usd)) return usd
+    if (Number.isFinite(native) && Number.isFinite(rate) && rate > 0) return native * rate
+    return null
+  }
+
+  // JPY display
+  if (code === 'JPY' && Number.isFinite(native)) return native
+  if (Number.isFinite(usd) && Number.isFinite(rate) && rate > 0 && code !== 'USD') {
+    // Recover native when row was priced in JPY-equivalent via fx.
+    return usd / rate
+  }
+  if (Number.isFinite(usd) && Number.isFinite(rate) && rate > 0) return usd / rate
+  if (Number.isFinite(usd) && fallbackJpyPerUsd != null) return usd * fallbackJpyPerUsd
+  return null
+}
+
+function formatDateTime(value: unknown): string {
+  if (value == null || value === '') return '—'
+  const d = new Date(String(value))
+  if (Number.isNaN(d.getTime())) return String(value)
+  return d.toLocaleString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
+
+function auctionRunLabel(opening: unknown, ended: unknown, saleType: string): string | undefined {
+  if (saleType !== 'Auction' || opening == null || opening === '') return undefined
+  const start = formatDateTime(opening)
+  const end = formatDateTime(ended)
+  if (start === '—' || end === '—') return undefined
+  return `${start} → ${end}`
+}
+
 function catalogLabel(row: Row): string {
+  const media = row.media_type ? mediaTypeLabel(String(row.media_type)) : ''
   const parts = [
     row.release_year != null ? String(row.release_year) : '',
     row.album_title ? String(row.album_title) : '',
     row.catalog_number ? String(row.catalog_number) : '',
-    row.media_type ? String(row.media_type) : '',
+    media && media !== 'its format' ? media : '',
     row.sale_count != null ? `${row.sale_count} sale(s)` : '',
     row.marketplaces ? String(row.marketplaces) : '',
   ]
@@ -73,7 +159,7 @@ const salesColumns: ColDef[] = [
     field: 'gross_price_usd',
     headerName: 'USD',
     width: 100,
-    valueFormatter: (p) => money(p.value),
+    valueFormatter: (p) => money(p.value, 'USD'),
   },
   { field: 'currency', headerName: 'Cur', width: 70 },
   { field: 'gross_price', headerName: 'Price', width: 100, valueFormatter: (p) => formatCell(p.value) },
@@ -115,6 +201,9 @@ export default function SalesByPressingPage() {
   const [analysisTab, setAnalysisTab] = useState<AnalysisTab>('history')
   const [marketFilter, setMarketFilter] = useState<string[]>([])
   const [sellerFilter, setSellerFilter] = useState<string[]>([])
+  const [displayCurrency, setDisplayCurrency] = useState<DisplayCurrency>(() =>
+    readDisplayCurrency('USD'),
+  )
 
   useEffect(() => {
     let cancelled = false
@@ -150,9 +239,7 @@ export default function SalesByPressingPage() {
           if (!artist || !rows.length) return null
           if (!current) return rows[0]
           const still = rows.find(
-            (row) =>
-              row.catalog_number === current.catalog_number &&
-              row.media_type === current.media_type,
+            (row) => row.catalog_number === current.catalog_number,
           )
           return still || rows[0]
         })
@@ -178,11 +265,9 @@ export default function SalesByPressingPage() {
     setMarketFilter([])
     setSellerFilter([])
     const catalogNumber = String(selected.catalog_number)
-    const mediaType = selected.media_type != null ? String(selected.media_type) : ''
     fetchJson(
       `/api/analytics/pressings/sales${qs({
         catalog_number: catalogNumber,
-        media_type: mediaType,
         limit: 500,
       })}`,
     )
@@ -218,8 +303,8 @@ export default function SalesByPressingPage() {
 
   const catalogOptions = useMemo(
     () =>
-      catalog.map((row, index) => ({
-        key: `${row.catalog_number}::${row.media_type}::${index}`,
+      catalog.map((row) => ({
+        key: String(row.catalog_number || ''),
         row,
         label: catalogLabel(row),
       })),
@@ -254,23 +339,81 @@ export default function SalesByPressingPage() {
     })
   }, [sales, marketFilter, sellerFilter])
 
-  const scatterPoints = useMemo(
+  const jpyPerUsd = useMemo(() => sessionJpyPerUsd(filteredSales), [filteredSales])
+
+  const pricedSales = useMemo(() => {
+    return filteredSales
+      .map((row) => {
+        const price = displayPrice(row, displayCurrency, jpyPerUsd)
+        if (price == null) return null
+        return { row, price }
+      })
+      .filter((item): item is { row: Row; price: number } => item != null)
+  }, [filteredSales, displayCurrency, jpyPerUsd])
+
+  const undatedCount = useMemo(
     () =>
-      filteredSales
-        .map((row) => {
-          const ended = row.ended_at != null ? Date.parse(String(row.ended_at)) : NaN
-          const price = Number(row.gross_price_usd)
-          if (!Number.isFinite(ended) || !Number.isFinite(price)) return null
-          return {
-            x: ended,
-            y: price,
-            group: String(row.marketplace || 'sale'),
-            label: `${row.marketplace} · ${money(price)} · ${row.title || row.listing_id || ''}`,
-          }
-        })
-        .filter((p): p is NonNullable<typeof p> => p != null),
-    [filteredSales],
+      pricedSales.filter((item) => {
+        const ended = item.row.ended_at != null ? Date.parse(String(item.row.ended_at)) : NaN
+        return !Number.isFinite(ended)
+      }).length,
+    [pricedSales],
   )
+
+  const historyPoints = useMemo((): PriceHistoryPoint[] => {
+    const points: PriceHistoryPoint[] = []
+    for (const { row, price } of pricedSales) {
+      const ended = row.ended_at != null ? Date.parse(String(row.ended_at)) : NaN
+      if (!Number.isFinite(ended)) continue
+      const saleType = String(row.sale_type || 'Sale')
+      const bidRaw = Number(row.bid_count)
+      const title = String(row.title || '').trim()
+      points.push({
+        x: ended,
+        y: price,
+        marketplace: String(row.marketplace || 'sale'),
+        saleType,
+        bidCount: saleType === 'Auction' && Number.isFinite(bidRaw) ? bidRaw : null,
+        seller: String(row.seller || '').trim(),
+        completedLabel: formatDateTime(row.ended_at),
+        displayPriceLabel: money(price, displayCurrency),
+        nativePriceLabel: nativeMoney(row.gross_price, row.currency),
+        mediaCondition: String(row.media_condition || '').trim() || 'Unknown',
+        coverCondition: String(row.cover_condition || '').trim() || 'Unknown',
+        auctionRunLabel: auctionRunLabel(row.opening_at, row.ended_at, saleType),
+        title: title || undefined,
+      })
+    }
+    return points.sort((a, b) => a.x - b.x)
+  }, [pricedSales, displayCurrency])
+
+  const chartMetrics = useMemo(() => {
+    const prices = historyPoints.map((p) => p.y).sort((a, b) => a - b)
+    if (!prices.length) {
+      return {
+        sales: 0,
+        median: null as number | null,
+        mean: null as number | null,
+        min: null as number | null,
+        max: null as number | null,
+        latest: null as number | null,
+      }
+    }
+    const latestPoint = [...historyPoints].sort((a, b) => b.x - a.x)[0]
+    return {
+      sales: prices.length,
+      median: prices[Math.floor((prices.length - 1) / 2)],
+      mean: prices.reduce((sum, value) => sum + value, 0) / prices.length,
+      min: prices[0],
+      max: prices[prices.length - 1],
+      latest: latestPoint?.y ?? null,
+    }
+  }, [historyPoints])
+
+  const currencyFallbackNote =
+    displayCurrency === 'JPY' && jpyPerUsd == null
+      ? 'Some JPY conversions used stored USD only when an FX rate was missing.'
+      : null
 
   const monthlyBars = useMemo(() => {
     const counts = new Map<string, number>()
@@ -287,22 +430,18 @@ export default function SalesByPressingPage() {
 
   const distributionSeries = useMemo(() => {
     const byMarketplace = new Map<string, number[]>()
-    for (const row of filteredSales) {
-      const price = Number(row.gross_price_usd)
-      if (!Number.isFinite(price)) continue
+    for (const { row, price } of pricedSales) {
       const key = String(row.marketplace || 'unknown')
       const list = byMarketplace.get(key) || []
       list.push(price)
       byMarketplace.set(key, list)
     }
     return [...byMarketplace.entries()].map(([label, values]) => ({ label, values }))
-  }, [filteredSales])
+  }, [pricedSales])
 
   const marketplaceSummary = useMemo(() => {
     const groups = new Map<string, number[]>()
-    for (const row of filteredSales) {
-      const price = Number(row.gross_price_usd)
-      if (!Number.isFinite(price)) continue
+    for (const { row, price } of pricedSales) {
       const key = String(row.marketplace || 'unknown')
       const list = groups.get(key) || []
       list.push(price)
@@ -321,14 +460,12 @@ export default function SalesByPressingPage() {
         }
       })
       .sort((a, b) => b.sales - a.sales)
-  }, [filteredSales])
+  }, [pricedSales])
 
   const sellerSummary = useMemo(() => {
     type Acc = { prices: number[]; latest: number; ended: number }
     const groups = new Map<string, Acc>()
-    for (const row of filteredSales) {
-      const price = Number(row.gross_price_usd)
-      if (!Number.isFinite(price)) continue
+    for (const { row, price } of pricedSales) {
       const marketplace = String(row.marketplace || 'unknown')
       const seller = String(row.seller || '—')
       const key = `${marketplace}::${seller}`
@@ -355,22 +492,7 @@ export default function SalesByPressingPage() {
         }
       })
       .sort((a, b) => b.sales - a.sales || b.median - a.median)
-  }, [filteredSales])
-
-  const filteredStats = useMemo(() => {
-    const prices = filteredSales
-      .map((row) => Number(row.gross_price_usd))
-      .filter((value) => Number.isFinite(value))
-    if (!prices.length) {
-      return { sales: 0, min_usd: null, max_usd: null, avg_usd: null }
-    }
-    return {
-      sales: prices.length,
-      min_usd: Math.min(...prices),
-      max_usd: Math.max(...prices),
-      avg_usd: prices.reduce((sum, value) => sum + value, 0) / prices.length,
-    }
-  }, [filteredSales])
+  }, [pricedSales])
 
   const heroStats = useMemo(() => {
     const marketplaces = new Set(
@@ -380,17 +502,28 @@ export default function SalesByPressingPage() {
     const usingFilter = marketFilter.length > 0 || sellerFilter.length > 0
     return {
       stored_sales: usingFilter
-        ? filteredStats.sales
+        ? chartMetrics.sales
         : Number(selected?.sale_count ?? stats.sales ?? sales.length),
       marketplaces: usingFilter
         ? marketplaces.size
         : Number(selected?.marketplace_count ?? marketplaces.size),
       sellers: usingFilter ? sellers.size : Number(selected?.seller_count ?? sellers.size),
-      min_usd: usingFilter ? filteredStats.min_usd : stats.min_usd,
-      max_usd: usingFilter ? filteredStats.max_usd : stats.max_usd,
-      avg_usd: usingFilter ? filteredStats.avg_usd : stats.avg_usd,
+      min: usingFilter ? chartMetrics.min : chartMetrics.min,
+      max: usingFilter ? chartMetrics.max : chartMetrics.max,
+      avg: usingFilter ? chartMetrics.mean : chartMetrics.mean,
     }
-  }, [filteredSales, filteredStats, marketFilter, sellerFilter, sales.length, selected, stats])
+  }, [
+    filteredSales,
+    chartMetrics,
+    marketFilter,
+    sellerFilter,
+    sales.length,
+    selected,
+    stats,
+  ])
+
+  const moneyFmt = (value: unknown) => money(value, displayCurrency)
+  const summaryColumns = useMemo(() => moneyColumns(displayCurrency), [displayCurrency])
 
   function toggleMarket(name: string) {
     setMarketFilter((current) =>
@@ -398,9 +531,10 @@ export default function SalesByPressingPage() {
     )
   }
 
-  function onSellerSelect(e: ChangeEvent<HTMLSelectElement>) {
-    const values = [...e.target.selectedOptions].map((option) => option.value)
-    setSellerFilter(values)
+  function toggleSeller(name: string) {
+    setSellerFilter((current) =>
+      current.includes(name) ? current.filter((item) => item !== name) : [...current, name],
+    )
   }
 
   function submit(e: FormEvent) {
@@ -416,19 +550,17 @@ export default function SalesByPressingPage() {
   const selectedKey =
     selected == null
       ? ''
-      : catalogOptions.find(
-          (o) =>
-            o.row.catalog_number === selected.catalog_number &&
-            o.row.media_type === selected.media_type,
-        )?.key || ''
+      : catalogOptions.find((o) => o.row.catalog_number === selected.catalog_number)?.key ||
+        ''
 
   return (
     <div className="page">
       <header className="page-head">
         <h1>Sales by pressing</h1>
         <p className="muted">
-          Pick an artist first, then the pressing recorded under their name. Prices use stored USD
-          across Yahoo Auctions, Yahoo フリマ, eBay, and Gripsweat.
+          Pick an artist first, then the pressing recorded under their name. Charts convert each
+          sale into your display currency from the stored amount (Yahoo Auctions, Yahoo フリマ,
+          eBay, and Gripsweat).
         </p>
       </header>
 
@@ -538,7 +670,14 @@ export default function SalesByPressingPage() {
                 .join(' · ')}
             </strong>
             <span className="muted">
-              {[selected.media_type, selected.marketplaces].filter(Boolean).join(' · ')}
+              {[
+                selected.media_type
+                  ? mediaTypeLabel(String(selected.media_type))
+                  : '',
+                selected.marketplaces,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
             </span>
             <div className="stat-row">
               <div className="stat-chip">
@@ -554,16 +693,16 @@ export default function SalesByPressingPage() {
                 <strong>{formatCell(heroStats.sellers)}</strong>
               </div>
               <div className="stat-chip">
-                <span className="muted small">min usd</span>
-                <strong>{money(heroStats.min_usd)}</strong>
+                <span className="muted small">Min</span>
+                <strong>{moneyFmt(heroStats.min)}</strong>
               </div>
               <div className="stat-chip">
-                <span className="muted small">max usd</span>
-                <strong>{money(heroStats.max_usd)}</strong>
+                <span className="muted small">Max</span>
+                <strong>{moneyFmt(heroStats.max)}</strong>
               </div>
               <div className="stat-chip">
-                <span className="muted small">avg usd</span>
-                <strong>{money(heroStats.avg_usd)}</strong>
+                <span className="muted small">Avg</span>
+                <strong>{moneyFmt(heroStats.avg)}</strong>
               </div>
             </div>
           </div>
@@ -602,28 +741,32 @@ export default function SalesByPressingPage() {
                 </button>
               )}
             </div>
-            <label className="field inline-field">
-              <span>Sellers</span>
-              <select
-                multiple
-                value={sellerFilter}
-                onChange={onSellerSelect}
-                aria-label="Seller filter"
-                size={Math.min(6, Math.max(3, sellerChoices.length || 3))}
-                style={{ minWidth: 220 }}
-              >
-                {sellerChoices.map((name) => (
-                  <option key={name} value={name}>
-                    {name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            {sellerFilter.length > 0 && (
-              <button type="button" className="btn" onClick={() => setSellerFilter([])}>
-                All sellers
-              </button>
-            )}
+            <div className="comparable-seller-filters">
+              <span className="muted small">Sellers</span>
+              <div className="pill-row" role="group" aria-label="Seller filter">
+                {sellerChoices.map((name) => {
+                  const active = sellerFilter.length === 0 || sellerFilter.includes(name)
+                  return (
+                    <button
+                      key={name}
+                      type="button"
+                      className={sellerFilter.includes(name) ? 'pill active' : 'pill'}
+                      aria-pressed={sellerFilter.includes(name)}
+                      onClick={() => toggleSeller(name)}
+                      style={{ opacity: active ? 1 : 0.45 }}
+                      title={name}
+                    >
+                      {name}
+                    </button>
+                  )
+                })}
+                {sellerFilter.length > 0 && (
+                  <button type="button" className="btn" onClick={() => setSellerFilter([])}>
+                    All sellers
+                  </button>
+                )}
+              </div>
+            </div>
             <span className="muted small">
               {loadingSales
                 ? 'Loading…'
@@ -639,15 +782,66 @@ export default function SalesByPressingPage() {
           <div className="chart-tab-panel">
             {analysisTab === 'history' && (
               <>
-                <ScatterChart
-                  title="Price history (sale date × USD)"
-                  points={scatterPoints}
-                  height={360}
+                <div className="toolbar comparable-filters">
+                  <span className="muted small">Display currency</span>
+                  <div className="pill-row" role="group" aria-label="Display currency">
+                    {(['USD', 'JPY'] as DisplayCurrency[]).map((code) => (
+                      <button
+                        key={code}
+                        type="button"
+                        className={displayCurrency === code ? 'pill active' : 'pill'}
+                        aria-pressed={displayCurrency === code}
+                        onClick={() => {
+                          setDisplayCurrency(code)
+                          writeDisplayCurrency(code)
+                        }}
+                      >
+                        {code}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="stat-row pressing-metrics">
+                  <div className="stat-chip">
+                    <span className="muted small">Comparable sales</span>
+                    <strong>{chartMetrics.sales}</strong>
+                  </div>
+                  <div className="stat-chip">
+                    <span className="muted small">Median</span>
+                    <strong>{moneyFmt(chartMetrics.median)}</strong>
+                  </div>
+                  <div className="stat-chip">
+                    <span className="muted small">Average</span>
+                    <strong>{moneyFmt(chartMetrics.mean)}</strong>
+                  </div>
+                  <div className="stat-chip">
+                    <span className="muted small">Minimum</span>
+                    <strong>{moneyFmt(chartMetrics.min)}</strong>
+                  </div>
+                  <div className="stat-chip">
+                    <span className="muted small">Maximum</span>
+                    <strong>{moneyFmt(chartMetrics.max)}</strong>
+                  </div>
+                  <div className="stat-chip">
+                    <span className="muted small">Latest</span>
+                    <strong>{moneyFmt(chartMetrics.latest)}</strong>
+                  </div>
+                </div>
+                {currencyFallbackNote && (
+                  <p className="muted small">{currencyFallbackNote}</p>
+                )}
+                <PriceHistoryChart
+                  title={`Price history (sale date × ${displayCurrency})`}
+                  points={historyPoints}
+                  formatY={(value) => money(value, displayCurrency)}
+                  height={420}
+                  undatedCount={undatedCount}
                 />
                 <h3>Sales history</h3>
                 <p className="muted small">
-                  Each row is one completed sale. Non-USD prices keep the original amount and show
-                  the stored USD conversion beside it.
+                  Each row is one completed sale. Hover a chart point for condition, sale type,
+                  bids, seller, and auction run. The table keeps the original amount plus stored
+                  USD.
                 </p>
                 <DataGrid rows={filteredSales} columns={salesColumns} height={320} />
               </>
@@ -655,7 +849,7 @@ export default function SalesByPressingPage() {
 
             {analysisTab === 'distribution' && (
               <DistributionChart
-                title="Price distribution"
+                title={`Price distribution (${displayCurrency})`}
                 subtitle="Min/max whiskers with quartiles and median."
                 series={distributionSeries}
               />
@@ -672,9 +866,13 @@ export default function SalesByPressingPage() {
             {analysisTab === 'summary' && (
               <>
                 <h3>Marketplace summary</h3>
-                <DataGrid rows={marketplaceSummary} columns={marketplaceColumns} height={240} />
+                <DataGrid
+                  rows={marketplaceSummary}
+                  columns={summaryColumns.marketplace}
+                  height={240}
+                />
                 <h3>Seller summary</h3>
-                <DataGrid rows={sellerSummary} columns={sellerColumns} height={280} />
+                <DataGrid rows={sellerSummary} columns={summaryColumns.seller} height={280} />
               </>
             )}
 
@@ -693,9 +891,9 @@ export default function SalesByPressingPage() {
           </div>
           <p className="muted small">
             One record keeps Yahoo Auctions, Yahoo フリマ, eBay, and Gripsweat together (Buyee
-            twins collapse to Yahoo when ids match). Charts use stored USD; each row still shows the
-            original amount. Zero-bid auctions are left out. Marketplace pills and seller
-            multi-select narrow the comparable set like Streamlit.
+            twins collapse to Yahoo when ids match). Charts use your display currency from stored
+            prices and FX; each row still shows the original amount. Zero-bid auctions are left out.
+            Marketplace and seller pills narrow the comparable set like Streamlit.
           </p>
         </>
       )}

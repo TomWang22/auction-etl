@@ -57,6 +57,80 @@ def test_completed_sales_include_every_scraped_platform() -> None:
         assert "COMPLETED_SALE_PREDICATE" in block
 
 
+def test_analytics_media_sql_does_not_force_bare_vinyl_to_lp() -> None:
+    """Discogs Vinyl without size must not become LP in Sales by pressing."""
+    from auction_etl.services import pressing_analytics
+
+    sql = pressing_analytics.ANALYTICS_MEDIA_SQL
+    page_sql = page_source()
+    assert "THEN 'LP'" not in sql
+    assert "THEN 'EP_7_INCH'" in sql
+    assert "'VINYL'" in sql
+    assert "THEN 'LP'" not in page_sql.split("ANALYTICS_MEDIA_SQL")[1].split('"""')[1]
+    assert "opening_at" in Path(
+        __file__
+    ).resolve().parents[1].joinpath(
+        "auction_etl/services/pressing_analytics.py"
+    ).read_text(encoding="utf-8")
+    assert "fx_rate_to_usd" in Path(
+        __file__
+    ).resolve().parents[1].joinpath(
+        "auction_etl/services/pressing_analytics.py"
+    ).read_text(encoding="utf-8")
+
+
+def test_catalog_options_group_by_matrix_not_media_split() -> None:
+    """One catalog/matrix must not fan out into LP + 7\" duplicate rows."""
+    from auction_etl.services import pressing_analytics
+
+    source = Path(
+        __file__
+    ).resolve().parents[1].joinpath(
+        "auction_etl/services/pressing_analytics.py"
+    ).read_text(encoding="utf-8")
+    block_start = source.index("def load_catalog_options(")
+    block_end = source.index("\ndef load_sales_for_catalog(", block_start)
+    block = source[block_start:block_end]
+    assert "WITH tagged AS" in block
+    assert "canonical AS" in block
+    assert "DISTINCT ON (catalog_fold)" in block
+    assert "_CATALOG_FOLD_EXPR" in block
+    assert "GROUP BY\n            sale.effective_catalog_number,\n            {ANALYTICS_MEDIA_SQL}" not in block
+    assert "del media_type" in source[source.index("def load_sales_for_catalog(") :]
+    assert "DISTINCT ON (catalog_fold)" in function_block("load_catalog_options")
+    assert pressing_analytics._MEDIA_RANK_SQL
+    assert pressing_analytics._CATALOG_FOLD_EXPR
+
+
+def test_catalog_release_year_prefers_pressing_not_original_for_upjy() -> None:
+    """UPJY / MHCL represses must not sort under the 1970s family year."""
+    from auction_etl.services import pressing_analytics
+
+    sql = pressing_analytics._RELEASE_YEAR_SQL
+    assert "MODE() WITHIN GROUP" in sql
+    assert "UPJY" in sql
+    assert "original_release_year" in sql
+    assert "catalog_fold !~*" in sql
+    page = page_source()
+    assert "UPJY|UPCY|UPBH|UICY|UICZ|MHCL|PROT" in page
+    assert "LEAST(" not in function_block("load_catalog_options")
+
+
+def test_catalog_fold_equates_space_and_hyphen() -> None:
+    """MRM 1002 and MRM-1002 must share one Sales-by-pressing row."""
+    from auction_etl.services import pressing_analytics
+    from auction_etl.services.discogs_identity import fold_catalog
+
+    assert fold_catalog("MRM 1002") == fold_catalog("MRM-1002") == "MRM1002"
+    assert "regexp_replace" in pressing_analytics._CATALOG_FOLD_EXPR
+    assert "_CATALOG_FOLD_EXPR" in Path(
+        __file__
+    ).resolve().parents[1].joinpath(
+        "auction_etl/services/pressing_analytics.py"
+    ).read_text(encoding="utf-8")
+    assert "_CATALOG_FOLD_EXPR" in page_source()
+
+
 def test_streamlit_tables_use_printf_money_not_altair_format() -> None:
     """NumberColumn must use $%.2f, not Altair's , .2f which renders literally."""
     source = page_source()

@@ -19,6 +19,7 @@ from playwright.sync_api import (
     sync_playwright,
 )
 from auction_etl.browser.buyee_cdp import open_buyee_context
+from auction_etl.services.purchase_ingest_buyee import buyee_url_needs_signin
 from scripts.buyee_http_session import (
     BuyeeHttpSessionError,
     BuyeeHttpState,
@@ -38,6 +39,7 @@ AUCTION_LINK_PATTERN = re.compile(
     r"/item/jdirectitems/auction/",
     re.IGNORECASE,
 )
+# Kept for callers/tests; detection uses buyee_url_needs_signin.
 AUTH_MARKERS = (
     "/signup/login",
     "/signup/twofactor",
@@ -454,9 +456,8 @@ def current_page(context: BrowserContext) -> Page:
 
 def is_authentication_url(url: str) -> bool:
     """Return whether a URL is an authentication page."""
-    lowered = url.casefold()
 
-    return any(marker in lowered for marker in AUTH_MARKERS)
+    return buyee_url_needs_signin(url)
 
 
 def is_closed_watchlist(url: str) -> bool:
@@ -887,7 +888,10 @@ def main() -> int:
                                 ),
                                 message=(
                                     "Buyee login or two-factor "
-                                    "verification is required."
+                                    "verification is required. "
+                                    "Keep the Chrome window open and "
+                                    "finish sign-in; verification continues "
+                                    "once loaded."
                                 ),
                                 evidence_dir=evidence_dir,
                                 url=current_url,
@@ -903,7 +907,15 @@ def main() -> int:
                             )
                             return 2
 
-                        page.wait_for_timeout(2_000)
+                        remaining = int(
+                            max(0, deadline - time.monotonic())
+                        )
+                        print(
+                            f"BUYEE_SIGNIN_WAITING remaining={remaining}s "
+                            f"url={current_url[:100]}",
+                            flush=True,
+                        )
+                        page.wait_for_timeout(3_000)
                         continue
 
                     if not is_closed_watchlist(

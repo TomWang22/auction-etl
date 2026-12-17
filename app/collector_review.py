@@ -122,11 +122,14 @@ from app.collector_review_support import (
     obi_label_for_region,
     obi_value_for_region,
     factory_pack_sentence,
+    edition_values_from_form,
+    factory_no_insert_implies_no_poster,
     notes_insert_fact,
     notes_with_insert_fact,
     notes_with_lot_mix,
     notes_without_insert_fact,
     notes_without_lot_mix,
+    notes_without_pack_facts,
     lot_mix_from_notes,
     lot_mix_from_title,
     FACTORY_NO_INSERT_NOTE,
@@ -137,11 +140,16 @@ from app.collector_review_support import (
     LP_OBI_OPTIONS,
     LP_POSTER_OPTIONS,
     MISSING_INSERT,
+    MISSING_INSERT_ONLY,
+    MISSING_INSERT_ONLY_NOTE,
     MISSING_OBI,
     MISSING_POSTER,
+    MISSING_POSTER_ONLY,
+    MISSING_POSTER_ONLY_NOTE,
     PINUP_INSERT_NOTE,
     obi_choice_value,
     poster_choice_value,
+    poster_owns_insert,
     format_count,
     identity_matches_queue,
     identity_mix_caption,
@@ -6624,7 +6632,7 @@ def _render_listing_editor_body(
     manual_completeness_notes = st.text_area(
         "Completeness / pressing notes",
         value=notes_without_lot_mix(
-            notes_without_insert_fact(
+            notes_without_pack_facts(
                 collector_value(
                     selected,
                     "manual_completeness_notes",
@@ -6896,6 +6904,8 @@ def _render_listing_editor_body(
             insert_choice = "Pin-up is the insert"
         elif saved_insert_fact == INSERT_ONLY_NOTE:
             insert_choice = "Insert only"
+        elif saved_insert_fact == MISSING_INSERT_ONLY_NOTE:
+            insert_choice = MISSING_INSERT_ONLY
         elif saved_insert_fact == FACTORY_NO_INSERT_NOTE:
             insert_choice = "Factory no insert"
         elif is_missing(insert_current):
@@ -6923,12 +6933,15 @@ def _render_listing_editor_body(
             if profile["kind"] == "cassette"
             else "Yes means the sheet or picture sleeve is here. "
             "Missing the insert means this pressing included one and this copy does not. "
-            "Insert only / pin-up / factory packs follow the LP rules. "
+            "Insert only / missing insert only / pin-up / factory packs follow the LP rules. "
             "A Japanese copy can also have an obi."
             if profile["kind"] == "ep"
             else "Yes means the insert is here with the other parts. "
-            "Missing the insert means the pressing included one and this copy does not have it. "
+            "Missing the insert means the pressing included one and this copy does not — "
+            "poster is still answered on its own. "
             "Insert only means that sheet is here and it is all the factory included. "
+            "Missing insert only means the pressing was insert-only and this copy lacks "
+            "that sheet — poster stays out. "
             "Pin-up is the insert means that pin-up is the sheet. "
             "Factory no insert means this pressing never included one."
             if profile["kind"] == "lp"
@@ -7004,58 +7017,73 @@ def _render_listing_editor_body(
         insert_owns_poster = manual_insert in {
             "Pin-up is the insert",
             "Insert only",
-            "Factory no insert",
+            MISSING_INSERT_ONLY,
         }
         if show_poster:
             with column_for["poster"]:
                 poster_options = LP_POSTER_OPTIONS
-                if insert_owns_poster:
+                poster_current = form_flag(
+                    selected,
+                    "manual_poster_present",
+                    "effective_poster_present",
+                )
+                saved_poster_notes = clean_text(
+                    collector_value(selected, "manual_completeness_notes")
+                )
+                if "Poster only." in saved_poster_notes:
+                    poster_choice = "Poster only"
+                elif MISSING_POSTER_ONLY_NOTE in saved_poster_notes:
+                    poster_choice = MISSING_POSTER_ONLY
+                elif "Pin-up is the poster." in saved_poster_notes:
+                    poster_choice = "Pin-up is the poster"
+                elif "Factory no poster." in saved_poster_notes:
                     poster_choice = FACTORY_NO_POSTER
+                elif "Missing the poster." in saved_poster_notes:
+                    poster_choice = MISSING_POSTER
+                elif (
+                    is_missing(poster_manual)
+                    and is_missing(poster_current)
+                    and poster_reference == "not_included"
+                ):
+                    poster_choice = FACTORY_NO_POSTER
+                elif as_boolean(poster_current):
+                    poster_choice = "Yes"
+                elif is_missing(poster_current):
+                    poster_choice = "Automatic / unset"
                 else:
-                    poster_current = form_flag(
-                        selected,
-                        "manual_poster_present",
-                        "effective_poster_present",
-                    )
-                    if (
-                        is_missing(poster_manual)
-                        and is_missing(poster_current)
-                        and poster_reference == "not_included"
-                    ):
-                        poster_choice = FACTORY_NO_POSTER
-                    elif as_boolean(poster_current):
-                        poster_choice = "Yes"
-                    elif is_missing(poster_current):
-                        poster_choice = "Automatic / unset"
-                    else:
-                        poster_choice = MISSING_POSTER
+                    poster_choice = MISSING_POSTER
+                if insert_owns_poster or factory_no_insert_implies_no_poster(
+                    str(manual_insert),
+                    str(poster_choice),
+                ):
+                    poster_choice = FACTORY_NO_POSTER
                 poster_key = automatic_widget_key(
                     key_prefix + "manual_poster:" + profile["kind"],
                     "insert-owns" if insert_owns_poster else poster_manual,
                     poster_choice,
                 )
-                if st.session_state.get(poster_key) in {
-                    "No",
-                    "Pin-up is the poster",
-                }:
-                    st.session_state[poster_key] = (
-                        "Yes"
-                        if st.session_state.get(poster_key) == "Pin-up is the poster"
-                        else MISSING_POSTER
-                    )
+                if st.session_state.get(poster_key) == "No":
+                    st.session_state[poster_key] = MISSING_POSTER
+                session_poster = str(st.session_state.get(poster_key) or poster_choice)
                 if insert_owns_poster:
                     st.session_state[poster_key] = FACTORY_NO_POSTER
                     manual_poster = st.selectbox(
                         profile.get("poster_label") or "Poster / pin-up",
                         poster_options,
                         help=(
-                            "Factory no insert, insert only, and pin-up as the insert "
-                            "have no extra poster. The obi is answered on its own."
+                            "Insert only, missing insert only, and pin-up as the insert "
+                            "have no extra poster. "
+                            "The obi is answered on its own."
                         ),
                         key=poster_key,
                         disabled=True,
                     )
                 else:
+                    if factory_no_insert_implies_no_poster(
+                        str(manual_insert),
+                        session_poster,
+                    ):
+                        st.session_state[poster_key] = FACTORY_NO_POSTER
                     poster_index = {}
                     if poster_key not in st.session_state:
                         poster_index["index"] = poster_options.index(
@@ -7065,15 +7093,18 @@ def _render_listing_editor_body(
                         profile.get("poster_label") or "Poster / pin-up",
                         poster_options,
                         help=(
-                            "Yes means this copy has the poster as well as the insert. "
-                            "Missing the poster means this pressing included one and "
-                            "this copy does not. Factory no poster means this pressing "
-                            "never included one. A Japan release can still be factory "
-                            "no obi — that is answered on Obi."
+                            "Factory no insert also means factory no poster, unless "
+                            "you pick Poster only / pin-up is the poster / Missing "
+                            "poster only. Yes means this copy has the poster as well "
+                            "as the insert. Missing the poster means this pressing "
+                            "included one and this copy does not."
                         ),
                         key=poster_key,
                         **poster_index,
                     )
+                # Keep insert factory-no when poster is explicitly poster-only.
+                if poster_owns_insert(str(manual_poster)):
+                    manual_insert = "Factory no insert"
         else:
             manual_poster = "No"
 
@@ -7325,7 +7356,13 @@ def _render_listing_editor_body(
                     True
                     if manual_insert in {"Yes", "Insert only", "Pin-up is the insert"}
                     else False
-                    if manual_insert in {MISSING_INSERT, "No", "Factory no insert"}
+                    if manual_insert
+                    in {
+                        MISSING_INSERT,
+                        MISSING_INSERT_ONLY,
+                        "No",
+                        "Factory no insert",
+                    }
                     else tri_state_value(manual_insert)
                 ),
                 selected.get("effective_insert_present"),
@@ -7340,7 +7377,7 @@ def _render_listing_editor_body(
                     if manual_insert in {
                         "Pin-up is the insert",
                         "Insert only",
-                        "Factory no insert",
+                        MISSING_INSERT_ONLY,
                     }
                     else poster_choice_value(manual_poster)
                 ),
@@ -7414,14 +7451,12 @@ def _render_listing_editor_body(
         "manual_completeness_notes":
             nullable_text(
                 notes_with_lot_mix(
-                    notes_with_insert_fact(
-                        manual_completeness_notes,
-                        {
-                            "Pin-up is the insert": PINUP_INSERT_NOTE,
-                            "Insert only": INSERT_ONLY_NOTE,
-                            "Factory no insert": FACTORY_NO_INSERT_NOTE,
-                        }.get(manual_insert),
-                    ),
+                    edition_values_from_form(
+                        insert=str(manual_insert or ""),
+                        poster=str(manual_poster or ""),
+                        notes=manual_completeness_notes or "",
+                    ).get("manual_completeness_notes")
+                    or "",
                     lot_mix_counts if mixed_lot else None,
                 )
             ),

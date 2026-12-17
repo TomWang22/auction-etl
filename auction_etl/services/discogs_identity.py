@@ -1672,6 +1672,22 @@ _CJK_LEAD_NAME = re.compile(r"[\u3040-\u9fff]{2,12}")
 _DIRTY_LEAD = re.compile(r"\d{5,}|[【\[】\]]")
 
 
+_VA_SHELF_ARTISTS = frozenset(
+    {
+        "multi-artist",
+        "multi artist",
+        "various",
+        "various artists",
+        "va",
+        "v.a.",
+        "v.a",
+        "compilation",
+        "オムニバス",
+        "ヴァリアス",
+    }
+)
+
+
 def listing_search_artist(
     artist: str | None,
     title: str | None = None,
@@ -1683,6 +1699,12 @@ def listing_search_artist(
     english = artist_from_english_title(title)
     if english:
         return english
+    # Shelf "Multi-artist" / Various must not invent a CJK lead from the
+    # compilation album title (寶麗星5號 → 寶麗星), or catno search is pinned
+    # to the wrong artist and misses Polystar / Various pressings.
+    artist_fold = re.sub(r"\s+", " ", str(artist or "").strip()).casefold()
+    if artist_fold in _VA_SHELF_ARTISTS or artist_fold.startswith("multi-artist"):
+        return None
     lead = _slash_lead_artist(title)
     if lead and _JP_CHAR.search(lead) and 2 <= len(lead) <= 30:
         return lead
@@ -3264,14 +3286,28 @@ def query_is_year(value: str | None) -> bool:
 
 
 def query_looks_like_catalog(value: str | None) -> bool:
-    """True for a typed pressing number, not an album name."""
+    """True for a typed pressing number, not an album name.
+
+    Letter+digit tokens (MR 3037, 28TR-2092) and bare international numbers
+    (Polydor 2475536, 2664475) count. Four-digit years stay out so 1979 still
+    takes the year search path.
+    """
     text = re.sub(r"\s+", " ", str(value or "")).strip()
     if not text or len(text) > 32 or len(text.split()) > 2:
         return False
     compact = re.sub(r"[\s\-]", "", text)
     if not 4 <= len(compact) <= 16:
         return False
+    if compact.isdigit():
+        # 5+ digits: Polydor / Philips international catnos. Not a year.
+        return len(compact) >= 5
     return bool(re.search(r"\d", compact) and re.search(r"[A-Za-z]", compact))
+
+
+def query_looks_like_release_id(value: str | None) -> bool:
+    """True when the box might be a Discogs /release/NNNNNNN id."""
+    text = str(value or "").strip()
+    return bool(re.fullmatch(r"\d{5,9}", text))
 
 
 def query_is_catalog_stem(value: str | None) -> bool:
@@ -3344,6 +3380,79 @@ def _confirm_typed_catalog_hits(
         if catno:
             confirmed.append(replace(hit, catno=catno))
     return confirmed
+
+
+def _hit_from_release_id(client: Any, release_id: int) -> SearchHit | None:
+    """Build a search card from /releases/{id}, or None when Discogs has no such id."""
+    getter = getattr(client, "get_release", None)
+    if getter is None:
+        return None
+    try:
+        payload = getter(release_id)
+    except Exception as exc:
+        if exc.__class__.__name__ == "DiscogsRateLimitError":
+            raise
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    try:
+        rid = int(payload.get("id") or release_id)
+    except (TypeError, ValueError):
+        return None
+    artists = payload.get("artists") or []
+    artist_names = [
+        str(row.get("name") or "").strip()
+        for row in artists
+        if isinstance(row, Mapping) and str(row.get("name") or "").strip()
+    ]
+    title = str(payload.get("title") or "").strip()
+    if artist_names and title:
+        display = f"{artist_names[0]} - {title}"
+    elif title:
+        display = title
+    elif artist_names:
+        display = artist_names[0]
+    else:
+        display = f"Release {rid}"
+    labels_raw = payload.get("labels") or []
+    labels: list[str] = []
+    catno = ""
+    for row in labels_raw:
+        if not isinstance(row, Mapping):
+            continue
+        name = str(row.get("name") or "").strip()
+        if name:
+            labels.append(name)
+        label_cat = str(row.get("catno") or "").strip()
+        if label_cat and not catno:
+            catno = label_cat
+    formats: list[str] = []
+    for row in payload.get("formats") or []:
+        if not isinstance(row, Mapping):
+            continue
+        name = str(row.get("name") or "").strip()
+        if name:
+            formats.append(name)
+        for desc in row.get("descriptions") or []:
+            text = str(desc or "").strip()
+            if text:
+                formats.append(text)
+    thumb = _optional_text(payload.get("thumb"))
+    if not thumb:
+        images = payload.get("images")
+        if isinstance(images, list) and images and isinstance(images[0], Mapping):
+            thumb = _optional_text(images[0].get("uri150") or images[0].get("uri"))
+    return SearchHit(
+        discogs_id=rid,
+        title=display,
+        catno=catno,
+        year=_optional_text(payload.get("year")),
+        country=_optional_text(payload.get("country")),
+        formats=tuple(formats),
+        labels=tuple(labels),
+        thumb_url=thumb,
+        uri=_optional_text(payload.get("uri")) or f"/release/{rid}",
+    )
 
 
 def _credit_matches_query(row: Mapping[str, Any], typed: str) -> bool:
@@ -3450,6 +3559,35 @@ def appearance_hits_for_query(
     return hits
 
 
+def _format_blob_suggests_multi_disc(formats: Sequence[str] | None) -> bool:
+    blob = " ".join(str(item) for item in (formats or ())).casefold()
+    if not blob.strip():
+        return False
+    return bool(
+        re.search(r"\b[2-9]\s*[x×]|\b[2-9]\s*lp\b|box\s*set|2枚|3枚", blob)
+    )
+
+
+def _listing_wants_multi_disc(
+    *,
+    title: str | None,
+    disc_count: Any = None,
+) -> bool:
+    try:
+        if disc_count not in (None, "") and int(disc_count) >= 2:
+            return True
+    except (TypeError, ValueError):
+        pass
+    text = str(title or "")
+    return bool(
+        re.search(
+            r"\b2\s*lp\b|\b3\s*lp\b|2枚組|3枚組|2\s*[x×]\s*lp|ダブル\s*lp",
+            text,
+            re.IGNORECASE,
+        )
+    )
+
+
 def search_user_catalog(
     client: Any,
     *,
@@ -3457,6 +3595,7 @@ def search_user_catalog(
     title: str | None,
     query: str,
     listing_media: str | None,
+    listing_disc_count: Any = None,
 ) -> list[dict[str, Any]]:
     """Search Discogs for the catalog, album, or year the user typed.
 
@@ -3467,12 +3606,15 @@ def search_user_catalog(
     the listing artist is only a track credit.
     A year or album name also includes that artist's compilations and
     appearances, which Discogs files under another release artist.
+    When the listing is a 2×LP / 2枚組, ranged Discogs catnos that cover the
+    typed head (MR9949/50 for MR9949) sort ahead of single-disc hits.
     """
     typed = re.sub(r"\s+", " ", str(query or "")).strip()
     if len(typed) < 2:
         return []
     artist_name = listing_search_artist(artist, title)
     format_name = user_search_format(listing_media)
+    wants_multi = _listing_wants_multi_disc(title=title, disc_count=listing_disc_count)
     # Capital Artists files 烈焰紅唇 as 梅艷芳, catno CAL-04-1056.
     # The album name is not on that LP, so a title search never returns it.
     known_catno = None
@@ -3489,6 +3631,11 @@ def search_user_catalog(
                 media_type=listing_media,
             )
     found: list[SearchHit] = []
+    # Paste /release/6165448 → fetch that pressing even when it is also a catno.
+    if query_looks_like_release_id(typed):
+        release_hit = _hit_from_release_id(client, int(typed))
+        if release_hit is not None:
+            found.append(release_hit)
     if known_catno:
         found.extend(
             client.search_releases(
@@ -3514,6 +3661,8 @@ def search_user_catalog(
             )
         # Artist + catalog misses a soundtrack filed under Various.
         # LFLP 269 is 彩雲飛, credited to 左宏元, with Teresa Teng on a track.
+        # Numeric Polydor catnos (2475536) also need a bare pass when the
+        # shelf artist was Multi-artist / a guessed CJK album lead.
         if not any(catno_locks_listing(hit.catno, typed) for hit in found):
             bare = client.search_releases(
                 catno=typed,
@@ -3610,10 +3759,42 @@ def search_user_catalog(
             compatible.append(hit)
         else:
             other.append(hit)
+
+    def _multi_disc_rank(hit: SearchHit) -> tuple[int, int, str]:
+        # Lower sorts first. Prefer ranged covering catnos for 2×LP listings.
+        ranged = catalog_has_range(hit.catno) and (
+            not typed_catalog
+            or catno_covers_listing_token(hit.catno, typed)
+            or catno_locks_listing(hit.catno, typed)
+        )
+        multi_fmt = _format_blob_suggests_multi_disc(hit.formats)
+        if wants_multi:
+            return (
+                0 if ranged else 1,
+                0 if multi_fmt else 1,
+                fold_catalog(hit.catno) or hit.title,
+            )
+        # Single-disc listing: prefer the exact head over a glued range sibling.
+        return (
+            1 if ranged and typed_catalog and not catalog_has_range(typed) else 0,
+            0,
+            fold_catalog(hit.catno) or hit.title,
+        )
+
+    catalog_match.sort(key=_multi_disc_rank)
+    compatible.sort(key=_multi_disc_rank)
     ordered.extend(catalog_match)
     ordered.extend(compatible)
     ordered.extend(other)
-    return shortlist_payload(ordered)
+    payload = shortlist_payload(ordered)
+    if wants_multi and typed_catalog:
+        for row, hit in zip(payload, ordered):
+            if catalog_has_range(hit.catno) and (
+                catno_covers_listing_token(hit.catno, typed)
+                or catno_locks_listing(hit.catno, typed)
+            ):
+                row["covers_multi_disc"] = True
+    return payload
 
 
 def discogs_search_format(media_type: str | None) -> str | None:
@@ -5196,6 +5377,9 @@ def _map_formats(
         for token in ('7"', "7 inch", "7'")
     ) and "lp" not in desc_fold and "album" not in desc_fold:
         media_type = "EP_7_INCH"
+    elif "ep" in desc_fold and "lp" not in desc_fold and "album" not in desc_fold:
+        # Discogs often tags EP without repeating 7" when the size is implied.
+        media_type = "EP_7_INCH"
     elif (
         "maxi-single" in desc_fold
         or "maxi" in desc_fold
@@ -5203,12 +5387,24 @@ def _map_formats(
         or "12 inch" in joined.casefold()
     ) and "lp" not in desc_fold and "album" not in desc_fold:
         media_type = "SINGLE_12_INCH"
-    elif "lp" in desc_fold or "album" in desc_fold:
+    elif "lp" in desc_fold or "album" in desc_fold or "mini-album" in desc_fold:
         media_type = "LP"
+    elif any(
+        token in desc_fold or token in joined.casefold()
+        for token in ("single", "シングル", "45 rpm", "45rpm")
+    ) and "lp" not in desc_fold and "album" not in desc_fold:
+        # Discogs singles are usually 7" even when size is omitted.
+        media_type = "EP_7_INCH"
     elif folded_name == "vinyl":
-        media_type = "LP"
+        # Bare Vinyl without size / LP / EP tags — do not invent LP.
+        media_type = "VINYL"
 
     qty = _disc_count_from_format(primary)
+    if qty is None:
+        if "trifold" in desc_fold or "tri-fold" in desc_fold:
+            qty = 3
+        elif "two-cassette" in " ".join(desc_fold):
+            qty = 2
     detail_parts = [name, *descriptions]
     format_detail = ", ".join(part for part in detail_parts if part)
     return media_type, format_detail, qty, generation

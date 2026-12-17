@@ -2849,8 +2849,33 @@ def test_typed_catalog_search_lists_the_listing_format_first() -> None:
     )
     assert query_looks_like_catalog("MR 3037") is True
     assert query_looks_like_catalog("28TR-2092") is True
+    assert query_looks_like_catalog("2475536") is True
+    assert query_looks_like_catalog("2664475") is True
+    assert query_looks_like_catalog("1979") is False
     assert query_looks_like_catalog("Best Hits") is False
     assert query_looks_like_catalog("Best Hit 4") is False
+    polystar = SearchHit(
+        discogs_id=6165448,
+        title="Various - Polystar 5",
+        catno="2475536",
+        year="1979",
+        country="Hong Kong",
+        formats=("Vinyl", "LP", "Compilation"),
+        labels=("Polystar",),
+        thumb_url=None,
+        uri="/release/6165448",
+    )
+    numeric = FakeDiscogs([(polystar,)])
+    numeric_found = search_user_catalog(
+        numeric,
+        artist="Multi-artist",
+        title="寶麗星5號",
+        query="2475536",
+        listing_media="LP",
+    )
+    assert numeric.calls[0]["catno"] == "2475536"
+    assert numeric.calls[0]["artist"] is None
+    assert [hit["id"] for hit in numeric_found] == [6165448]
     catalog = FakeDiscogs([(seven, lp)])
     found = search_user_catalog(
         catalog,

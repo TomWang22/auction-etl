@@ -69,6 +69,7 @@ def test_apply_auto_shelves_ready_and_queues_unknown(monkeypatch) -> None:
     marked: list[tuple] = []
     owned: list[tuple] = []
     bills: list[list] = []
+    filled: list[dict] = []
 
     def fake_mark(*args, **kwargs):
         marked.append(kwargs)
@@ -79,9 +80,14 @@ def test_apply_auto_shelves_ready_and_queues_unknown(monkeypatch) -> None:
     def fake_bill(*args, **kwargs):
         bills.append(kwargs.get("copies") or [])
 
+    def fake_fill(*args, **kwargs):
+        filled.append(kwargs)
+        return 1
+
     monkeypatch.setattr(apply_mod, "mark_listing_purchased", fake_mark)
     monkeypatch.setattr(apply_mod, "save_owned_copy", fake_owned)
     monkeypatch.setattr(apply_mod, "save_package_bill", fake_bill)
+    monkeypatch.setattr(apply_mod, "fill_owned_purchase_facts", fake_fill)
     monkeypatch.setattr(
         apply_mod,
         "save_pending_purchases",
@@ -96,13 +102,16 @@ def test_apply_auto_shelves_ready_and_queues_unknown(monkeypatch) -> None:
         user_id="user-1",
         purchases=purchases,
     )
-    assert result.shelved_count == 1
-    assert result.skipped_count == 1
+    # ready + already (has billing_note) both auto-shelf; unknown goes to review
+    assert result.shelved_count == 2
+    assert result.skipped_count == 0
     assert result.review_count == 1
     assert [p.external_id for p in result.review_purchases] == ["m_unk"]
     assert len(marked) == 1
     assert marked[0]["listing_id"] == "m_ready"
     assert owned == []
+    assert len(filled) == 1
+    assert filled[0]["listing_id"] == "m_old"
 
 
 def test_apply_groups_package_bills_by_order_id(monkeypatch) -> None:

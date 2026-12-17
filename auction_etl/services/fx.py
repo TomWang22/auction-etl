@@ -13,6 +13,10 @@ FRANKFURTER_URL = (
     "?base={base}&symbols={quote}"
 )
 
+# Process-wide Frankfurter memo so Acquisition/Spend cold loads share rates
+# instead of re-hitting the network for the same (currency, day) pairs.
+_RATE_CACHE: dict[tuple[str, str, str], FxQuote] = {}
+
 
 @dataclass(frozen=True, slots=True)
 class FxQuote:
@@ -21,6 +25,12 @@ class FxQuote:
     rate: Decimal
     rate_date: date
     source: str
+
+
+def clear_rate_cache() -> None:
+    """Drop process FX memo (tests / forced refresh)."""
+
+    _RATE_CACHE.clear()
 
 
 def latest_rate(
@@ -62,8 +72,14 @@ def rate_on(
             source="identity",
         )
 
+    when_key = when or on.isoformat()
+    cache_key = (base, quote, when_key)
+    cached = _RATE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     url = FRANKFURTER_URL.format(
-        when=when or on.isoformat(),
+        when=when_key,
         base=base,
         quote=quote,
     )
@@ -90,10 +106,12 @@ def rate_on(
             f"Invalid FX response for {base}/{quote}."
         ) from exc
 
-    return FxQuote(
+    quote_row = FxQuote(
         base=base,
         quote=quote,
         rate=rate,
         rate_date=rate_date,
         source="Frankfurter / ECB reference rate",
     )
+    _RATE_CACHE[cache_key] = quote_row
+    return quote_row
