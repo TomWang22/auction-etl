@@ -14,13 +14,14 @@ const PRIMARY_DOORS = [
     icon: '📈',
     title: 'Market prices',
     description:
-      'What a pressing sold for across shops — and what you paid when that sale is one you own.',
+      'What your copies (and others) sold for across shops — including what you paid when you own that sale.',
   },
   {
     to: '/refresh',
     icon: '🔄',
     title: 'Keep data fresh',
-    description: 'Pull the latest Yahoo Auctions, Yahoo フリマ, eBay, and Gripsweat sales.',
+    description:
+      'Freshen marketplace sales (Yahoo / eBay / Gripsweat) — not your personal bills. Bring those in under My records.',
   },
 ] as const
 
@@ -62,10 +63,13 @@ export default function HomePage() {
   return (
     <div className="page">
       <header className="page-head">
-        <h1>Auction ETL</h1>
+        <h1>My collection desk</h1>
         <p className="muted">
           For collectors and record shops — your buys, market comps, and fresher sales data.
           Yahoo Auctions, Yahoo フリマ, eBay, and Gripsweat in one place.
+        </p>
+        <p className="muted small" style={{ marginTop: '0.25rem' }}>
+          Auction ETL under the hood — staff tools stay in More tools / Advanced.
         </p>
         <p className="muted small" style={{ marginTop: '0.45rem' }}>
           Best on a computer at a desk. Phone works for a quick look, but bringing in bills and

@@ -45,13 +45,14 @@ export const NAV_SECTIONS: NavSection[] = [
         label: 'Market prices',
         icon: '📈',
         helpText:
-          'Completed sales for a catalog number — including what you paid when you own a copy.',
+          'What your copies (and others) sold for — including what you paid when you own a sale.',
       },
       {
         path: '/refresh',
         label: 'Keep data fresh',
         icon: '🔄',
-        helpText: 'Pull the latest Yahoo Auctions, Yahoo フリマ, eBay, and Gripsweat sales.',
+        helpText:
+          'Freshen marketplace sales (not your bills — those come in under My records).',
       },
     ],
   },
