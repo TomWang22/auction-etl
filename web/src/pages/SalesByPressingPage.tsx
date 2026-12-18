@@ -87,6 +87,37 @@ function displayPrice(
   currency: DisplayCurrency,
   fallbackJpyPerUsd: number | null,
 ): number | null {
+  // Purchased = owned: prefer the collector paid amount on Bought rows so the
+  // historical chart reflects where this account bought the copy.
+  const purchase = Number(row.purchase_price)
+  const purchaseCode = String(row.purchase_currency || '').trim().toUpperCase()
+  const isBought =
+    String(row.ownership || '').trim() === 'Bought' ||
+    (Number.isFinite(purchase) && purchase > 0)
+  if (isBought && Number.isFinite(purchase) && purchase > 0) {
+    const rate = Number(row.fx_rate_to_usd)
+    if (currency === 'USD') {
+      if (!purchaseCode || purchaseCode === 'USD') return purchase
+      if (purchaseCode === 'JPY' && Number.isFinite(rate) && rate > 0) {
+        return purchase * rate
+      }
+      if (purchaseCode === 'JPY' && fallbackJpyPerUsd != null && fallbackJpyPerUsd > 0) {
+        return purchase / fallbackJpyPerUsd
+      }
+      if (Number.isFinite(rate) && rate > 0 && purchaseCode !== 'USD') {
+        return purchase * rate
+      }
+    } else {
+      if (purchaseCode === 'JPY') return purchase
+      if ((!purchaseCode || purchaseCode === 'USD') && fallbackJpyPerUsd != null) {
+        return purchase * fallbackJpyPerUsd
+      }
+      if (Number.isFinite(rate) && rate > 0 && purchaseCode === 'USD') {
+        return purchase / rate
+      }
+    }
+  }
+
   const native = Number(row.gross_price)
   const usd = Number(row.gross_price_usd)
   const code = String(row.currency || '').trim().toUpperCase()
@@ -153,8 +184,28 @@ function monthKey(iso: string): string {
 const salesColumns: ColDef[] = [
   { field: 'cover_url', headerName: 'Cover', width: 72, cellRenderer: ThumbCell, sortable: false, filter: false },
   { field: 'ended_at', headerName: 'Sold', width: 150, valueFormatter: (p) => formatCell(p.value) },
+  {
+    field: 'ownership',
+    headerName: 'Ownership',
+    width: 110,
+    valueGetter: (p) =>
+      String(p.data?.ownership || '').trim() === 'Bought' ||
+      (Number(p.data?.purchase_price) > 0)
+        ? 'Bought'
+        : 'Market',
+  },
   { field: 'marketplace', headerName: 'Marketplace', width: 120 },
   { field: 'sale_type', headerName: 'Sale type', width: 110 },
+  {
+    field: 'purchase_price',
+    headerName: 'You paid',
+    width: 110,
+    valueGetter: (p) => {
+      const amount = p.data?.purchase_price
+      if (amount == null || amount === '') return ''
+      return nativeMoney(amount, p.data?.purchase_currency || 'USD')
+    },
+  },
   {
     field: 'gross_price_usd',
     headerName: 'USD',
@@ -368,6 +419,12 @@ export default function SalesByPressingPage() {
       const saleType = String(row.sale_type || 'Sale')
       const bidRaw = Number(row.bid_count)
       const title = String(row.title || '').trim()
+      const bought =
+        String(row.ownership || '').trim() === 'Bought' ||
+        Number(row.purchase_price) > 0
+      const nativeLabel = bought
+        ? nativeMoney(row.purchase_price, row.purchase_currency || row.currency)
+        : nativeMoney(row.gross_price, row.currency)
       points.push({
         x: ended,
         y: price,
@@ -377,11 +434,12 @@ export default function SalesByPressingPage() {
         seller: String(row.seller || '').trim(),
         completedLabel: formatDateTime(row.ended_at),
         displayPriceLabel: money(price, displayCurrency),
-        nativePriceLabel: nativeMoney(row.gross_price, row.currency),
+        nativePriceLabel: nativeLabel,
         mediaCondition: String(row.media_condition || '').trim() || 'Unknown',
         coverCondition: String(row.cover_condition || '').trim() || 'Unknown',
         auctionRunLabel: auctionRunLabel(row.opening_at, row.ended_at, saleType),
         title: title || undefined,
+        ownership: bought ? 'Bought' : 'Market',
       })
     }
     return points.sort((a, b) => a.x - b.x)
@@ -429,6 +487,25 @@ export default function SalesByPressingPage() {
   }, [filteredSales])
 
   const distributionSeries = useMemo(() => {
+    const hasBought = pricedSales.some(
+      ({ row }) =>
+        String(row.ownership || '').trim() === 'Bought' || Number(row.purchase_price) > 0,
+    )
+    if (hasBought) {
+      const byOwnership = new Map<string, number[]>()
+      for (const { row, price } of pricedSales) {
+        const key =
+          String(row.ownership || '').trim() === 'Bought' || Number(row.purchase_price) > 0
+            ? 'Bought'
+            : 'Market'
+        const list = byOwnership.get(key) || []
+        list.push(price)
+        byOwnership.set(key, list)
+      }
+      return ['Market', 'Bought']
+        .filter((label) => byOwnership.has(label))
+        .map((label) => ({ label, values: byOwnership.get(label) || [] }))
+    }
     const byMarketplace = new Map<string, number[]>()
     for (const { row, price } of pricedSales) {
       const key = String(row.marketplace || 'unknown')
@@ -806,6 +883,17 @@ export default function SalesByPressingPage() {
                     <span className="muted small">Comparable sales</span>
                     <strong>{chartMetrics.sales}</strong>
                   </div>
+                  {Number(stats.bought) > 0 ||
+                  historyPoints.some((p) => p.ownership === 'Bought') ? (
+                    <div className="stat-chip">
+                      <span className="muted small">Your purchases</span>
+                      <strong>
+                        {historyPoints.filter((p) => p.ownership === 'Bought').length ||
+                          Number(stats.bought) ||
+                          0}
+                      </strong>
+                    </div>
+                  ) : null}
                   <div className="stat-chip">
                     <span className="muted small">Median</span>
                     <strong>{moneyFmt(chartMetrics.median)}</strong>
@@ -839,9 +927,9 @@ export default function SalesByPressingPage() {
                 />
                 <h3>Sales history</h3>
                 <p className="muted small">
-                  Each row is one completed sale. Hover a chart point for condition, sale type,
-                  bids, seller, and auction run. The table keeps the original amount plus stored
-                  USD.
+                  Each row is one completed sale. Rows you own are tagged Bought — You paid uses
+                  your purchase cost (purchased = owned). Hover a chart point for condition, sale
+                  type, bids, seller, and auction run.
                 </p>
                 <DataGrid rows={filteredSales} columns={salesColumns} height={320} />
               </>
@@ -892,7 +980,7 @@ export default function SalesByPressingPage() {
           <p className="muted small">
             One record keeps Yahoo Auctions, Yahoo フリマ, eBay, and Gripsweat together (Buyee
             twins collapse to Yahoo when ids match). Charts use your display currency from stored
-            prices and FX; each row still shows the original amount. Zero-bid auctions are left out.
+            prices and FX; Bought points use your purchase cost. Zero-bid auctions are left out.
             Marketplace and seller pills narrow the comparable set like Streamlit.
           </p>
         </>

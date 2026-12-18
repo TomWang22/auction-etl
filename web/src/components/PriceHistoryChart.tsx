@@ -17,7 +17,11 @@ export type PriceHistoryPoint = {
   coverCondition: string
   auctionRunLabel?: string
   title?: string
+  /** Bought = this account's purchased (owned) copy; Market = comparable. */
+  ownership?: 'Bought' | 'Market'
 }
+
+const BOUGHT_FILL = '#c9a227'
 
 const MARKET_COLORS = ['#4c78a8', '#e45756', '#72b7b2', '#f58518', '#54a24b', '#b279a2', '#ff9da6']
 
@@ -84,6 +88,11 @@ export default function PriceHistoryChart({
     return names
   }, [usable])
 
+  const hasBought = useMemo(
+    () => usable.some((p) => p.ownership === 'Bought'),
+    [usable],
+  )
+
   const color = (marketplace: string) =>
     MARKET_COLORS[Math.max(0, markets.indexOf(marketplace)) % MARKET_COLORS.length]
 
@@ -145,12 +154,13 @@ export default function PriceHistoryChart({
   const bidMax = bidValues.length ? Math.max(...bidValues) : 1
 
   function radius(point: PriceHistoryPoint): number {
+    const boughtBoost = point.ownership === 'Bought' ? 1.5 : 0
     if (point.saleType !== 'Auction' || point.bidCount == null || !Number.isFinite(point.bidCount)) {
-      return 5.5
+      return 5.5 + boughtBoost
     }
-    if (bidMax <= bidMin) return 7
+    if (bidMax <= bidMin) return 7 + boughtBoost
     const t = (point.bidCount - bidMin) / (bidMax - bidMin)
-    return 5 + t * 5
+    return 5 + t * 5 + boughtBoost
   }
 
   const hovered = hoverIndex == null ? null : usable[hoverIndex]
@@ -261,20 +271,23 @@ export default function PriceHistoryChart({
               </text>
             </>
           )}
-          {usable.map((point, index) => (
-            <circle
-              key={`${point.x}-${point.y}-${index}`}
-              cx={sx(point.x)}
-              cy={sy(point.y)}
-              r={radius(point)}
-              fill={color(point.marketplace)}
-              opacity={hoverIndex == null || hoverIndex === index ? 0.92 : 0.35}
-              stroke="#fff"
-              strokeWidth={1.25}
-              className="price-history-point"
-              onMouseEnter={() => setHoverIndex(index)}
-            />
-          ))}
+          {usable.map((point, index) => {
+            const bought = point.ownership === 'Bought'
+            return (
+              <circle
+                key={`${point.x}-${point.y}-${index}`}
+                cx={sx(point.x)}
+                cy={sy(point.y)}
+                r={radius(point)}
+                fill={bought ? BOUGHT_FILL : color(point.marketplace)}
+                opacity={hoverIndex == null || hoverIndex === index ? 0.92 : 0.35}
+                stroke={bought ? '#5c4a0a' : '#fff'}
+                strokeWidth={bought ? 2 : 1.25}
+                className="price-history-point"
+                onMouseEnter={() => setHoverIndex(index)}
+              />
+            )
+          })}
           <text x={pad.left} y={height - 8} className="chart-axis">
             Sale date (oldest → newest)
           </text>
@@ -290,8 +303,14 @@ export default function PriceHistoryChart({
         {hovered && (
           <div className="price-history-tooltip" style={tooltipStyle} role="status">
             <strong>{hovered.completedLabel}</strong>
+            {hovered.ownership === 'Bought' ? (
+              <span className="muted small">Your purchase (owned)</span>
+            ) : null}
             <span>{hovered.displayPriceLabel}</span>
-            <span className="muted small">Original {hovered.nativePriceLabel}</span>
+            <span className="muted small">
+              {hovered.ownership === 'Bought' ? 'You paid' : 'Original'}{' '}
+              {hovered.nativePriceLabel}
+            </span>
             <span>
               Media {hovered.mediaCondition || '—'} · Sleeve {hovered.coverCondition || '—'}
             </span>
@@ -319,6 +338,12 @@ export default function PriceHistoryChart({
             {market}
           </span>
         ))}
+        {hasBought ? (
+          <span className="legend-item">
+            <i style={{ background: BOUGHT_FILL }} />
+            Your purchase
+          </span>
+        ) : null}
         {stats && (
           <span className="muted small">
             Min {formatY(stats.min)} · Max {formatY(stats.max)}

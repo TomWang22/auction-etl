@@ -115,12 +115,13 @@ def pressing_sales(
     catalog_number: str = Query(..., min_length=1),
     media_type: str = Query(default=""),
     limit: int = Query(default=500, ge=1, le=2000),
-    _account: AccountContext = Depends(require_account),
+    account: AccountContext = Depends(require_account),
 ) -> dict[str, object]:
     rows = load_sales_for_catalog(
         get_engine(),
         catalog_number=catalog_number,
         media_type=media_type or None,
+        account_id=str(account.account_id),
         limit=limit,
     )
     prices = [
@@ -128,7 +129,8 @@ def pressing_sales(
         for r in rows
         if isinstance(r.get("gross_price_usd"), (int, float))
     ]
-    stats: dict[str, object] = {"sales": len(rows)}
+    bought = sum(1 for r in rows if str(r.get("ownership") or "") == "Bought")
+    stats: dict[str, object] = {"sales": len(rows), "bought": bought}
     if prices:
         stats["min_usd"] = round(min(prices), 2)
         stats["max_usd"] = round(max(prices), 2)

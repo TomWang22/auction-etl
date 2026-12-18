@@ -131,6 +131,26 @@ def test_catalog_fold_equates_space_and_hyphen() -> None:
     assert "_CATALOG_FOLD_EXPR" in page_source()
 
 
+def test_sales_for_catalog_overlays_owned_purchase() -> None:
+    """Purchased marks join onto comparable sales as Bought + purchase_price."""
+    from auction_etl.services import pressing_analytics
+
+    source = Path(
+        __file__
+    ).resolve().parents[1].joinpath(
+        "auction_etl/services/pressing_analytics.py"
+    ).read_text(encoding="utf-8")
+    block = source[source.index("def load_sales_for_catalog(") :]
+    assert "account_id" in block
+    assert "auction_collector owned" in block
+    assert "manual_purchase_price" in block
+    assert "Bought" in block
+    assert "ownership" in block
+    # Owned copies without gross_price still appear as Bought history points.
+    assert "manual_purchase_date::timestamptz" in block
+    assert "account_id" in pressing_analytics.load_sales_for_catalog.__code__.co_varnames
+
+
 def test_streamlit_tables_use_printf_money_not_altair_format() -> None:
     """NumberColumn must use $%.2f, not Altair's , .2f which renders literally."""
     source = page_source()

@@ -318,6 +318,7 @@ def load_sales_for_catalog(
     *,
     catalog_number: str,
     media_type: str | None = None,
+    account_id: str | UUID | None = None,
     limit: int = 500,
 ) -> list[dict[str, Any]]:
     """Completed comparable sales for one catalog/matrix number.
@@ -325,6 +326,11 @@ def load_sales_for_catalog(
     ``media_type`` is display metadata only — sales are not split by LP vs 7\"
     for the same catalog. The optional filter is ignored so one pressing shows
     every completed sale for that matrix.
+
+    When ``account_id`` is set, purchased marks for this account overlay
+    ``purchase_price`` / ``purchase_currency`` on the matching listing (same
+    as Streamlit Pressing Analytics Bought vs Market). Purchased = owned:
+    the point is still that market sale, with the collector's paid amount.
     """
     del media_type  # kept for API compatibility; catalog identity is the key
     conditions = [
@@ -337,53 +343,252 @@ def load_sales_for_catalog(
         "limit": max(1, min(int(limit), 2000)),
     }
     where_clause = "\nAND ".join(conditions)
-    sql = text(
-        f"""
-        SELECT
-            sale.marketplace,
-            sale.listing_id,
-            sale.opening_at,
-            COALESCE(sale.ended_at, sale.closing_at) AS ended_at,
-            sale.seller,
-            sale.title,
-            sale.auction_url,
-            sale.auction_format,
-            sale.effective_catalog_number AS catalog_number,
-            COALESCE(
-                family.display_artist,
-                sale.effective_artist
-            ) AS artist_name,
-            family.display_title AS album_title,
-            COALESCE(
-                NULLIF(BTRIM(sale.discogs_thumb_url), ''),
-                NULLIF(BTRIM(sale.image_url), '')
-            ) AS cover_url,
-            {ANALYTICS_MEDIA_SQL} AS media_type,
-            sale.effective_region AS region,
-            sale.gross_price,
-            sale.gross_price_usd,
-            sale.currency,
-            sale.fx_rate_to_usd,
-            sale.bid_count,
-            sale.effective_condition_media AS media_condition,
-            sale.effective_condition_cover AS cover_condition
-        FROM warehouse.auction_collector_effective sale
-        LEFT JOIN warehouse.pressing_identity pressing
-            ON pressing.id = sale.pressing_id
-        LEFT JOIN warehouse.release_family family
-            ON family.id = pressing.release_family_id
-        WHERE {where_clause}
-        ORDER BY
-            sale.ended_at DESC NULLS LAST,
-            sale.id DESC
-        LIMIT :limit
-        """
-    )
+    if account_id:
+        parameters["account_id"] = str(account_id)
+        sql = text(
+            f"""
+            SELECT
+                sale.marketplace,
+                sale.listing_id,
+                sale.opening_at,
+                COALESCE(sale.ended_at, sale.closing_at) AS ended_at,
+                sale.seller,
+                sale.title,
+                sale.auction_url,
+                sale.auction_format,
+                sale.effective_catalog_number AS catalog_number,
+                COALESCE(
+                    family.display_artist,
+                    sale.effective_artist
+                ) AS artist_name,
+                family.display_title AS album_title,
+                COALESCE(
+                    NULLIF(BTRIM(sale.discogs_thumb_url), ''),
+                    NULLIF(BTRIM(sale.image_url), '')
+                ) AS cover_url,
+                {ANALYTICS_MEDIA_SQL} AS media_type,
+                sale.effective_region AS region,
+                sale.gross_price,
+                sale.gross_price_usd,
+                sale.currency,
+                sale.fx_rate_to_usd,
+                sale.bid_count,
+                sale.effective_condition_media AS media_condition,
+                sale.effective_condition_cover AS cover_condition,
+                paid.manual_purchase_price AS purchase_price,
+                paid.manual_purchase_currency AS purchase_currency,
+                paid.manual_purchase_date AS purchase_date,
+                CASE
+                    WHEN paid.manual_purchase_price IS NOT NULL
+                     AND paid.manual_purchase_price > 0
+                    THEN 'Bought'
+                    ELSE 'Market'
+                END AS ownership
+            FROM warehouse.auction_collector_effective sale
+            LEFT JOIN warehouse.pressing_identity pressing
+                ON pressing.id = sale.pressing_id
+            LEFT JOIN warehouse.release_family family
+                ON family.id = pressing.release_family_id
+            LEFT JOIN LATERAL (
+                SELECT
+                    owned.manual_purchase_price,
+                    owned.manual_purchase_currency,
+                    owned.manual_purchase_date
+                FROM warehouse.auction_collector owned
+                WHERE owned.account_id = CAST(:account_id AS uuid)
+                  AND owned.marketplace::text = sale.marketplace::text
+                  AND owned.listing_id::text = sale.listing_id::text
+                  AND owned.manual_purchased IS TRUE
+                  AND owned.manual_purchase_price IS NOT NULL
+                ORDER BY owned.purchase_updated_at DESC NULLS LAST
+                LIMIT 1
+            ) paid ON TRUE
+            WHERE {where_clause}
+            ORDER BY
+                sale.ended_at DESC NULLS LAST,
+                sale.id DESC
+            LIMIT :limit
+            """
+        )
+    else:
+        sql = text(
+            f"""
+            SELECT
+                sale.marketplace,
+                sale.listing_id,
+                sale.opening_at,
+                COALESCE(sale.ended_at, sale.closing_at) AS ended_at,
+                sale.seller,
+                sale.title,
+                sale.auction_url,
+                sale.auction_format,
+                sale.effective_catalog_number AS catalog_number,
+                COALESCE(
+                    family.display_artist,
+                    sale.effective_artist
+                ) AS artist_name,
+                family.display_title AS album_title,
+                COALESCE(
+                    NULLIF(BTRIM(sale.discogs_thumb_url), ''),
+                    NULLIF(BTRIM(sale.image_url), '')
+                ) AS cover_url,
+                {ANALYTICS_MEDIA_SQL} AS media_type,
+                sale.effective_region AS region,
+                sale.gross_price,
+                sale.gross_price_usd,
+                sale.currency,
+                sale.fx_rate_to_usd,
+                sale.bid_count,
+                sale.effective_condition_media AS media_condition,
+                sale.effective_condition_cover AS cover_condition,
+                NULL::numeric AS purchase_price,
+                NULL::text AS purchase_currency,
+                NULL::date AS purchase_date,
+                'Market' AS ownership
+            FROM warehouse.auction_collector_effective sale
+            LEFT JOIN warehouse.pressing_identity pressing
+                ON pressing.id = sale.pressing_id
+            LEFT JOIN warehouse.release_family family
+                ON family.id = pressing.release_family_id
+            WHERE {where_clause}
+            ORDER BY
+                sale.ended_at DESC NULLS LAST,
+                sale.id DESC
+            LIMIT :limit
+            """
+        )
     with engine.connect() as connection:
         rows = connection.execute(sql, parameters).mappings().all()
+        # Purchased (= owned) copies often lack gross_price on the listing row,
+        # so they never enter completed-sale comparables. Still surface them on
+        # the price history as Bought points using purchase date + paid amount.
+        owned_extra: list[Any] = []
+        if account_id:
+            seen = {
+                (str(row.get("marketplace") or ""), str(row.get("listing_id") or ""))
+                for row in rows
+            }
+            owned_sql = text(
+                f"""
+                SELECT
+                    owned.marketplace::text AS marketplace,
+                    owned.listing_id::text AS listing_id,
+                    NULL::timestamptz AS opening_at,
+                    COALESCE(
+                        owned.manual_purchase_date::timestamptz,
+                        sale.ended_at,
+                        sale.closing_at
+                    ) AS ended_at,
+                    COALESCE(
+                        NULLIF(BTRIM(a.seller), ''),
+                        NULLIF(BTRIM(owned.marketplace::text), '')
+                    ) AS seller,
+                    COALESCE(
+                        NULLIF(BTRIM(sale.title), ''),
+                        NULLIF(BTRIM(a.title), ''),
+                        owned.listing_id::text
+                    ) AS title,
+                    a.auction_url,
+                    COALESCE(sale.auction_format, a.auction_format) AS auction_format,
+                    COALESCE(
+                        NULLIF(BTRIM(sale.effective_catalog_number), ''),
+                        NULLIF(BTRIM(owned.manual_catalog_number), '')
+                    ) AS catalog_number,
+                    COALESCE(
+                        family.display_artist,
+                        sale.effective_artist,
+                        a.artist
+                    ) AS artist_name,
+                    family.display_title AS album_title,
+                    COALESCE(
+                        NULLIF(BTRIM(sale.discogs_thumb_url), ''),
+                        NULLIF(BTRIM(a.discogs_thumb_url), ''),
+                        NULLIF(BTRIM(a.image_url), '')
+                    ) AS cover_url,
+                    COALESCE(
+                        NULLIF(BTRIM(sale.effective_media_type), ''),
+                        NULLIF(BTRIM(owned.manual_media_type), ''),
+                        NULLIF(BTRIM(a.media_type), ''),
+                        'UNKNOWN'
+                    ) AS media_type,
+                    COALESCE(sale.effective_region, owned.manual_region) AS region,
+                    owned.manual_purchase_price AS gross_price,
+                    CASE
+                        WHEN upper(btrim(COALESCE(owned.manual_purchase_currency, 'USD')))
+                             = 'USD'
+                        THEN owned.manual_purchase_price
+                        ELSE sale.gross_price_usd
+                    END AS gross_price_usd,
+                    COALESCE(
+                        NULLIF(BTRIM(owned.manual_purchase_currency), ''),
+                        'USD'
+                    ) AS currency,
+                    sale.fx_rate_to_usd,
+                    sale.bid_count,
+                    COALESCE(
+                        NULLIF(BTRIM(owned.manual_condition_media), ''),
+                        sale.effective_condition_media
+                    ) AS media_condition,
+                    COALESCE(
+                        NULLIF(BTRIM(owned.manual_condition_cover), ''),
+                        sale.effective_condition_cover
+                    ) AS cover_condition,
+                    owned.manual_purchase_price AS purchase_price,
+                    owned.manual_purchase_currency AS purchase_currency,
+                    owned.manual_purchase_date AS purchase_date,
+                    'Bought' AS ownership
+                FROM warehouse.auction_collector owned
+                LEFT JOIN warehouse.auction_collector_effective sale
+                  ON sale.marketplace::text = owned.marketplace::text
+                 AND sale.listing_id::text = owned.listing_id::text
+                LEFT JOIN warehouse.auction a
+                  ON a.marketplace::text = owned.marketplace::text
+                 AND a.listing_id::text = owned.listing_id::text
+                LEFT JOIN warehouse.pressing_identity pressing
+                  ON pressing.id = sale.pressing_id
+                LEFT JOIN warehouse.release_family family
+                  ON family.id = pressing.release_family_id
+                WHERE owned.account_id = CAST(:account_id AS uuid)
+                  AND owned.manual_purchased IS TRUE
+                  AND owned.manual_purchase_price IS NOT NULL
+                  AND owned.manual_purchase_price > 0
+                  AND (
+                    regexp_replace(
+                        upper(btrim(COALESCE(
+                            sale.effective_catalog_number,
+                            owned.manual_catalog_number,
+                            ''
+                        ))),
+                        '[^A-Z0-9]', '', 'g'
+                    ) = {_CATALOG_FOLD_PARAM}
+                  )
+                ORDER BY
+                    owned.manual_purchase_date DESC NULLS LAST,
+                    owned.listing_id
+                LIMIT :limit
+                """
+            )
+            for row in connection.execute(
+                owned_sql,
+                {
+                    "account_id": str(account_id),
+                    "catalog_number": catalog_number,
+                    "limit": max(1, min(int(limit), 2000)),
+                },
+            ).mappings():
+                key = (
+                    str(row.get("marketplace") or ""),
+                    str(row.get("listing_id") or ""),
+                )
+                if key in seen:
+                    continue
+                owned_extra.append(row)
+                seen.add(key)
     out: list[dict[str, Any]] = []
-    for row in rows:
+    for row in list(rows) + list(owned_extra):
         item = {key: _jsonable(value) for key, value in dict(row).items()}
         item["sale_type"] = _sale_type_label(item.get("auction_format"))
+        if not item.get("ownership"):
+            item["ownership"] = "Market"
         out.append(item)
     return out
