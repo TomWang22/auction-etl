@@ -67,6 +67,10 @@ export default function HomePage() {
           For collectors and record shops — your buys, market comps, and fresher sales data.
           Yahoo Auctions, Yahoo フリマ, eBay, and Gripsweat in one place.
         </p>
+        <p className="muted small" style={{ marginTop: '0.45rem' }}>
+          Best on a computer at a desk. Phone works for a quick look, but bringing in bills and
+          matching Discogs need a keyboard and a browser window for shop login.
+        </p>
       </header>
 
       <h2>What do you want to do?</h2>
