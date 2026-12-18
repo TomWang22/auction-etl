@@ -43,7 +43,7 @@ function importRecoveryFor(message: string, kind: 'paste' | 'upload' | 'sync'): 
         'Open the Buyee order or package page in Chrome while signed in.',
         'File → Save Page As… → Webpage, Complete (or HTML only).',
         'Upload that .html here, or paste the page text — not a screenshot.',
-        'If Sync Buyee is stuck, leave the Chrome window open until this page says Done.',
+        'If Bring in Buyee orders is stuck, leave the Chrome window open until this page says Done.',
       ],
     }
   }
@@ -54,7 +54,7 @@ function importRecoveryFor(message: string, kind: 'paste' | 'upload' | 'sync'): 
         'Open Purchase history or the order details page while signed in.',
         'Save the page as HTML, or select the order table and copy → paste here.',
         'Avoid “Listing is easy…” chrome pages — those are not orders.',
-        'For Sync eBay: sign in in the Chrome window that opens; do not close it early.',
+        'For Bring in eBay orders: sign in in the Chrome window that opens; do not close it early.',
       ],
     }
   }
@@ -78,6 +78,7 @@ function importRecoveryFor(message: string, kind: 'paste' | 'upload' | 'sync'): 
       shop: 'Inventory list',
       steps: [
         'Use a text/CSV list with catalog or title per line (not a photo of a notebook).',
+        'Only have a photo? Use Queue manual copy below — type the catalog or title one line at a time.',
         'Year-by-year lists and discogs: lines are OK — paste the whole block once.',
         'Unpaid re-pastes of the same stub are skipped on purpose so you do not get twins.',
       ],
@@ -88,7 +89,7 @@ function importRecoveryFor(message: string, kind: 'paste' | 'upload' | 'sync'): 
       shop: 'Upload',
       steps: [
         'Use .html, .htm, .txt, .csv, or .tsv — not PNG/JPG screenshots.',
-        'If you only have a screenshot, open the real order page and Save As HTML instead.',
+        'If you only have a screenshot, open the real order page and Save As HTML — or Queue manual copy with catalog/title.',
         'You can also paste the page text into the box below the upload button.',
       ],
     }
@@ -833,7 +834,7 @@ export default function CollectionPage() {
   async function landPick(externalId: string) {
     const pressingId = Number(pickChoice[externalId] || 0)
     if (!pressingId) {
-      setImportNote('Pick a pressing first.')
+      setImportNote('Pick a Discogs release first.')
       return
     }
     setImportBusy(true)
@@ -843,11 +844,11 @@ export default function CollectionPage() {
         method: 'POST',
         body: JSON.stringify({ external_id: externalId, pressing_id: pressingId }),
       })
-      setImportNote(String(result.note || 'Landed pick.'))
+      setImportNote(String(result.note || 'Used that Discogs release.'))
       setPickRows((rows) => rows.filter((row) => String(row.external_id || '') !== externalId))
       refreshAcquisition()
     } catch (e) {
-      setImportNote(e instanceof Error ? e.message : 'Land pick failed')
+      setImportNote(e instanceof Error ? e.message : 'Could not use that Discogs release')
     } finally {
       setImportBusy(false)
     }
@@ -1376,9 +1377,10 @@ export default function CollectionPage() {
           >
             <h3>Bring in purchases</h3>
             <p className="muted small">
-              Paste or upload an order page / CSV / inventory list, or sync eBay/Buyee (Chrome will
-              open — sign in there if asked). New rows land in the batch below; Apply moves them
-              into owned records.
+              Paste or upload an order page / CSV / inventory list, or bring in your eBay/Buyee
+              purchase history (Chrome opens so you can sign in). This is your bills — not the
+              marketplace sales refresh under Keep data fresh. New rows land in the batch below;
+              Apply moves them into owned records.
             </p>
             <div className="toolbar" style={{ marginBottom: '0.45rem' }}>
               <button
@@ -1387,7 +1389,7 @@ export default function CollectionPage() {
                 disabled={importBusy || syncPhase === 'waiting_login' || syncPhase === 'reading'}
                 onClick={() => beginHeadedSync('ebay')}
               >
-                Sync eBay
+                Bring in eBay orders
               </button>
               <button
                 type="button"
@@ -1395,7 +1397,7 @@ export default function CollectionPage() {
                 disabled={importBusy || syncPhase === 'waiting_login' || syncPhase === 'reading'}
                 onClick={() => beginHeadedSync('buyee')}
               >
-                Sync Buyee
+                Bring in Buyee orders
               </button>
               <label className="check-inline">
                 <input
@@ -1410,7 +1412,7 @@ export default function CollectionPage() {
               <div className="sync-progress-card" role="status">
                 <div className="batch-result-head">
                   <strong>
-                    Sync {syncShop === 'ebay' ? 'eBay' : 'Buyee'}
+                    Bring in {syncShop === 'ebay' ? 'eBay' : 'Buyee'} orders
                   </strong>
                   {(syncPhase === 'confirm' ||
                     syncPhase === 'done' ||
@@ -1560,7 +1562,7 @@ export default function CollectionPage() {
                   disabled={importBusy || pendingRows.length === 0}
                   onClick={() => void classifyPending()}
                 >
-                  Classify pending
+                  Re-check unmatched in this batch
                 </button>
               </details>
               {importNote && <span className="muted small">{importNote}</span>}
@@ -1682,9 +1684,10 @@ export default function CollectionPage() {
 
           {pickRows.length > 0 && (
             <div className="panel-card">
-              <h3>Need a pressing pick ({pickRows.length})</h3>
+              <h3>Same catalog — pick which Discogs release ({pickRows.length})</h3>
               <p className="muted small">
-                More than one warehouse pressing shares this catalog. Choose one, then land it.
+                More than one Discogs release shares this catalog number. Choose the right one,
+                then use it for this copy.
               </p>
               <div className="stack" style={{ gap: '0.55rem' }}>
                 {pickRows.map((row) => {
@@ -1708,7 +1711,7 @@ export default function CollectionPage() {
                           }))
                         }
                         style={{ minWidth: 280 }}
-                        aria-label={`Pressing for ${id}`}
+                        aria-label={`Discogs release for ${id}`}
                       >
                         {pressings.map((choice) => (
                           <option
@@ -1725,7 +1728,7 @@ export default function CollectionPage() {
                         disabled={importBusy || !pickChoice[id]}
                         onClick={() => void landPick(id)}
                       >
-                        Land pick
+                        Use this release
                       </button>
                     </div>
                   )
