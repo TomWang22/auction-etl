@@ -11,52 +11,76 @@ export interface NavItem {
 export interface NavSection {
   title: string
   description: string
-  /** Match Streamlit: Start here open; others start collapsed */
+  /** Start-here doors stay open; Advanced starts collapsed */
   defaultOpen?: boolean
   items: NavItem[]
 }
 
-/** Mirror app/navigation.py — same sections, labels, icons, and grouping. */
+/**
+ * Collector front doors first — My records / Market prices / Keep data fresh.
+ * Staff tools (match, pressings, evidence, rules) live under Advanced so a
+ * weekend buyer is not asked to pick among warehouse jobs.
+ */
 export const NAV_SECTIONS: NavSection[] = [
   {
     title: 'Start here',
-    description: 'Review a sale, bring in the latest ones, or match a new listing.',
+    description: 'Your copies, what they sold for, and fresher marketplace data.',
     defaultOpen: true,
     items: [
       {
         path: '/home',
         label: 'Home',
         icon: '🏠',
-        helpText: 'Start here and choose the job you want to do.',
+        helpText: 'Pick a job — records you own, market prices, or refresh sales.',
       },
       {
         path: '/collection',
-        label: 'My collection',
+        label: 'My records',
         icon: '💿',
         helpText:
-          'Shelf, Acquisition, and Spend — bring in eBay, Buyee, and Record City copies, then see landed cost charts.',
+          'Purchased (= owned) copies — bring in shop bills, match Discogs, fill condition, see spend.',
       },
+      {
+        path: '/sales-by-pressing',
+        label: 'Market prices',
+        icon: '📈',
+        helpText:
+          'Completed sales for a catalog number — including what you paid when you own a copy.',
+      },
+      {
+        path: '/refresh',
+        label: 'Keep data fresh',
+        icon: '🔄',
+        helpText: 'Pull the latest Yahoo Auctions, Yahoo フリマ, eBay, and Gripsweat sales.',
+      },
+    ],
+  },
+  {
+    title: 'Market desk',
+    description: 'Browse and fix individual marketplace listings when you need the full grid.',
+    defaultOpen: false,
+    items: [
       {
         path: '/',
         label: 'Review marketplace sales',
         icon: '🔎',
         helpText:
-          'Search Yahoo Auctions, Yahoo フリマ, eBay, and Gripsweat sales and inspect listing and pressing details.',
-      },
-      {
-        path: '/refresh',
-        label: 'Refresh marketplace sales',
-        icon: '🔄',
-        helpText:
-          'Check configured marketplaces for the latest available sales and process the refreshed data.',
+          'Search Yahoo Auctions, Yahoo フリマ, eBay, and Gripsweat sales and inspect listing details.',
       },
       {
         path: '/artists',
         label: 'Artists to track',
         icon: '🎵',
-        helpText:
-          'See which artists marketplace refreshes currently search for and open those searches.',
+        helpText: 'Choose which artists marketplace refreshes search for.',
       },
+    ],
+  },
+  {
+    title: 'Advanced',
+    description:
+      'Matching queues, pressing library, evidence, data quality, and maintenance — for staff workflows.',
+    defaultOpen: false,
+    items: [
       {
         path: '/match',
         label: 'Match new listings',
@@ -70,20 +94,6 @@ export const NAV_SECTIONS: NavSection[] = [
         icon: '✅',
         helpText:
           'Compare one auction copy with the expected contents of its assigned pressing.',
-      },
-    ],
-  },
-  {
-    title: 'Analysis & reports',
-    description: 'Sale history, pricing, data quality, and previous refresh results.',
-    defaultOpen: true,
-    items: [
-      {
-        path: '/sales-by-pressing',
-        label: 'Sales by pressing',
-        icon: '📈',
-        helpText:
-          'Analyze completed sales for exact catalog numbers and physical pressings.',
       },
       {
         path: '/data-quality',
@@ -105,13 +115,6 @@ export const NAV_SECTIONS: NavSection[] = [
         icon: '📄',
         helpText: 'Inspect previous refresh results and create reports or exports.',
       },
-    ],
-  },
-  {
-    title: 'Pressing library',
-    description: 'Physical pressing identities, expected contents, and supporting evidence.',
-    defaultOpen: false,
-    items: [
       {
         path: '/pressings',
         label: 'Manage pressings',
@@ -138,14 +141,6 @@ export const NAV_SECTIONS: NavSection[] = [
         icon: '🧾',
         helpText: 'Manage evidence sources and review multiple listing observations together.',
       },
-    ],
-  },
-  {
-    title: 'Advanced tools',
-    description:
-      'Less frequently used configuration, cleanup, and audited reference-maintenance tools.',
-    defaultOpen: false,
-    items: [
       {
         path: '/guided-workflow',
         label: 'Guided pressing workflow',

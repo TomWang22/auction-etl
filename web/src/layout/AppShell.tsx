@@ -72,7 +72,7 @@ export default function AppShell({ children }: { children?: ReactNode }) {
       </header>
       <nav className="sidenav" aria-label="Main">
         <div className="nav-brand-note muted small">
-          Yahoo Auctions, Yahoo フリマ, eBay, and Gripsweat sales, in one place.
+          My records · market prices · fresher sales — Yahoo, eBay, and Gripsweat.
         </div>
         {NAV_SECTIONS.map((section) => (
           <NavSectionBlock key={section.title} section={section} />

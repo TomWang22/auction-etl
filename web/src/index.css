@@ -870,10 +870,20 @@ input[readonly] { color: var(--muted); background: var(--panel); }
   box-shadow: 0 0.4rem 1rem rgba(49, 51, 63, 0.08);
   transform: translateY(-1px);
 }
+.home-primary-doors {
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+}
+.task-card-primary {
+  min-height: 9rem;
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+}
+.task-card-primary strong {
+  font-size: 1.25rem;
+}
 
 .workflow-strip {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   gap: 0.65rem;
   margin: 0.35rem 0 0.55rem;
 }
