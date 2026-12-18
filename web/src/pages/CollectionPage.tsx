@@ -31,6 +31,78 @@ function needsDiscogsPick(row: Row | null | undefined): boolean {
   return !isMatchedIdentity(row.identity_status)
 }
 
+type ImportRecovery = { shop: string; steps: string[] }
+
+/** Plain-English recovery when paste/upload/sync fails — not exception voice. */
+function importRecoveryFor(message: string, kind: 'paste' | 'upload' | 'sync'): ImportRecovery {
+  const text = message.toLowerCase()
+  if (text.includes('buyee') || (kind === 'sync' && text.includes('buyee'))) {
+    return {
+      shop: 'Buyee',
+      steps: [
+        'Open the Buyee order or package page in Chrome while signed in.',
+        'File → Save Page As… → Webpage, Complete (or HTML only).',
+        'Upload that .html here, or paste the page text — not a screenshot.',
+        'If Sync Buyee is stuck, leave the Chrome window open until this page says Done.',
+      ],
+    }
+  }
+  if (text.includes('ebay') || (kind === 'sync' && text.includes('ebay'))) {
+    return {
+      shop: 'eBay',
+      steps: [
+        'Open Purchase history or the order details page while signed in.',
+        'Save the page as HTML, or select the order table and copy → paste here.',
+        'Avoid “Listing is easy…” chrome pages — those are not orders.',
+        'For Sync eBay: sign in in the Chrome window that opens; do not close it early.',
+      ],
+    }
+  }
+  if (text.includes('record') || text.includes('recordcity')) {
+    return {
+      shop: 'Record City',
+      steps: [
+        'Open the invoice / order confirmation in the browser.',
+        'Copy the order text (or save as HTML) and paste it into Bring in.',
+        'Catalog numbers like MR 3037 help matching — include them when you can.',
+      ],
+    }
+  }
+  if (
+    text.includes('inventory') ||
+    text.includes('csv') ||
+    text.includes('tsv') ||
+    text.includes('where')
+  ) {
+    return {
+      shop: 'Inventory list',
+      steps: [
+        'Use a text/CSV list with catalog or title per line (not a photo of a notebook).',
+        'Year-by-year lists and discogs: lines are OK — paste the whole block once.',
+        'Unpaid re-pastes of the same stub are skipped on purpose so you do not get twins.',
+      ],
+    }
+  }
+  if (kind === 'upload') {
+    return {
+      shop: 'Upload',
+      steps: [
+        'Use .html, .htm, .txt, .csv, or .tsv — not PNG/JPG screenshots.',
+        'If you only have a screenshot, open the real order page and Save As HTML instead.',
+        'You can also paste the page text into the box below the upload button.',
+      ],
+    }
+  }
+  return {
+    shop: 'Purchase paste',
+    steps: [
+      'Paste text from an eBay, Buyee, Record City, or Discogs order page — not a cropped screenshot.',
+      'Or upload Save As HTML from that order page.',
+      'Empty paste / “no purchases found” usually means the page was a login wall or seller promo, not an order.',
+    ],
+  }
+}
+
 /** Same API tab ids; labels are collector jobs (owned / condition / spend). */
 const TABS = [
   { id: 'acquisition', label: 'My records' },
@@ -347,6 +419,9 @@ export default function CollectionPage() {
     'idle' | 'confirm' | 'waiting_login' | 'reading' | 'done' | 'error'
   >('idle')
   const [syncDetail, setSyncDetail] = useState<string | null>(null)
+  const [importRecovery, setImportRecovery] = useState<ImportRecovery | null>(null)
+  const [conditionView, setConditionView] = useState<'covers' | 'table'>('covers')
+  const [conditionFocus, setConditionFocus] = useState<'open' | 'all'>('open')
   const [spendPlatform, setSpendPlatform] = useState<
     'all' | 'ebay' | 'buyee' | 'recordcity' | 'discogs' | 'facebook'
   >('all')
@@ -413,6 +488,14 @@ export default function CollectionPage() {
   }, [tab, grain])
 
   const shelfRows = useMemo(() => extractRows(data).rows, [data])
+  const openConditionRows = useMemo(
+    () => shelfRows.filter((row) => !shelfAnatomyFilled(row)),
+    [shelfRows],
+  )
+  const conditionRows = useMemo(
+    () => (conditionFocus === 'open' ? openConditionRows : shelfRows),
+    [conditionFocus, openConditionRows, shelfRows],
+  )
   const breakdown = (stats?.breakdown as Row) || {}
   const formatCounts = (stats?.format_counts as Row) || {}
   const yearSpan = (stats?.year_span as Row) || {}
@@ -542,23 +625,33 @@ export default function CollectionPage() {
   async function runImport(raw?: string) {
     const text = (raw ?? paste).trim()
     if (!text) {
-      setImportNote('Paste or upload a purchase page first.')
+      const note = 'Paste or upload a purchase page first.'
+      setImportNote(note)
+      setImportRecovery(importRecoveryFor(note, 'paste'))
       return
     }
     setImportBusy(true)
     setImportNote(null)
+    setImportRecovery(null)
     try {
       const result = await fetchJson<Row>('/api/collection/import/paste', {
         method: 'POST',
         body: JSON.stringify({ text }),
       })
-      setImportNote(String(result.note || 'Queued.'))
+      const note = String(result.note || 'Queued.')
+      setImportNote(note)
       if (result.ok) {
         setPaste('')
+        setImportRecovery(null)
+        setAcqFocus('batch')
         refreshAcquisition()
+      } else {
+        setImportRecovery(importRecoveryFor(note, 'paste'))
       }
     } catch (e) {
-      setImportNote(e instanceof Error ? e.message : 'Import failed')
+      const message = e instanceof Error ? e.message : 'Import failed'
+      setImportNote(message)
+      setImportRecovery(importRecoveryFor(message, 'paste'))
     } finally {
       setImportBusy(false)
     }
@@ -567,6 +660,7 @@ export default function CollectionPage() {
   async function onPurchaseFiles(files: FileList | null) {
     if (!files?.length) return
     setImportNote(null)
+    setImportRecovery(null)
     try {
       const chunks: string[] = []
       let skipped = 0
@@ -589,17 +683,19 @@ export default function CollectionPage() {
       }
       const combined = [...chunks, paste].map((part) => part.trim()).filter(Boolean).join('\n\n')
       if (!combined) {
-        setImportNote(
-          skipped
-            ? 'No readable text — upload HTML/CSV/text (screenshot OCR stays on Streamlit for now).'
-            : 'No readable text in the selected files.',
-        )
+        const note = skipped
+          ? 'No readable text — upload HTML/CSV/text (screenshots are not read here).'
+          : 'No readable text in the selected files.'
+        setImportNote(note)
+        setImportRecovery(importRecoveryFor(note, 'upload'))
         return
       }
       setPaste(combined)
       await runImport(combined)
     } catch (e) {
-      setImportNote(e instanceof Error ? e.message : 'Upload failed')
+      const message = e instanceof Error ? e.message : 'Upload failed'
+      setImportNote(message)
+      setImportRecovery(importRecoveryFor(message, 'upload'))
     }
   }
 
@@ -810,6 +906,7 @@ export default function CollectionPage() {
       setSyncPhase('done')
       setSyncDetail(note)
       setImportNote(note)
+      setImportRecovery(null)
       setAcqFocus('batch')
       refreshAcquisition()
     } catch (e) {
@@ -817,6 +914,7 @@ export default function CollectionPage() {
       setSyncPhase('error')
       setSyncDetail(message)
       setImportNote(message)
+      setImportRecovery(importRecoveryFor(`${source} ${message}`, 'sync'))
     } finally {
       setImportBusy(false)
     }
@@ -983,21 +1081,110 @@ export default function CollectionPage() {
             Condition work on copies you already own — grades, obi, insert, sleeve. Ownership and
             bills live under <strong>My records</strong>.
           </p>
-          <div className="review-grid">
-            <DataGrid
-              rows={shelfRows}
-              columns={shelfColumns}
-              height={420}
-              rowHeight={48}
-              onRowClick={(row) => setSelectedShelf(row)}
-              getRowId={(row) => `${row.marketplace}:${row.listing_id}`}
-              selectedRowId={
-                selectedShelf
-                  ? `${selectedShelf.marketplace}:${selectedShelf.listing_id}`
-                  : null
-              }
-            />
+          <div className="toolbar" style={{ marginBottom: '0.45rem' }}>
+            <button
+              type="button"
+              className={conditionFocus === 'open' ? 'btn primary' : 'btn'}
+              onClick={() => setConditionFocus('open')}
+            >
+              Still open ({openConditionRows.length})
+            </button>
+            <button
+              type="button"
+              className={conditionFocus === 'all' ? 'btn primary' : 'btn'}
+              onClick={() => setConditionFocus('all')}
+            >
+              All copies ({shelfRows.length})
+            </button>
+            <span className="spacer" />
+            <button
+              type="button"
+              className={conditionView === 'covers' ? 'btn primary' : 'btn'}
+              onClick={() => setConditionView('covers')}
+            >
+              Covers
+            </button>
+            <button
+              type="button"
+              className={conditionView === 'table' ? 'btn primary' : 'btn'}
+              onClick={() => setConditionView('table')}
+            >
+              Table
+            </button>
           </div>
+          {conditionView === 'covers' ? (
+            <div className="discogs-cover-pile" role="list">
+              {conditionRows.length === 0 ? (
+                <p className="muted small">
+                  {conditionFocus === 'open'
+                    ? 'Condition checklist is filled on every copy here.'
+                    : 'No copies on this condition list yet.'}
+                </p>
+              ) : (
+                conditionRows.map((row) => {
+                  const id = `${row.marketplace}:${row.listing_id}`
+                  const selected =
+                    selectedShelf != null &&
+                    `${selectedShelf.marketplace}:${selectedShelf.listing_id}` === id
+                  const thumb = String(
+                    row.listing_image_url || row.image_url || row.discogs_thumb_url || '',
+                  ).trim()
+                  const title = String(row.title || row.listing_id || 'Copy').trim()
+                  const gaps = anatomyGaps(row)
+                  const meta = [
+                    row.marketplace,
+                    row.catalog_number,
+                    gaps.length ? `open: ${gaps.slice(0, 2).join(', ')}` : 'filled',
+                  ]
+                    .map((part) => String(part || '').trim())
+                    .filter(Boolean)
+                    .join(' · ')
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      role="listitem"
+                      className={
+                        selected ? 'discogs-cover-card active' : 'discogs-cover-card'
+                      }
+                      onClick={() => setSelectedShelf(row)}
+                    >
+                      {thumb ? (
+                        <img src={thumb} alt="" referrerPolicy="no-referrer" />
+                      ) : (
+                        <span className="discogs-cover-empty" aria-hidden />
+                      )}
+                      <span className="discogs-cover-body">
+                        <strong>{title}</strong>
+                        <span className="muted small">{meta}</span>
+                        {gaps.length ? (
+                          <span className="status-badge status-warn">Still open</span>
+                        ) : (
+                          <span className="status-badge status-ok">Filled</span>
+                        )}
+                      </span>
+                    </button>
+                  )
+                })
+              )}
+            </div>
+          ) : (
+            <div className="review-grid">
+              <DataGrid
+                rows={conditionRows}
+                columns={shelfColumns}
+                height={420}
+                rowHeight={48}
+                onRowClick={(row) => setSelectedShelf(row)}
+                getRowId={(row) => `${row.marketplace}:${row.listing_id}`}
+                selectedRowId={
+                  selectedShelf
+                    ? `${selectedShelf.marketplace}:${selectedShelf.listing_id}`
+                    : null
+                }
+              />
+            </div>
+          )}
           {advanceNote && tab === 'shelf' && (
             <p className="ok small" style={{ marginTop: '0.45rem' }}>
               {advanceNote}
@@ -1005,7 +1192,7 @@ export default function CollectionPage() {
           )}
           <CollectionAnatomyEditor
             row={selectedShelf}
-            emptyHint="Select a copy to fill condition — same menu as Review marketplace sales."
+            emptyHint="Select a cover (or table row) to fill condition — grades, obi, insert, sleeve."
             onSaved={handleAnatomySaved(shelfRows, setSelectedShelf)}
           />
         </>
@@ -1378,6 +1565,34 @@ export default function CollectionPage() {
               </details>
               {importNote && <span className="muted small">{importNote}</span>}
             </div>
+            {importRecovery ? (
+              <div className="import-recovery-card" role="status">
+                <div className="batch-result-head">
+                  <strong>Try this for {importRecovery.shop}</strong>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setImportRecovery(null)}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+                <ol className="import-recovery-steps">
+                  {importRecovery.steps.map((step) => (
+                    <li key={step}>{step}</li>
+                  ))}
+                </ol>
+              </div>
+            ) : (
+              <details className="acq-advanced" style={{ marginTop: '0.35rem' }}>
+                <summary className="muted small">If paste or upload fails</summary>
+                <ul className="import-recovery-steps" style={{ marginTop: '0.35rem' }}>
+                  <li>eBay / Buyee: Save the order page as HTML while signed in — not a screenshot.</li>
+                  <li>Record City: paste the invoice text including catalog numbers.</li>
+                  <li>Inventory lists: text/CSV with catalog or title per line; unpaid re-pastes are skipped on purpose.</li>
+                </ul>
+              </details>
+            )}
             {Object.keys(classifyStats).length > 0 && (
               <p className="muted small" style={{ marginTop: '0.35rem' }}>
                 Last classify:{' '}

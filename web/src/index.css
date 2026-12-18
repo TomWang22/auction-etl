@@ -871,11 +871,27 @@ input[readonly] { color: var(--muted); background: var(--panel); }
   transform: translateY(-1px);
 }
 .batch-result-card,
-.sync-progress-card {
+.sync-progress-card,
+.import-recovery-card {
   border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
   border-radius: 0.65rem;
   padding: 0.75rem 0.9rem;
   background: color-mix(in srgb, var(--accent) 6%, var(--bg));
+}
+.import-recovery-card {
+  margin-top: 0.55rem;
+  border-color: color-mix(in srgb, #8a6508 40%, var(--border));
+  background: rgba(200, 146, 10, 0.08);
+}
+.import-recovery-steps {
+  margin: 0.35rem 0 0;
+  padding-left: 1.2rem;
+  color: var(--text);
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+.import-recovery-steps li + li {
+  margin-top: 0.25rem;
 }
 .sync-progress-card {
   margin-bottom: 0.65rem;
