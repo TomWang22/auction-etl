@@ -870,6 +870,50 @@ input[readonly] { color: var(--muted); background: var(--panel); }
   box-shadow: 0 0.4rem 1rem rgba(49, 51, 63, 0.08);
   transform: translateY(-1px);
 }
+.owned-copy-chips {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 0.5rem;
+}
+.owned-copy-chip {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.45rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 0.55rem;
+  background: var(--bg);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  min-height: 3.5rem;
+}
+.owned-copy-chip.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg));
+}
+.owned-copy-chip img,
+.owned-copy-chip-empty {
+  width: 40px;
+  height: 40px;
+  object-fit: cover;
+  border-radius: 0.25rem;
+  flex-shrink: 0;
+  background: var(--panel);
+}
+.owned-copy-chip-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 0;
+}
+.owned-copy-chip-body strong {
+  font-size: 0.9rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .acq-step-strip {
   display: flex;
   flex-wrap: wrap;

@@ -235,6 +235,14 @@ const salesColumns: ColDef[] = [
   },
 ]
 
+type OwnedCopyChip = {
+  catalog: string
+  title: string
+  artist: string
+  thumb: string
+  copies: number
+}
+
 export default function SalesByPressingPage() {
   const [q, setQ] = useState('')
   const [query, setQuery] = useState('')
@@ -255,6 +263,51 @@ export default function SalesByPressingPage() {
   const [displayCurrency, setDisplayCurrency] = useState<DisplayCurrency>(() =>
     readDisplayCurrency('USD'),
   )
+  const [ownedCopies, setOwnedCopies] = useState<OwnedCopyChip[]>([])
+
+  useEffect(() => {
+    let cancelled = false
+    fetchJson('/api/collection/acquisition')
+      .then((payload) => {
+        if (cancelled) return
+        const rows = extractRows(payload).rows.filter(
+          (row) => String(row.queue || '') === 'purchased',
+        )
+        const byCat = new Map<string, OwnedCopyChip>()
+        for (const row of rows) {
+          const catalog = String(row.catalog_number || row.manual_catalog_number || '')
+            .trim()
+          if (!catalog) continue
+          const key = catalog.replace(/[^A-Za-z0-9]/g, '').toUpperCase()
+          if (!key) continue
+          const current = byCat.get(key)
+          if (current) {
+            current.copies += 1
+            continue
+          }
+          byCat.set(key, {
+            catalog,
+            title: String(row.title || row.album_title || catalog).trim(),
+            artist: String(row.artist || row.artist_name || '').trim(),
+            thumb: String(
+              row.discogs_thumb_url || row.listing_image_url || row.image_url || '',
+            ).trim(),
+            copies: 1,
+          })
+        }
+        setOwnedCopies(
+          [...byCat.values()].sort((a, b) =>
+            (a.artist || a.title).localeCompare(b.artist || b.title),
+          ),
+        )
+      })
+      .catch(() => {
+        if (!cancelled) setOwnedCopies([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -624,6 +677,22 @@ export default function SalesByPressingPage() {
     if (found) setSelected(found.row)
   }
 
+  function pickOwnedCopy(copy: OwnedCopyChip) {
+    setTrackedOnly(false)
+    setMarketFilter([])
+    setSellerFilter([])
+    setAnalysisTab('history')
+    if (copy.artist) setArtist(copy.artist)
+    setQ(copy.catalog)
+    setQuery(copy.catalog)
+    setSelected({
+      catalog_number: copy.catalog,
+      artist_name: copy.artist || null,
+      album_title: copy.title || null,
+      cover_url: copy.thumb || null,
+    })
+  }
+
   const selectedKey =
     selected == null
       ? ''
@@ -633,14 +702,62 @@ export default function SalesByPressingPage() {
   return (
     <div className="page">
       <header className="page-head">
-        <h1>Sales by pressing</h1>
+        <h1>Market prices</h1>
         <p className="muted">
-          Pick an artist first, then the pressing recorded under their name. Charts convert each
-          sale into your display currency from the stored amount (Yahoo Auctions, Yahoo フリマ,
-          eBay, and Gripsweat).
+          Start from a copy you own, or pick an artist then a catalog. Charts show market comps
+          and mark Your purchase when that sale is one you bought. Display currency converts
+          stored Yahoo Auctions, Yahoo フリマ, eBay, and Gripsweat amounts.
         </p>
       </header>
 
+      {ownedCopies.length > 0 && (
+        <section className="panel-card" style={{ marginBottom: '0.85rem' }}>
+          <h3 style={{ marginTop: 0 }}>Your copies</h3>
+          <p className="muted small" style={{ marginTop: 0 }}>
+            Tap a record you own to open its market history — no need to know the catalog first.
+          </p>
+          <div className="owned-copy-chips">
+            {ownedCopies.slice(0, 24).map((copy) => {
+              const active =
+                selected != null &&
+                String(selected.catalog_number || '')
+                  .replace(/[^A-Za-z0-9]/g, '')
+                  .toUpperCase() ===
+                  copy.catalog.replace(/[^A-Za-z0-9]/g, '').toUpperCase()
+              return (
+                <button
+                  key={copy.catalog}
+                  type="button"
+                  className={active ? 'owned-copy-chip active' : 'owned-copy-chip'}
+                  onClick={() => pickOwnedCopy(copy)}
+                  title={`${copy.catalog}${copy.copies > 1 ? ` · ${copy.copies} owned` : ''}`}
+                >
+                  {copy.thumb ? (
+                    <img src={copy.thumb} alt="" referrerPolicy="no-referrer" />
+                  ) : (
+                    <span className="owned-copy-chip-empty" aria-hidden />
+                  )}
+                  <span className="owned-copy-chip-body">
+                    <strong>{copy.title}</strong>
+                    <span className="muted small">
+                      {[copy.artist, copy.catalog, copy.copies > 1 ? `${copy.copies}×` : '']
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+          {ownedCopies.length > 24 ? (
+            <p className="muted small">
+              Showing 24 of {ownedCopies.length} owned catalogs — search below for the rest.
+            </p>
+          ) : null}
+        </section>
+      )}
+
+      <h3>Or browse by artist</h3>
       <form className="toolbar" onSubmit={submit}>
         <label className="field inline-field">
           <span>Artist</span>
