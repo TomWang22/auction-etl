@@ -9,6 +9,7 @@ interface Props {
   rows: Row[]
   columns?: ColDef[]
   height?: number | string
+  rowHeight?: number
   onRowClick?: (row: Row) => void
   getRowId?: (row: Row) => string
   selectedRowId?: string | null
@@ -20,6 +21,7 @@ export default function DataGrid({
   rows,
   columns,
   height = 480,
+  rowHeight,
   onRowClick,
   getRowId,
   selectedRowId,
@@ -74,6 +76,7 @@ export default function DataGrid({
         rowData={rows}
         columnDefs={colDefs}
         defaultColDef={defaultColDef}
+        rowHeight={rowHeight}
         tooltipShowDelay={400}
         getRowId={
           getRowId
