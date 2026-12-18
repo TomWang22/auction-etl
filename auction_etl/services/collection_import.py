@@ -690,6 +690,10 @@ def parse_logged_table(raw: str) -> tuple[ParsedPurchase, ...]:
         seen[purchase.external_id] = seen.get(purchase.external_id, 0) + 1
         copy_number = seen[purchase.external_id]
         if copy_number > 1:
+            # Unpaid inventory re-paste of the same stub → keep one row.
+            # A paid second copy still gets :2 so true duplicates can land.
+            if purchase.paid_on is None and purchase.paid_amount is None:
+                continue
             purchase = replace(
                 purchase,
                 external_id=f"{purchase.external_id}:{copy_number}",

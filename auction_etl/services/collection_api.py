@@ -32,15 +32,18 @@ from auction_etl.services.discogs_identity import catalog_token
 from auction_etl.services.fx import rate_on
 from auction_etl.services.collection_shelf import (
     anatomy_values_from_choice,
+    backfill_empty_log_facts_from_shop_owned,
     classify_purchases,
     ensure_anatomy_copy,
     fill_owned_purchase_facts,
     fill_purchase_blanks_only,
+    link_unique_local_pressings,
     mark_listing_purchased,
     fill_same_catalog_identities,
     propagate_catalog_identity_to_siblings,
     save_copy_anatomy,
     save_owned_copy,
+    seed_inventory_alias_catalogs,
 )
 from auction_etl.services.discogs_fill import apply_release_choice
 from auction_etl.services.discogs_identity import fold_catalog
@@ -692,7 +695,10 @@ def load_acquisition_rows(engine: Engine, account_id: str) -> dict[str, Any]:
                         owned.manual_sealed,
                         owned.manual_rental,
                         owned.manual_sticker,
-                        a.discogs_thumb_url,
+                        COALESCE(
+                            NULLIF(BTRIM(sale.discogs_thumb_url), ''),
+                            NULLIF(BTRIM(a.discogs_thumb_url), '')
+                        ) AS discogs_thumb_url,
                         sale.identity_status,
                         sale.pressing_id,
                         sale.effective_catalog_number,
@@ -778,7 +784,10 @@ def load_acquisition_rows(engine: Engine, account_id: str) -> dict[str, Any]:
                         NULL AS manual_sealed,
                         NULL AS manual_rental,
                         NULL AS manual_sticker,
-                        listing.discogs_thumb_url,
+                        COALESCE(
+                            NULLIF(BTRIM(sale.discogs_thumb_url), ''),
+                            NULLIF(BTRIM(listing.discogs_thumb_url), '')
+                        ) AS discogs_thumb_url,
                         sale.identity_status,
                         o.pressing_id,
                         sale.effective_catalog_number,
@@ -818,8 +827,15 @@ def load_acquisition_rows(engine: Engine, account_id: str) -> dict[str, Any]:
                       AND collector.listing_id IS NULL
                     ) purchased_marks
                     ORDER BY
-                      -- Incomplete inventory stubs last so eBay/Buyee bills
-                      -- are not screened under empty log: rows.
+                      -- Need a Discogs pick first so unmatched copies are
+                      -- obvious; incomplete inventory stubs still last.
+                      (
+                        pressing_id IS NULL
+                        OR lower(COALESCE(identity_status, '')) IN (
+                          'unmatched', 'unknown', 'new',
+                          'needs_review', 'need_decision', 'review', 'ambiguous'
+                        )
+                      ) DESC,
                       (manual_purchase_date IS NULL) ASC,
                       (manual_purchase_price IS NULL) ASC,
                       CASE
@@ -941,13 +957,29 @@ def match_shelf_discogs(
 
     from auction_etl.services.discogs_client import DiscogsClient
 
+    backfill = backfill_empty_log_facts_from_shop_owned(
+        engine,
+        account_id=account_id,
+        user_id=user_id,
+    )
+    seeded = seed_inventory_alias_catalogs(
+        engine,
+        account_id=account_id,
+        user_id=user_id,
+    )
+    linked = link_unique_local_pressings(
+        engine,
+        account_id=account_id,
+        user_id=user_id,
+    )
     rows = _filter_tracked_shelf(
         _shelf_query_rows(engine, account_id),
         tracked_names=enabled_tracked_artist_names(engine, account_id=account_id),
     )
     client = None
     try:
-        client = DiscogsClient(timeout=8.0)
+        # Short timeout — Match should not hang the collection page.
+        client = DiscogsClient(timeout=3.0)
     except Exception:
         client = None
     stats = fill_same_catalog_identities(
@@ -961,8 +993,15 @@ def match_shelf_discogs(
     return {
         "ok": True,
         "stats": stats,
+        "backfill": backfill,
+        "seeded": seeded,
+        "linked": linked,
         "note": (
-            f"Discogs match: copied {stats.get('copied', 0)}, "
+            f"Discogs match: filled {backfill.get('filled', 0)} shop→log, "
+            f"collapsed {backfill.get('collapsed_suffix_twins', 0)} twin(s), "
+            f"seeded {seeded.get('seeded', 0)} catalog(s), "
+            f"linked {linked.get('linked', 0)} pressing(s); "
+            f"copied {stats.get('copied', 0)}, "
             f"searched {stats.get('searched', 0)}, "
             f"filled {stats.get('filled_search', 0)}."
         ),

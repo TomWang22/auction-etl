@@ -4498,14 +4498,18 @@ _DISCOGS_INVENTORY_LOG_IDS = frozenset(
 
 _CATALOG_TOKEN_RE = re.compile(
     r"(?i)\b("
-    r"MRM[\s\-]?\d{3,4}|MR[\s\-]?\d{3,4}|"
+    r"MRM[\s\-]?\d{3,4}|MRZ?[\s\-]?\d{3,6}(?:/\d{2,4})?|"
     r"LFLP[\s\-]?\d{2,4}|"
-    r"18TR[\s\-]?\d{3,4}|28TR[\s\-]?\d{3,4}|"
+    r"18TR[\s\-]?\d{3,4}|28TR[\s\-]?\d{3,4}|28MX[\s\-]?\d{3,4}|"
+    r"UPJY[\s\-]?\d{3,4}|"
     r"2427[\s\-]?\d{3}|2488[\s\-]?\d{3}|"
     r"811[\s\-]?\d{3,4}[\s\-]?\d?|813[\s\-]?\d{3,4}[\s\-]?\d?|817[\s\-]?\d{3,4}[\s\-]?\d?|"
     r"2664475"
     r")\b"
 )
+
+# Paste "same external_id again" → log:…:: → log:…:::2
+_INVENTORY_COPY_SUFFIX_RE = re.compile(r"^(log:.+):(\d+)$", re.IGNORECASE)
 
 
 # Cross-language / marketing-title aliases so eBay English titles hit CJK inventory.
@@ -4516,6 +4520,24 @@ _INVENTORY_PHRASE_ALIASES: tuple[tuple[str, ...], ...] = (
     ("一封情書", "A Love Letter"),
     ("小城故事", "Small Town Story"),
     ("ベスト20", "Best 20", "BEST 20", "best20"),
+    (
+        "パーフェクト24",
+        "Perfect 24",
+        "perfect 24",
+        "perfect24",
+    ),
+    (
+        "演歌のメッセージ",
+        "enka no message",
+        "enkanomessage",
+        "ENKA MESSAGE",
+        "Enka Message",
+    ),
+    (
+        "ゴールデン・ダブル・デラックス",
+        "ゴールデンダブルデラックス",
+        "golden double deluxe",
+    ),
 )
 
 
@@ -4614,8 +4636,12 @@ def match_shop_owned_to_empty_log_stubs(
             cat_score = 10 * len(shop_cats & log_cats)
             score = title_score + cat_score
             listing = str(log_row.get("listing_id") or "").casefold()
-            # Prefer the with-insert twin when two inventory stubs share a catno.
-            tie = 1 if "withinsert" in listing or "with_insert" in listing else 0
+            # Prefer with-insert, then the base id over a paste :::2 twin.
+            tie = 0
+            if "withinsert" in listing or "with_insert" in listing:
+                tie += 2
+            if inventory_log_base_id(listing) is None:
+                tie += 1
             if score > best_score or (score == best_score and tie > best_tie):
                 best_score = score
                 best = log_row
@@ -4626,6 +4652,447 @@ def match_shop_owned_to_empty_log_stubs(
         remaining.pop(best_index)
         matches.append((dict(shop), best, best_score))
     return matches
+
+
+def inventory_log_base_id(listing_id: object) -> str | None:
+    """Base log id when listing is a paste copy-suffix twin (…:::2), else None."""
+
+    text = str(listing_id or "").strip()
+    match = _INVENTORY_COPY_SUFFIX_RE.match(text)
+    if match is None:
+        return None
+    return match.group(1)
+
+
+# Title-alias → printed catalog when inventory / shop left the catno blank.
+_INVENTORY_ALIAS_CATALOGS: tuple[tuple[frozenset[str], str, str], ...] = (
+    (
+        frozenset(
+            {
+                "パーフェクト24",
+                "Perfect 24",
+                "perfect 24",
+                "perfect24",
+            }
+        ),
+        "MR9949/50",
+        "LP",
+    ),
+    (
+        frozenset(
+            {
+                "演歌のメッセージ",
+                "enka no message",
+                "enkanomessage",
+                "ENKA MESSAGE",
+                "Enka Message",
+            }
+        ),
+        "28MX 1004",
+        "LP",
+    ),
+    (
+        frozenset(
+            {
+                "ゴールデン・ダブル・デラックス",
+                "ゴールデンダブルデラックス",
+                "golden double deluxe",
+            }
+        ),
+        "MRZ 9229/30",
+        "LP",
+    ),
+    (
+        frozenset({"寶麗星7號", "寶麗星7", "polystar 7", "polystar7"}),
+        "2475 548",
+        "LP",
+    ),
+)
+
+# Yeu Jow 「鄧麗君之歌第N集」 — Discogs titles are the song name, not the volume.
+_YEU_JOW_VOLUME_CATALOGS: dict[int, str] = {
+    1: "AWK-003",
+    2: "AWK-006",
+    3: "AWK-007",
+    4: "AWK-010",
+    5: "AWK-011",
+    6: "AWK-014",
+    7: "AWK-028",
+    9: "AWK-032",
+    12: "AWK-035",
+}
+_YEU_JOW_VOLUME_RE = re.compile(
+    r"鄧麗君之歌\s*第?\s*([0-9]+|[一二三四五六七八九十]+)\s*集"
+)
+_YEU_JOW_CN_DIGITS = {
+    "一": 1,
+    "二": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+    "十": 10,
+    "十一": 11,
+    "十二": 12,
+}
+
+
+def inventory_alias_catalog(title: object) -> tuple[str, str] | None:
+    """Return (catalog, media) when a title matches a known inventory alias."""
+
+    text_value = str(title or "")
+    volume_hit = _YEU_JOW_VOLUME_RE.search(text_value)
+    if volume_hit is not None:
+        raw = volume_hit.group(1)
+        if raw.isdigit():
+            volume = int(raw)
+        else:
+            volume = _YEU_JOW_CN_DIGITS.get(raw)
+        if volume is not None:
+            catalog = _YEU_JOW_VOLUME_CATALOGS.get(volume)
+            if catalog:
+                return catalog, "LP"
+    keys = inventory_title_keys(title)
+    # Polystar 7 / 寶麗星7號 is not in the CJK phrase list — match directly.
+    compact = re.sub(r"\s+", "", text_value.casefold())
+    if "寶麗星7" in text_value or "polystar7" in compact or "polystar7號" in compact:
+        return "2475 548", "LP"
+    if not keys:
+        return None
+    for aliases, catalog, media in _INVENTORY_ALIAS_CATALOGS:
+        if keys & aliases:
+            return catalog, media
+    return None
+
+
+def empty_inventory_suffix_twins_to_drop(
+    rows: Sequence[dict[str, Any]],
+) -> list[str]:
+    """Unpaid …:N inventory ids whose base id already exists in the set.
+
+    Paste re-lists the same unpaid stub as log:…:::2. When the base row is
+    present (paid or unpaid), the empty suffix twin is noise — drop it so
+    shop fill cannot land on a duplicate and leave the real bill unmatched.
+    A paid suffix twin is kept (true second copy).
+    """
+
+    by_id = {
+        str(row.get("listing_id") or "").strip(): row
+        for row in rows
+        if str(row.get("listing_id") or "").strip()
+    }
+    drop: list[str] = []
+    for listing_id, row in by_id.items():
+        base = inventory_log_base_id(listing_id)
+        if base is None or base not in by_id:
+            continue
+        if row.get("paid"):
+            continue
+        drop.append(listing_id)
+    return drop
+
+
+def seed_inventory_alias_catalogs(
+    engine: Engine,
+    *,
+    account_id: str,
+    user_id: str,
+) -> dict[str, Any]:
+    """Write printed catalogs onto empty log stubs from known title aliases."""
+
+    with engine.connect() as connection:
+        rows = list(
+            connection.execute(
+                text(
+                    """
+                    SELECT owned.marketplace::text AS marketplace,
+                           owned.listing_id::text AS listing_id,
+                           COALESCE(sale.title, a.title, '') AS title,
+                           COALESCE(
+                               owned.manual_catalog_number,
+                               sale.effective_catalog_number,
+                               a.catalog_number
+                           ) AS cat
+                    FROM warehouse.auction_collector owned
+                    LEFT JOIN warehouse.auction_collector_effective sale
+                      ON sale.marketplace::text = owned.marketplace::text
+                     AND sale.listing_id::text = owned.listing_id::text
+                    LEFT JOIN warehouse.auction a
+                      ON a.marketplace::text = owned.marketplace::text
+                     AND a.listing_id::text = owned.listing_id::text
+                    WHERE owned.account_id = CAST(:account_id AS uuid)
+                      AND lower(btrim(owned.marketplace::text)) IN ('log', 'discogs')
+                      AND COALESCE(owned.manual_purchased, false) = true
+                      AND COALESCE(
+                            NULLIF(BTRIM(owned.manual_catalog_number), ''),
+                            NULLIF(BTRIM(sale.effective_catalog_number), ''),
+                            NULLIF(BTRIM(a.catalog_number), '')
+                          ) IS NULL
+
+                    UNION ALL
+
+                    SELECT o.source AS marketplace,
+                           o.external_id AS listing_id,
+                           COALESCE(o.title, '') AS title,
+                           o.catalog_number AS cat
+                    FROM warehouse.owned_copy o
+                    LEFT JOIN warehouse.auction_collector c
+                      ON c.account_id = o.account_id
+                     AND lower(btrim(c.marketplace::text)) = lower(btrim(o.source))
+                     AND c.listing_id::text = o.external_id::text
+                    WHERE o.account_id = CAST(:account_id AS uuid)
+                      AND lower(btrim(o.source)) = 'log'
+                      AND c.listing_id IS NULL
+                      AND NULLIF(BTRIM(o.catalog_number), '') IS NULL
+                    """
+                ),
+                {"account_id": account_id},
+            ).mappings()
+        )
+    seeded = 0
+    details: list[dict[str, str]] = []
+    for row in rows:
+        aliased = inventory_alias_catalog(row.get("title"))
+        if aliased is None:
+            continue
+        market = str(row.get("marketplace") or "").strip()
+        listing = str(row.get("listing_id") or "").strip()
+        if not market or not listing:
+            continue
+        wrote = save_copy_anatomy(
+            engine,
+            account_id=account_id,
+            user_id=user_id,
+            marketplace=market,
+            listing_id=listing,
+            values={
+                "manual_catalog_number": aliased[0],
+                "manual_media_type": aliased[1],
+            },
+        )
+        if not wrote:
+            continue
+        seeded += 1
+        details.append(
+            {
+                "marketplace": market,
+                "listing_id": listing,
+                "catalog": aliased[0],
+            }
+        )
+    return {"ok": True, "seeded": seeded, "details": details}
+
+
+def _pick_pressing_for_inventory_row(
+    *,
+    title: str,
+    catalog_number: str,
+    listing_id: str,
+    by_fold: dict[str, tuple[Any, ...]],
+) -> Any | None:
+    """Unique local pressing from printed catno and/or title catalog tokens."""
+
+    keys = inventory_catalog_keys(catalog_number, title, listing_id)
+    # Prefer real catalog tokens over the whole log:… body fold.
+    preferred = {
+        key
+        for key in keys
+        if key
+        and not key.startswith("LOG")
+        and not key.isdigit()
+        and len(key) >= 4
+    } or keys
+    hits: dict[int, Any] = {}
+    for key in preferred:
+        for choice in by_fold.get(key) or ():
+            hits[int(choice.pressing_id)] = choice
+    if not hits:
+        return None
+    if len(hits) == 1:
+        return next(iter(hits.values()))
+    # Ambiguous catno (e.g. MRM-1002) — prefer album title overlap.
+    title_fold = re.sub(r"\s+", "", title.casefold())
+    scored: list[tuple[int, Any]] = []
+    for choice in hits.values():
+        album = re.sub(r"\s+", "", str(choice.album_title or "").casefold())
+        score = 0
+        if album and album in title_fold:
+            score += 10
+        if album:
+            for chunk in re.findall(r"[\u4e00-\u9fff]{2,}|[a-z0-9]{4,}", album):
+                if chunk in title_fold:
+                    score += 1
+        scored.append((score, choice))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    if scored and scored[0][0] > 0 and (
+        len(scored) == 1 or scored[0][0] > scored[1][0]
+    ):
+        return scored[0][1]
+    return None
+
+
+def link_unique_local_pressings(
+    engine: Engine,
+    *,
+    account_id: str,
+    user_id: str,
+) -> dict[str, Any]:
+    """Attach a pressing when printed/title catalog tokens uniquely match locally."""
+
+    with engine.connect() as connection:
+        rows = list(
+            connection.execute(
+                text(
+                    """
+                    SELECT owned.marketplace::text AS marketplace,
+                           owned.listing_id::text AS listing_id,
+                           COALESCE(sale.title, a.title, '') AS title,
+                           COALESCE(
+                               owned.manual_catalog_number,
+                               sale.effective_catalog_number,
+                               a.catalog_number
+                           ) AS catalog_number,
+                           sale.pressing_id
+                    FROM warehouse.auction_collector owned
+                    LEFT JOIN warehouse.auction_collector_effective sale
+                      ON sale.marketplace::text = owned.marketplace::text
+                     AND sale.listing_id::text = owned.listing_id::text
+                    LEFT JOIN warehouse.auction a
+                      ON a.marketplace::text = owned.marketplace::text
+                     AND a.listing_id::text = owned.listing_id::text
+                    WHERE owned.account_id = CAST(:account_id AS uuid)
+                      AND COALESCE(owned.manual_purchased, false) = true
+                      AND sale.pressing_id IS NULL
+                    """
+                ),
+                {"account_id": account_id},
+            ).mappings()
+        )
+    folds: set[str] = set()
+    for row in rows:
+        folds |= inventory_catalog_keys(
+            row.get("catalog_number"),
+            row.get("title"),
+            row.get("listing_id"),
+        )
+    folds = {fold for fold in folds if fold and not fold.startswith("LOG")}
+    if not folds:
+        return {"ok": True, "linked": 0}
+    by_fold = _pressings_for(engine, folds)
+    linked = 0
+    for row in rows:
+        choice = _pick_pressing_for_inventory_row(
+            title=str(row.get("title") or ""),
+            catalog_number=str(row.get("catalog_number") or ""),
+            listing_id=str(row.get("listing_id") or ""),
+            by_fold=by_fold,
+        )
+        if choice is None:
+            continue
+        market = str(row.get("marketplace") or "").strip()
+        listing = str(row.get("listing_id") or "").strip()
+        if not market or not listing:
+            continue
+        if not ensure_anatomy_copy(
+            engine,
+            account_id=account_id,
+            user_id=user_id,
+            marketplace=market,
+            listing_id=listing,
+        ):
+            continue
+        assign_known_pressing(
+            engine,
+            marketplace=market,
+            listing_id=listing,
+            pressing_id=int(choice.pressing_id),
+        )
+        catalog = str(choice.catalog_number or "").strip()
+        if catalog:
+            save_copy_anatomy(
+                engine,
+                account_id=account_id,
+                user_id=user_id,
+                marketplace=market,
+                listing_id=listing,
+                values={"manual_catalog_number": catalog},
+            )
+        linked += 1
+    return {"ok": True, "linked": linked}
+
+
+def collapse_empty_inventory_suffix_twins(
+    engine: Engine,
+    *,
+    account_id: str,
+    user_id: str,
+) -> dict[str, Any]:
+    """Delete unpaid paste :::2 inventory twins when the base stub exists."""
+
+    with engine.connect() as connection:
+        rows = list(
+            connection.execute(
+                text(
+                    """
+                    SELECT listing_id::text AS listing_id,
+                           (manual_purchase_date IS NOT NULL
+                            AND manual_purchase_price IS NOT NULL) AS paid
+                    FROM warehouse.auction_collector
+                    WHERE account_id = CAST(:account_id AS uuid)
+                      AND lower(btrim(marketplace::text)) = 'log'
+                      AND COALESCE(manual_purchased, false) = true
+
+                    UNION ALL
+
+                    SELECT external_id AS listing_id,
+                           (paid_on IS NOT NULL AND paid_amount IS NOT NULL) AS paid
+                    FROM warehouse.owned_copy
+                    WHERE account_id = CAST(:account_id AS uuid)
+                      AND lower(btrim(source)) = 'log'
+                    """
+                ),
+                {"account_id": account_id},
+            ).mappings()
+        )
+    drop_ids = empty_inventory_suffix_twins_to_drop([dict(row) for row in rows])
+    if not drop_ids:
+        return {"ok": True, "removed": 0, "listing_ids": []}
+    removed = 0
+    with account_transaction(
+        engine,
+        account_id=UUID(str(account_id)),
+        user_id=UUID(str(user_id)),
+    ) as connection:
+        for listing_id in drop_ids:
+            deleted_owned = connection.execute(
+                text(
+                    """
+                    DELETE FROM warehouse.owned_copy
+                    WHERE account_id = CAST(:account_id AS uuid)
+                      AND lower(btrim(source)) = 'log'
+                      AND external_id = :listing_id
+                    """
+                ),
+                {"account_id": account_id, "listing_id": listing_id},
+            )
+            deleted_coll = connection.execute(
+                text(
+                    """
+                    DELETE FROM warehouse.auction_collector
+                    WHERE account_id = CAST(:account_id AS uuid)
+                      AND lower(btrim(marketplace::text)) = 'log'
+                      AND listing_id::text = :listing_id
+                    """
+                ),
+                {"account_id": account_id, "listing_id": listing_id},
+            )
+            removed += max(deleted_owned.rowcount or 0, 0) + max(
+                deleted_coll.rowcount or 0, 0
+            )
+    return {"ok": True, "removed": removed, "listing_ids": list(drop_ids)}
 
 
 def backfill_empty_log_facts_from_shop_owned(
@@ -4643,6 +5110,12 @@ def backfill_empty_log_facts_from_shop_owned(
     log note points at them.
     """
 
+    collapsed = collapse_empty_inventory_suffix_twins(
+        engine,
+        account_id=account_id,
+        user_id=user_id,
+    )
+
     with engine.connect() as connection:
         shop_rows = list(
             connection.execute(
@@ -4654,6 +5127,7 @@ def backfill_empty_log_facts_from_shop_owned(
                         external_id,
                         title,
                         catalog_number AS cat,
+                        media_type,
                         paid_on,
                         delivered_on,
                         paid_amount,
@@ -4677,6 +5151,10 @@ def backfill_empty_log_facts_from_shop_owned(
                             owned.manual_catalog_number,
                             a.catalog_number
                         ) AS cat,
+                        coalesce(
+                            owned.manual_media_type,
+                            a.media_type
+                        ) AS media_type,
                         owned.manual_purchase_date AS paid_on,
                         owned.manual_delivered_on AS delivered_on,
                         owned.manual_purchase_price AS paid_amount,
@@ -4701,7 +5179,7 @@ def backfill_empty_log_facts_from_shop_owned(
             connection.execute(
                 text(
                     """
-                    SELECT owned.listing_id,
+                    SELECT owned.listing_id::text AS listing_id,
                            COALESCE(
                                owned.manual_catalog_number,
                                sale.effective_catalog_number,
@@ -4720,6 +5198,23 @@ def backfill_empty_log_facts_from_shop_owned(
                       AND COALESCE(owned.manual_purchased, false) = true
                       AND owned.manual_purchase_date IS NULL
                       AND owned.listing_id::text <> ALL(:discogs_skip)
+
+                    UNION ALL
+
+                    -- Inventory stubs that never got a collector row yet.
+                    SELECT o.external_id AS listing_id,
+                           o.catalog_number AS cat,
+                           COALESCE(o.title, '') AS title
+                    FROM warehouse.owned_copy o
+                    LEFT JOIN warehouse.auction_collector c
+                      ON c.account_id = o.account_id
+                     AND lower(btrim(c.marketplace::text)) = 'log'
+                     AND c.listing_id::text = o.external_id::text
+                    WHERE o.account_id = CAST(:account_id AS uuid)
+                      AND lower(btrim(o.source)) = 'log'
+                      AND o.paid_on IS NULL
+                      AND c.listing_id IS NULL
+                      AND o.external_id <> ALL(:discogs_skip)
                     """
                 ),
                 {
@@ -4751,19 +5246,33 @@ def backfill_empty_log_facts_from_shop_owned(
             f"; via {layer})."
         )
         note = f"{link}\n{prior_note}".strip() if prior_note else link
+        values: dict[str, Any] = {
+            "manual_purchase_price": shop.get("paid_amount"),
+            "manual_purchase_currency": currency,
+            "manual_purchase_date": shop.get("paid_on"),
+            "manual_delivered_on": shop.get("delivered_on"),
+            "manual_purchase_notes": note[:4000],
+        }
+        shop_cat = str(shop.get("cat") or "").strip()
+        shop_media = str(shop.get("media_type") or "").strip()
+        if shop_media:
+            values["manual_media_type"] = shop_media
+        # Prefer known alias catalog over shop spellings like MR994950 for MR9949/50.
+        aliased = inventory_alias_catalog(log_row.get("title")) or inventory_alias_catalog(
+            shop.get("title")
+        )
+        if aliased is not None:
+            values["manual_catalog_number"] = aliased[0]
+            values.setdefault("manual_media_type", aliased[1])
+        elif shop_cat:
+            values["manual_catalog_number"] = shop_cat
         wrote = save_copy_anatomy(
             engine,
             account_id=account_id,
             user_id=user_id,
             marketplace="log",
             listing_id=listing_id,
-            values={
-                "manual_purchase_price": shop.get("paid_amount"),
-                "manual_purchase_currency": currency,
-                "manual_purchase_date": shop.get("paid_on"),
-                "manual_delivered_on": shop.get("delivered_on"),
-                "manual_purchase_notes": note[:4000],
-            },
+            values=values,
         )
         if not wrote:
             continue
@@ -4790,6 +5299,39 @@ def backfill_empty_log_facts_from_shop_owned(
                     },
                 )
                 removed += max(deleted.rowcount or 0, 0)
+        elif layer == "collector" and source in {"ebay", "buyee"} and external_id:
+            # Money lives on the log anatomy home — drop the shop purchased
+            # mark so Purchased marks / spend do not double-count the copy.
+            with account_transaction(
+                engine,
+                account_id=UUID(str(account_id)),
+                user_id=UUID(str(user_id)),
+            ) as connection:
+                cleared = connection.execute(
+                    text(
+                        """
+                        UPDATE warehouse.auction_collector
+                        SET manual_purchased = false,
+                            manual_purchase_price = NULL,
+                            manual_purchase_date = NULL,
+                            manual_delivered_on = NULL,
+                            manual_purchase_notes = :note,
+                            updated_at = now()
+                        WHERE account_id = CAST(:account_id AS uuid)
+                          AND lower(btrim(marketplace::text)) =
+                              lower(btrim(:marketplace))
+                          AND listing_id::text = :listing_id
+                          AND COALESCE(manual_purchased, false) = true
+                        """
+                    ),
+                    {
+                        "account_id": account_id,
+                        "marketplace": source,
+                        "listing_id": external_id,
+                        "note": f"Purchase facts moved to log {listing_id}.",
+                    },
+                )
+                removed += max(cleared.rowcount or 0, 0)
         details.append(
             {
                 "log_listing_id": listing_id,
@@ -4806,5 +5348,7 @@ def backfill_empty_log_facts_from_shop_owned(
         "matched": len(pairs),
         "filled": filled,
         "removed_owned_copies": removed,
+        "collapsed_suffix_twins": collapsed.get("removed", 0),
+        "collapsed_listing_ids": collapsed.get("listing_ids", []),
         "details": details,
     }
