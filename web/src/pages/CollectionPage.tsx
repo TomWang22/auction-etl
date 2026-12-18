@@ -5,6 +5,7 @@ import type { BarDatum } from '../components/BarChart'
 import DataGrid from '../components/DataGrid'
 import CollectionAnatomyEditor from '../components/CollectionAnatomyEditor'
 import StatusBadge from '../components/StatusBadge'
+import ThumbCell from '../components/ThumbCell'
 import Tabs from '../components/Tabs'
 import { useApi } from '../components/useApi'
 import { fetchJson, qs } from '../lib/api'
@@ -19,22 +20,78 @@ import {
   type CollectionSaveNotice,
 } from '../lib/collectionNav'
 import { mediaLabelWithDiscCount } from '../lib/completeness'
+import { isMatchedIdentity } from '../lib/reviewNav'
 import { extractRows, formatCell } from '../lib/rows'
 
+/** No pressing / open identity — user still needs to pick a Discogs release. */
+function needsDiscogsPick(row: Row | null | undefined): boolean {
+  if (!row) return false
+  const pressing = row.pressing_id
+  if (pressing == null || pressing === '') return true
+  return !isMatchedIdentity(row.identity_status)
+}
+
+/** Same API tab ids; labels are collector jobs (owned / condition / spend). */
 const TABS = [
-  { id: 'shelf', label: 'Shelf' },
-  { id: 'acquisition', label: 'Acquisition' },
-  { id: 'spend', label: 'Spend' },
+  { id: 'acquisition', label: 'My records' },
+  { id: 'shelf', label: 'Condition' },
+  { id: 'spend', label: 'Spending' },
 ] as const
 type TabId = (typeof TABS)[number]['id']
 
+type AcqFocus = 'all' | 'bring_in' | 'batch' | 'discogs' | 'incomplete'
+
+const ACQ_STEPS: Array<{ id: AcqFocus; label: string; hint: string }> = [
+  {
+    id: 'bring_in',
+    label: '1 · Bring in',
+    hint: 'Paste, upload, or sync shop bills into the holding bay',
+  },
+  {
+    id: 'batch',
+    label: '2 · Check batch',
+    hint: 'Inspect pending rows, then Apply to owned records',
+  },
+  {
+    id: 'discogs',
+    label: '3 · Match Discogs',
+    hint: 'Open owned copies that still need a Discogs pick',
+  },
+  {
+    id: 'incomplete',
+    label: '4 · Bill facts',
+    hint: 'Fill missing purchase date or price on owned copies',
+  },
+]
+
 const shelfColumns: ColDef[] = [
+  {
+    field: 'listing_image_url',
+    headerName: 'Photo',
+    width: 64,
+    cellRenderer: ThumbCell,
+    sortable: false,
+    filter: false,
+    valueGetter: (p) => p.data?.listing_image_url || p.data?.image_url || '',
+  },
+  {
+    field: 'discogs_thumb_url',
+    headerName: 'Discogs',
+    width: 64,
+    cellRenderer: ThumbCell,
+    sortable: false,
+    filter: false,
+  },
   { field: 'marketplace', headerName: 'Marketplace', width: 120 },
   { field: 'listing_id', headerName: 'Listing', width: 140 },
   {
     field: 'identity_status',
     headerName: 'Identity',
-    width: 118,
+    width: 130,
+    headerTooltip:
+      'Pick Discogs = still need a release · Confirm Discogs = ambiguous candidates · Matched = done',
+    valueGetter: (p) =>
+      p.data?.identity_status || (needsDiscogsPick(p.data) ? 'unmatched' : ''),
     cellRenderer: StatusBadge,
   },
   {
@@ -102,6 +159,23 @@ function purchasedMoneyOrBlank(
 }
 
 const purchasedColumns: ColDef[] = [
+  {
+    field: 'listing_image_url',
+    headerName: 'Photo',
+    width: 64,
+    cellRenderer: ThumbCell,
+    sortable: false,
+    filter: false,
+    valueGetter: (p) => p.data?.listing_image_url || p.data?.image_url || '',
+  },
+  {
+    field: 'discogs_thumb_url',
+    headerName: 'Discogs',
+    width: 64,
+    cellRenderer: ThumbCell,
+    sortable: false,
+    filter: false,
+  },
   { field: 'marketplace', headerName: 'Marketplace', width: 120 },
   { field: 'listing_id', headerName: 'Listing', width: 140 },
   {
@@ -136,6 +210,16 @@ const purchasedColumns: ColDef[] = [
       }
       return <span className="status-badge status-warn">Incomplete</span>
     },
+  },
+  {
+    field: 'identity_status',
+    headerName: 'Identity',
+    width: 130,
+    headerTooltip:
+      'Pick Discogs = still need a release · Confirm Discogs = ambiguous candidates · Matched = done',
+    valueGetter: (p) =>
+      p.data?.identity_status || (needsDiscogsPick(p.data) ? 'unmatched' : ''),
+    cellRenderer: StatusBadge,
   },
   { field: 'artist', headerName: 'Artist', width: 140 },
   {
@@ -230,7 +314,7 @@ function pairsToBars(pairs: unknown): BarDatum[] {
 }
 
 export default function CollectionPage() {
-  const [tab, setTab] = useState<TabId>('shelf')
+  const [tab, setTab] = useState<TabId>('acquisition')
   const [grain, setGrain] = useState<'week' | 'month' | 'year'>('year')
   const [acqKey, setAcqKey] = useState(0)
   const [shelfKey, setShelfKey] = useState(0)
@@ -238,6 +322,7 @@ export default function CollectionPage() {
   const [selectedPurchased, setSelectedPurchased] = useState<Row | null>(null)
   const [advanceNote, setAdvanceNote] = useState<string | null>(null)
   const [focusKey, setFocusKey] = useState<string | null>(null)
+  const [acqFocus, setAcqFocus] = useState<AcqFocus>('all')
   const [spendPlatform, setSpendPlatform] = useState<
     'all' | 'ebay' | 'buyee' | 'recordcity' | 'discogs' | 'facebook'
   >('all')
@@ -313,14 +398,35 @@ export default function CollectionPage() {
     () => acquisitionRows.filter((row) => String(row.queue || '') === 'pending'),
     [acquisitionRows],
   )
-  const purchasedRows = useMemo(
-    () => acquisitionRows.filter((row) => String(row.queue || '') === 'purchased'),
-    [acquisitionRows],
-  )
+  const allPurchasedRows = useMemo(() => {
+    const rows = acquisitionRows.filter(
+      (row) => String(row.queue || '') === 'purchased',
+    )
+    // Surface Discogs picks first so they are not buried under matched bills.
+    return [...rows].sort((a, b) => {
+      const aPick = needsDiscogsPick(a) ? 0 : 1
+      const bPick = needsDiscogsPick(b) ? 0 : 1
+      if (aPick !== bPick) return aPick - bPick
+      return 0
+    })
+  }, [acquisitionRows])
   const incompletePurchaseFacts = useMemo(
-    () => purchasedRows.filter((row) => purchasedFactGaps(row).length > 0).length,
-    [purchasedRows],
+    () => allPurchasedRows.filter((row) => purchasedFactGaps(row).length > 0).length,
+    [allPurchasedRows],
   )
+  const needDiscogsPickCount = useMemo(
+    () => allPurchasedRows.filter((row) => needsDiscogsPick(row)).length,
+    [allPurchasedRows],
+  )
+  const purchasedRows = useMemo(() => {
+    if (acqFocus === 'discogs') {
+      return allPurchasedRows.filter((row) => needsDiscogsPick(row))
+    }
+    if (acqFocus === 'incomplete') {
+      return allPurchasedRows.filter((row) => purchasedFactGaps(row).length > 0)
+    }
+    return allPurchasedRows
+  }, [allPurchasedRows, acqFocus])
   const acqStats = ((data as Row | null)?.stats as Row) || {}
 
   const refreshAcquisition = useCallback(() => setAcqKey((value) => value + 1), [])
@@ -347,13 +453,13 @@ export default function CollectionPage() {
       return
     }
     if (tab === 'acquisition') {
-      const next = purchasedRows.find((row) => listingKeyFromRow(row) === focusKey)
+      const next = allPurchasedRows.find((row) => listingKeyFromRow(row) === focusKey)
       if (next) {
         setSelectedPurchased(next)
         setFocusKey(null)
       }
     }
-  }, [focusKey, tab, shelfRows, purchasedRows, loading])
+  }, [focusKey, tab, shelfRows, allPurchasedRows, loading])
 
   function handleAnatomySaved(rows: Row[], setSelected: (row: Row | null) => void) {
     return (notice?: CollectionSaveNotice) => {
@@ -503,10 +609,10 @@ export default function CollectionPage() {
         `/api/collection/import/pending/${encodeURIComponent(externalId)}`,
         { method: 'DELETE' },
       )
-      setImportNote(String(result.note || 'Dismissed.'))
+      setImportNote(String(result.note || 'Removed from batch.'))
       refreshAcquisition()
     } catch (e) {
-      setImportNote(e instanceof Error ? e.message : 'Dismiss failed')
+      setImportNote(e instanceof Error ? e.message : 'Remove from batch failed')
     } finally {
       setImportBusy(false)
     }
@@ -515,8 +621,8 @@ export default function CollectionPage() {
   async function clearPending() {
     if (
       !window.confirm(
-        `Discard all ${pendingRows.length} pending row(s) without ingesting?\n\n` +
-          'To move them into Purchased marks, cancel and use Apply pending instead.',
+        `Abandon this whole batch of ${pendingRows.length} row(s) without making owned records?\n\n` +
+          'To keep them as owned, cancel and use Apply batch → owned instead.',
       )
     ) {
       return
@@ -525,11 +631,11 @@ export default function CollectionPage() {
     setImportNote(null)
     try {
       const result = await fetchJson<Row>('/api/collection/import/pending', { method: 'DELETE' })
-      setImportNote(String(result.note || 'Discarded pending (not ingested).'))
+      setImportNote(String(result.note || 'Abandoned batch (not ingested).'))
       setClassifyStats({})
       refreshAcquisition()
     } catch (e) {
-      setImportNote(e instanceof Error ? e.message : 'Discard failed')
+      setImportNote(e instanceof Error ? e.message : 'Abandon batch failed')
     } finally {
       setImportBusy(false)
     }
@@ -619,11 +725,20 @@ export default function CollectionPage() {
   }
 
   async function headedSync(source: 'ebay' | 'buyee') {
+    const shop = source === 'ebay' ? 'eBay' : 'Buyee'
+    const ok = window.confirm(
+      `Sync ${shop} purchases?\n\n` +
+        '1. A Chrome window will open — leave it open.\n' +
+        '2. If it asks you to sign in, finish login there.\n' +
+        '3. Come back here; sync waits up to ~10 minutes, then continues.\n\n' +
+        'Do not close Chrome until this page says Sync finished.',
+    )
+    if (!ok) return
     setImportBusy(true)
     setImportNote(
       source === 'ebay'
-        ? 'Opening headed eBay… If Chrome asks to sign in, finish login there — sync waits up to ~10 minutes, then continues.'
-        : 'Opening headed Buyee… If Chrome asks to sign in, finish login there — sync waits up to ~10 minutes, then continues.',
+        ? 'Opening Chrome for eBay… Sign in there if asked; leave the window open.'
+        : 'Opening Chrome for Buyee… Sign in there if asked; leave the window open.',
     )
     try {
       const result = await fetchJson<Row>(
@@ -678,7 +793,7 @@ export default function CollectionPage() {
               disabled={importBusy}
               onClick={() => void dismissPending(id)}
             >
-              Dismiss
+              Remove from batch
             </button>
           )
         },
@@ -690,12 +805,20 @@ export default function CollectionPage() {
   return (
     <div className="page">
       <header className="page-head">
-        <h1>My collection</h1>
+        <h1>My records</h1>
         <p className="muted">
-          Shelf, Acquisition, and Spend — tallies stay scoped to your tracked artists.
+          Purchased copies are owned. Bring in shop bills, match Discogs, fill condition, then
+          read spend — tallies stay on your tracked artists.
         </p>
       </header>
-      <Tabs tabs={[...TABS]} active={tab} onChange={setTab} />
+      <Tabs
+        tabs={[...TABS]}
+        active={tab}
+        onChange={(id) => {
+          setTab(id)
+          if (id === 'acquisition') setAcqFocus('all')
+        }}
+      />
 
       {(tab === 'shelf' || tab === 'acquisition') && (
         <section className="stats-panel">
@@ -793,11 +916,16 @@ export default function CollectionPage() {
 
       {tab === 'shelf' && dataTab === 'shelf' && data != null && !error && (
         <>
+          <p className="muted small">
+            Condition work on copies you already own — grades, obi, insert, sleeve. Ownership and
+            bills live under <strong>My records</strong>.
+          </p>
           <div className="review-grid">
             <DataGrid
               rows={shelfRows}
               columns={shelfColumns}
               height={420}
+              rowHeight={48}
               onRowClick={(row) => setSelectedShelf(row)}
               getRowId={(row) => `${row.marketplace}:${row.listing_id}`}
               selectedRowId={
@@ -814,7 +942,7 @@ export default function CollectionPage() {
           )}
           <CollectionAnatomyEditor
             row={selectedShelf}
-            emptyHint="Select a shelf row to look up Discogs and fill conditions — same menu as Review marketplace sales."
+            emptyHint="Select a copy to fill condition — same menu as Review marketplace sales."
             onSaved={handleAnatomySaved(shelfRows, setSelectedShelf)}
           />
         </>
@@ -822,50 +950,134 @@ export default function CollectionPage() {
 
       {tab === 'acquisition' && dataTab === 'acquisition' && data != null && !error && (
         <section className="stack" style={{ gap: '0.85rem' }}>
-          <div className="stat-row">
-            <div className="stat-chip">
-              <span className="muted small">Pending confirm</span>
-              <strong>{formatCell(acqStats.pending ?? pendingRows.length)}</strong>
-            </div>
-            <div className="stat-chip">
-              <span className="muted small">Purchased marks</span>
-              <strong>{formatCell(acqStats.purchased_marks ?? purchasedRows.length)}</strong>
-            </div>
-            <div className="stat-chip">
-              <span className="muted small">Missing bill facts</span>
-              <strong title="Purchase date, delivered, or price still empty">
-                {incompletePurchaseFacts}
-              </strong>
-            </div>
+          <div className="acq-step-strip" role="tablist" aria-label="My records steps">
+            {ACQ_STEPS.map((step) => {
+              const active = acqFocus === step.id
+              const count =
+                step.id === 'batch'
+                  ? pendingRows.length
+                  : step.id === 'discogs'
+                    ? needDiscogsPickCount
+                    : step.id === 'incomplete'
+                      ? incompletePurchaseFacts
+                      : null
+              return (
+                <button
+                  key={step.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  className={active ? 'acq-step active' : 'acq-step'}
+                  title={step.hint}
+                  onClick={() => {
+                    setAcqFocus(step.id)
+                    if (step.id === 'discogs' && needDiscogsPickCount > 0) {
+                      const first = allPurchasedRows.find((row) => needsDiscogsPick(row))
+                      if (first) setSelectedPurchased(first)
+                    }
+                  }}
+                >
+                  <strong>{step.label}</strong>
+                  {count != null ? (
+                    <span className="muted small">{count}</span>
+                  ) : (
+                    <span className="muted small">paste / sync</span>
+                  )}
+                </button>
+              )
+            })}
+            <button
+              type="button"
+              className={acqFocus === 'all' ? 'acq-step active' : 'acq-step'}
+              onClick={() => setAcqFocus('all')}
+            >
+              <strong>Show all owned</strong>
+              <span className="muted small">
+                {formatCell(acqStats.purchased_marks ?? allPurchasedRows.length)}
+              </span>
+            </button>
           </div>
 
-          <div className="panel-card">
+          <div className="stat-row">
+            <button
+              type="button"
+              className="stat-chip stat-chip-btn"
+              onClick={() => setAcqFocus('batch')}
+              title="Jump to the pending batch"
+            >
+              <span className="muted small">In batch</span>
+              <strong>{formatCell(acqStats.pending ?? pendingRows.length)}</strong>
+            </button>
+            <button
+              type="button"
+              className="stat-chip stat-chip-btn"
+              onClick={() => setAcqFocus('all')}
+              title="Purchased marks are owned copies"
+            >
+              <span className="muted small">Owned</span>
+              <strong>{formatCell(acqStats.purchased_marks ?? allPurchasedRows.length)}</strong>
+            </button>
+            <button
+              type="button"
+              className="stat-chip stat-chip-btn"
+              onClick={() => setAcqFocus('incomplete')}
+              title="Purchase date or price still empty — click to filter"
+            >
+              <span className="muted small">Missing bill facts</span>
+              <strong>{incompletePurchaseFacts}</strong>
+            </button>
+            <button
+              type="button"
+              className="stat-chip stat-chip-btn"
+              onClick={() => {
+                setAcqFocus('discogs')
+                const first = allPurchasedRows.find((row) => needsDiscogsPick(row))
+                if (first) setSelectedPurchased(first)
+              }}
+              title="Owned copies with no Discogs match — click to filter"
+            >
+              <span className="muted small">Need Discogs pick</span>
+              <strong>{needDiscogsPickCount}</strong>
+            </button>
+          </div>
+
+          <div
+            className="panel-card"
+            id="acq-bring-in"
+            style={
+              acqFocus === 'batch' || acqFocus === 'discogs' || acqFocus === 'incomplete'
+                ? { opacity: 0.72 }
+                : undefined
+            }
+          >
             <h3>Bring in purchases</h3>
             <p className="muted small">
-              Upload or paste a Buyee/eBay/Record City/Discogs order page, a Where/Catalog CSV, or
-              a year-by-year collection inventory (J1/J2 Jerry Facebook lots + discogs: lines). Or
-              run headed sync — if Chrome asks you to sign in, finish login there; sync waits up to
-              ~10 minutes then continues. Overlaps already on the shelf fill empty delivery/cost and
-              drop into Pending confirm. Inspect the batch, then Apply pending — fills empty facts on
-              matches, lands ready rows, dismisses junk (blanks only; never overwrites). Pick a
-              Discogs pressing when prompted for ambiguous new copies.
+              Paste or upload an order page / CSV / inventory list, or sync eBay/Buyee (Chrome will
+              open — sign in there if asked). New rows land in the batch below; Apply moves them
+              into owned records.
             </p>
             <div className="toolbar" style={{ marginBottom: '0.45rem' }}>
               <button
                 type="button"
                 className="btn"
                 disabled={importBusy}
-                onClick={() => void headedSync('ebay')}
+                onClick={() => {
+                  setAcqFocus('bring_in')
+                  void headedSync('ebay')
+                }}
               >
-                Sync eBay (headed)
+                Sync eBay
               </button>
               <button
                 type="button"
                 className="btn"
                 disabled={importBusy}
-                onClick={() => void headedSync('buyee')}
+                onClick={() => {
+                  setAcqFocus('bring_in')
+                  void headedSync('buyee')
+                }}
               >
-                Sync Buyee (headed)
+                Sync Buyee
               </button>
               <label className="check-inline">
                 <input
@@ -873,7 +1085,7 @@ export default function CollectionPage() {
                   checked={forceBuyee}
                   onChange={(e) => setForceBuyee(e.target.checked)}
                 />
-                Re-read already ingested Buyee packages (fills empty delivery/cost)
+                Re-read Buyee packages already on file (fills empty delivery/cost)
               </label>
             </div>
             <div className="toolbar" style={{ marginBottom: '0.45rem' }}>
@@ -887,12 +1099,13 @@ export default function CollectionPage() {
                   onChange={(e) => {
                     const files = e.target.files
                     e.target.value = ''
+                    setAcqFocus('bring_in')
                     void onPurchaseFiles(files)
                   }}
                   style={{ display: 'none' }}
                 />
               </label>
-              <span className="muted small">HTML / CSV / text — same parse path as paste</span>
+              <span className="muted small">HTML / CSV / text — same as paste</span>
             </div>
             <textarea
               value={paste}
@@ -907,36 +1120,45 @@ export default function CollectionPage() {
                 type="button"
                 className="btn primary"
                 disabled={importBusy || !paste.trim()}
-                onClick={() => void runImport()}
+                onClick={() => {
+                  setAcqFocus('bring_in')
+                  void runImport()
+                }}
               >
-                {importBusy ? 'Working…' : 'Parse into pending'}
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={importBusy || pendingRows.length === 0}
-                onClick={() => void classifyPending()}
-              >
-                Classify pending
+                {importBusy ? 'Working…' : 'Parse into batch'}
               </button>
               <button
                 type="button"
                 className="btn primary"
                 disabled={importBusy || pendingRows.length === 0}
-                onClick={() => void landReady()}
-                title="Correct way to finish the batch: fill blanks on matches, land ready rows, dismiss junk"
+                onClick={() => {
+                  setAcqFocus('batch')
+                  void landReady()
+                }}
+                title="Finish the batch: fill blanks on matches, land ready rows, drop junk"
               >
-                Apply pending → Purchased
+                Apply batch → owned
               </button>
               <button
                 type="button"
                 className="btn"
                 disabled={importBusy || pendingRows.length === 0}
                 onClick={() => void clearPending()}
-                title="Wipe the queue without ingesting — does not write Purchased marks"
+                title="Wipe the batch without making owned records"
               >
-                Discard pending
+                Abandon batch
               </button>
+              <details className="acq-advanced">
+                <summary className="muted small">Advanced</summary>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={importBusy || pendingRows.length === 0}
+                  onClick={() => void classifyPending()}
+                >
+                  Classify pending
+                </button>
+              </details>
               {importNote && <span className="muted small">{importNote}</span>}
             </div>
             {Object.keys(classifyStats).length > 0 && (
@@ -1081,23 +1303,25 @@ export default function CollectionPage() {
           )}
 
           <div>
-            <h3>Pending confirm ({pendingRows.length})</h3>
+            <h3>Batch to check ({pendingRows.length})</h3>
             <p className="muted small" style={{ marginTop: 0 }}>
-              Holding bay after sync/paste. When the batch looks right, use{' '}
-              <strong>Apply pending → Purchased</strong> below to finish (fill blanks, land
-              ready, drop junk). Row <strong>Dismiss</strong> drops one without ingesting.{' '}
-              <strong>Discard pending</strong> (above) wipes the queue without writing Purchased
-              marks.
+              Holding bay after sync/paste. When it looks right,{' '}
+              <strong>Apply batch → owned</strong>. Row <strong>Remove from batch</strong> drops
+              one without ingesting. <strong>Abandon batch</strong> (above) wipes the queue
+              without making owned records.
             </p>
             <div className="toolbar" style={{ marginBottom: '0.45rem' }}>
               <button
                 type="button"
                 className="btn primary"
                 disabled={importBusy || pendingRows.length === 0}
-                onClick={() => void landReady()}
-                title="Finish this batch: fill blanks on matches, land ready rows, dismiss junk"
+                onClick={() => {
+                  setAcqFocus('batch')
+                  void landReady()
+                }}
+                title="Finish this batch: fill blanks on matches, land ready rows, drop junk"
               >
-                Apply pending → Purchased
+                Apply batch → owned
               </button>
               {importNote && tab === 'acquisition' && (
                 <span className="muted small">{importNote}</span>
@@ -1107,18 +1331,39 @@ export default function CollectionPage() {
           </div>
           <div>
             <h3>
-              Purchased marks ({purchasedRows.length}
+              Owned copies (
+              {acqFocus === 'all'
+                ? allPurchasedRows.length
+                : `${purchasedRows.length} shown · ${allPurchasedRows.length} total`}
+              {needDiscogsPickCount
+                ? ` · ${needDiscogsPickCount} need Discogs pick`
+                : ''}
               {incompletePurchaseFacts
-                ? ` · ${incompletePurchaseFacts} incomplete`
+                ? ` · ${incompletePurchaseFacts} missing bill facts`
                 : ''}
               )
             </h3>
-            {incompletePurchaseFacts > 0 ? (
-              <p className="muted small">
-                Incomplete <code>log:</code> stubs sort last so eBay/Buyee bills stay
-                visible. Most empty rows are inventory twins waiting for a shop match;
-                Discogs-only copies (e.g. AWK-014, LS-2162) stay incomplete until you
-                fill them separately. Open a row to edit Purchase facts.
+            {acqFocus === 'discogs' ? (
+              <p className="muted small" style={{ marginTop: 0 }}>
+                Filtered to <span className="status-badge status-warn">Pick Discogs</span> —
+                open a row, search below, then <strong>Use this</strong>.{' '}
+                <button type="button" className="btn" onClick={() => setAcqFocus('all')}>
+                  Show all owned
+                </button>
+              </p>
+            ) : null}
+            {acqFocus === 'incomplete' ? (
+              <p className="muted small" style={{ marginTop: 0 }}>
+                Filtered to missing purchase date or price.{' '}
+                <button type="button" className="btn" onClick={() => setAcqFocus('all')}>
+                  Show all owned
+                </button>
+              </p>
+            ) : null}
+            {acqFocus === 'all' && needDiscogsPickCount > 0 ? (
+              <p className="muted small" style={{ marginTop: 0 }}>
+                Rows tagged <span className="status-badge status-warn">Pick Discogs</span>{' '}
+                sort first — or tap step 3 / the Need Discogs count to filter.
               </p>
             ) : null}
             <div className="review-grid">
@@ -1126,6 +1371,7 @@ export default function CollectionPage() {
                 rows={purchasedRows}
                 columns={purchasedColumns}
                 height={280}
+                rowHeight={48}
                 onRowClick={(row) => setSelectedPurchased(row)}
                 getRowId={(row) => `${row.marketplace}:${row.listing_id}`}
                 selectedRowId={
@@ -1142,9 +1388,9 @@ export default function CollectionPage() {
             )}
             <CollectionAnatomyEditor
               row={selectedPurchased}
-              emptyHint="Select a purchased mark to look up Discogs and fill conditions — same menu as Review marketplace sales."
+              emptyHint="Select an owned copy to look up Discogs and fill conditions."
               onSaved={(notice) => {
-                handleAnatomySaved(purchasedRows, setSelectedPurchased)(notice)
+                handleAnatomySaved(allPurchasedRows, setSelectedPurchased)(notice)
                 setShelfKey((value) => value + 1)
               }}
             />

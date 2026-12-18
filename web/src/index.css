@@ -870,6 +870,54 @@ input[readonly] { color: var(--muted); background: var(--panel); }
   box-shadow: 0 0.4rem 1rem rgba(49, 51, 63, 0.08);
   transform: translateY(-1px);
 }
+.acq-step-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+.acq-step {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.15rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.55rem;
+  background: var(--bg);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  min-width: 7.5rem;
+}
+.acq-step.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg));
+}
+.acq-step strong {
+  font-size: 0.9rem;
+}
+.stat-chip-btn {
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+  border: 1px solid var(--border);
+  background: var(--panel);
+}
+.stat-chip-btn:hover {
+  border-color: var(--accent);
+}
+.acq-advanced {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+.acq-advanced summary {
+  cursor: pointer;
+  list-style: none;
+}
+.acq-advanced summary::-webkit-details-marker {
+  display: none;
+}
 .home-primary-doors {
   grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
 }
