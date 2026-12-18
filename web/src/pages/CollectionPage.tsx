@@ -331,6 +331,17 @@ export default function CollectionPage() {
   const [acqFocus, setAcqFocus] = useState<AcqFocus>('all')
   /** Cover pile is default for Need Discogs; table stays for power users. */
   const [discogsView, setDiscogsView] = useState<'covers' | 'table'>('covers')
+  const [batchResult, setBatchResult] = useState<{
+    headline: string
+    note: string
+    filled: number
+    landed: number
+    owned: number
+    pendingLeft: number
+    junk: number
+  } | null>(null)
+  /** Anatomy auto-jump to next open copy — off by default so place is not lost. */
+  const [autoAdvance, setAutoAdvance] = useState(false)
   const [spendPlatform, setSpendPlatform] = useState<
     'all' | 'ebay' | 'buyee' | 'recordcity' | 'discogs' | 'facebook'
   >('all')
@@ -484,11 +495,19 @@ export default function CollectionPage() {
         }
       }
 
-      if (!notice?.advance || !notice.complete) {
+      if (!notice?.advance || !notice.complete || !autoAdvance) {
         if (notice?.marketplace && notice?.listingId) {
           setFocusKey(listingKey(notice.marketplace, notice.listingId))
         }
-        setAdvanceNote(notice?.message || null)
+        const stay =
+          Boolean(notice?.advance && notice?.complete && !autoAdvance) &&
+          !notice?.message
+        setAdvanceNote(
+          notice?.message ||
+            (stay
+              ? 'Saved. Staying on this copy — turn on Auto-advance to jump next.'
+              : null),
+        )
         return
       }
       const savedKey = listingKey(notice.marketplace, notice.listingId)
@@ -682,9 +701,26 @@ export default function CollectionPage() {
     setImportNote(null)
     try {
       const result = await fetchJson<Row>('/api/collection/import/land-ready', { method: 'POST' })
-      setImportNote(String(result.note || 'Done.'))
+      const filled = Number(result.filled || result.backfilled || 0) || 0
+      const landed = Number(result.landed || 0) || 0
+      const owned = Number(result.owned || 0) || 0
+      const pendingLeft = Number(result.pending || 0) || 0
+      const junk = Number(result.junk || 0) || 0
+      const note = String(result.note || 'Done.')
+      setImportNote(note)
+      setBatchResult({
+        headline: 'Batch applied',
+        note,
+        filled,
+        landed,
+        owned,
+        pendingLeft,
+        junk,
+      })
       setClassifyStats({})
       setPickRows([])
+      if (pendingLeft > 0) setAcqFocus('batch')
+      else if (landed + owned + filled > 0) setAcqFocus('discogs')
       refreshAcquisition()
     } catch (e) {
       setImportNote(e instanceof Error ? e.message : 'Land failed')
@@ -958,6 +994,80 @@ export default function CollectionPage() {
 
       {tab === 'acquisition' && dataTab === 'acquisition' && data != null && !error && (
         <section className="stack" style={{ gap: '0.85rem' }}>
+          {batchResult ? (
+            <div className="batch-result-card" role="status">
+              <div className="batch-result-head">
+                <strong>{batchResult.headline}</strong>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setBatchResult(null)}
+                >
+                  Dismiss
+                </button>
+              </div>
+              <p className="muted small" style={{ margin: '0.25rem 0 0.55rem' }}>
+                {batchResult.note}
+              </p>
+              <div className="stat-row" style={{ marginBottom: '0.45rem' }}>
+                <div className="stat-chip">
+                  <span className="muted small">Filled blanks</span>
+                  <strong>{batchResult.filled}</strong>
+                </div>
+                <div className="stat-chip">
+                  <span className="muted small">New owned marks</span>
+                  <strong>{batchResult.landed + batchResult.owned}</strong>
+                </div>
+                <div className="stat-chip">
+                  <span className="muted small">Left in batch</span>
+                  <strong>{batchResult.pendingLeft}</strong>
+                </div>
+                {batchResult.junk > 0 ? (
+                  <div className="stat-chip">
+                    <span className="muted small">Junk dropped</span>
+                    <strong>{batchResult.junk}</strong>
+                  </div>
+                ) : null}
+                <div className="stat-chip">
+                  <span className="muted small">Still need Discogs</span>
+                  <strong>{needDiscogsPickCount}</strong>
+                </div>
+              </div>
+              <div className="toolbar">
+                {needDiscogsPickCount > 0 ? (
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => {
+                      setAcqFocus('discogs')
+                      setDiscogsView('covers')
+                      const first = allPurchasedRows.find((row) => needsDiscogsPick(row))
+                      if (first) setSelectedPurchased(first)
+                    }}
+                  >
+                    Open Need Discogs covers
+                  </button>
+                ) : null}
+                {batchResult.pendingLeft > 0 ? (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setAcqFocus('batch')}
+                  >
+                    Review remaining batch
+                  </button>
+                ) : null}
+                <label className="check-inline">
+                  <input
+                    type="checkbox"
+                    checked={autoAdvance}
+                    onChange={(e) => setAutoAdvance(e.target.checked)}
+                  />
+                  Auto-advance after save
+                </label>
+              </div>
+            </div>
+          ) : null}
           <div className="acq-step-strip" role="tablist" aria-label="My records steps">
             {ACQ_STEPS.map((step) => {
               const active = acqFocus === step.id
@@ -1459,6 +1569,14 @@ export default function CollectionPage() {
                 {advanceNote}
               </p>
             )}
+            <label className="check-inline" style={{ marginTop: '0.35rem' }}>
+              <input
+                type="checkbox"
+                checked={autoAdvance}
+                onChange={(e) => setAutoAdvance(e.target.checked)}
+              />
+              Auto-advance to next open copy after save (off by default)
+            </label>
             <CollectionAnatomyEditor
               row={selectedPurchased}
               emptyHint="Select an owned copy to look up Discogs and fill conditions."

@@ -870,6 +870,19 @@ input[readonly] { color: var(--muted); background: var(--panel); }
   box-shadow: 0 0.4rem 1rem rgba(49, 51, 63, 0.08);
   transform: translateY(-1px);
 }
+.batch-result-card {
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+  border-radius: 0.65rem;
+  padding: 0.75rem 0.9rem;
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg));
+}
+.batch-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
 .discogs-cover-pile {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
