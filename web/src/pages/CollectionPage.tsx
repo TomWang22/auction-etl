@@ -329,6 +329,8 @@ export default function CollectionPage() {
   const [advanceNote, setAdvanceNote] = useState<string | null>(null)
   const [focusKey, setFocusKey] = useState<string | null>(null)
   const [acqFocus, setAcqFocus] = useState<AcqFocus>('all')
+  /** Cover pile is default for Need Discogs; table stays for power users. */
+  const [discogsView, setDiscogsView] = useState<'covers' | 'table'>('covers')
   const [spendPlatform, setSpendPlatform] = useState<
     'all' | 'ebay' | 'buyee' | 'recordcity' | 'discogs' | 'facebook'
   >('all')
@@ -1350,13 +1352,29 @@ export default function CollectionPage() {
               )
             </h3>
             {acqFocus === 'discogs' ? (
-              <p className="muted small" style={{ marginTop: 0 }}>
-                Filtered to <span className="status-badge status-warn">Pick Discogs</span> —
-                open a row, search below, then <strong>Use this</strong>.{' '}
+              <div className="toolbar" style={{ marginTop: 0, marginBottom: '0.45rem' }}>
+                <p className="muted small" style={{ margin: 0, flex: 1 }}>
+                  <span className="status-badge status-warn">Pick Discogs</span> — tap a cover,
+                  then <strong>Use this</strong> in the editor below.
+                </p>
+                <button
+                  type="button"
+                  className={discogsView === 'covers' ? 'btn primary' : 'btn'}
+                  onClick={() => setDiscogsView('covers')}
+                >
+                  Covers
+                </button>
+                <button
+                  type="button"
+                  className={discogsView === 'table' ? 'btn primary' : 'btn'}
+                  onClick={() => setDiscogsView('table')}
+                >
+                  Table
+                </button>
                 <button type="button" className="btn" onClick={() => setAcqFocus('all')}>
                   Show all owned
                 </button>
-              </p>
+              </div>
             ) : null}
             {acqFocus === 'incomplete' ? (
               <p className="muted small" style={{ marginTop: 0 }}>
@@ -1369,24 +1387,73 @@ export default function CollectionPage() {
             {acqFocus === 'all' && needDiscogsPickCount > 0 ? (
               <p className="muted small" style={{ marginTop: 0 }}>
                 Rows tagged <span className="status-badge status-warn">Pick Discogs</span>{' '}
-                sort first — or tap step 3 / the Need Discogs count to filter.
+                sort first — or tap step 3 / the Need Discogs count for a cover pile.
               </p>
             ) : null}
-            <div className="review-grid">
-              <DataGrid
-                rows={purchasedRows}
-                columns={purchasedColumns}
-                height={280}
-                rowHeight={48}
-                onRowClick={(row) => setSelectedPurchased(row)}
-                getRowId={(row) => `${row.marketplace}:${row.listing_id}`}
-                selectedRowId={
-                  selectedPurchased
-                    ? `${selectedPurchased.marketplace}:${selectedPurchased.listing_id}`
-                    : null
-                }
-              />
-            </div>
+            {acqFocus === 'discogs' && discogsView === 'covers' ? (
+              <div className="discogs-cover-pile" role="list">
+                {purchasedRows.length === 0 ? (
+                  <p className="muted small">Nothing left to pick — nice.</p>
+                ) : (
+                  purchasedRows.map((row) => {
+                    const id = `${row.marketplace}:${row.listing_id}`
+                    const selected =
+                      selectedPurchased != null &&
+                      `${selectedPurchased.marketplace}:${selectedPurchased.listing_id}` === id
+                    const thumb = String(
+                      row.listing_image_url || row.image_url || row.discogs_thumb_url || '',
+                    ).trim()
+                    const title = String(row.title || row.listing_id || 'Copy').trim()
+                    const meta = [
+                      row.marketplace,
+                      row.catalog_number,
+                      row.seller && row.seller !== row.marketplace ? row.seller : '',
+                    ]
+                      .map((part) => String(part || '').trim())
+                      .filter(Boolean)
+                      .join(' · ')
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        role="listitem"
+                        className={
+                          selected ? 'discogs-cover-card active' : 'discogs-cover-card'
+                        }
+                        onClick={() => setSelectedPurchased(row)}
+                      >
+                        {thumb ? (
+                          <img src={thumb} alt="" referrerPolicy="no-referrer" />
+                        ) : (
+                          <span className="discogs-cover-empty" aria-hidden />
+                        )}
+                        <span className="discogs-cover-body">
+                          <strong>{title}</strong>
+                          <span className="muted small">{meta}</span>
+                          <span className="status-badge status-warn">Pick Discogs</span>
+                        </span>
+                      </button>
+                    )
+                  })
+                )}
+              </div>
+            ) : (
+              <div className="review-grid">
+                <DataGrid
+                  rows={purchasedRows}
+                  columns={purchasedColumns}
+                  height={280}
+                  rowHeight={48}
+                  onRowClick={(row) => setSelectedPurchased(row)}
+                  getRowId={(row) => `${row.marketplace}:${row.listing_id}`}
+                  selectedRowId={
+                    selectedPurchased
+                      ? `${selectedPurchased.marketplace}:${selectedPurchased.listing_id}`
+                      : null
+                  }
+                />
+              </div>
+            )}
             {advanceNote && tab === 'acquisition' && (
               <p className="ok small" style={{ marginTop: '0.45rem' }}>
                 {advanceNote}
