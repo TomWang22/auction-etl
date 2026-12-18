@@ -191,7 +191,7 @@ def _shelf_query_rows(engine: Engine, account_id: str) -> list[dict[str, Any]]:
                             WHEN COALESCE(o.catalog_number, '')
                                  ~* '^(UPJY|UPCY|UPBH|UICY|UICZ|MHCL|PROT)[- ]?'
                             THEN pressing.release_year
-                            ELSE COALESCE(
+                            ELSE LEAST(
                                 pressing.release_year,
                                 family.original_release_year
                             )
@@ -283,7 +283,7 @@ def _shelf_query_rows(engine: Engine, account_id: str) -> list[dict[str, Any]]:
                                 ''
                             ) ~* '^(UPJY|UPCY|UPBH|UICY|UICZ|MHCL|PROT)[- ]?'
                             THEN pressing.release_year
-                            ELSE COALESCE(
+                            ELSE LEAST(
                                 pressing.release_year,
                                 family.original_release_year
                             )
