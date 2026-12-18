@@ -342,6 +342,11 @@ export default function CollectionPage() {
   } | null>(null)
   /** Anatomy auto-jump to next open copy — off by default so place is not lost. */
   const [autoAdvance, setAutoAdvance] = useState(false)
+  const [syncShop, setSyncShop] = useState<'ebay' | 'buyee' | null>(null)
+  const [syncPhase, setSyncPhase] = useState<
+    'idle' | 'confirm' | 'waiting_login' | 'reading' | 'done' | 'error'
+  >('idle')
+  const [syncDetail, setSyncDetail] = useState<string | null>(null)
   const [spendPlatform, setSpendPlatform] = useState<
     'all' | 'ebay' | 'buyee' | 'recordcity' | 'discogs' | 'facebook'
   >('all')
@@ -768,21 +773,28 @@ export default function CollectionPage() {
     }
   }
 
-  async function headedSync(source: 'ebay' | 'buyee') {
-    const shop = source === 'ebay' ? 'eBay' : 'Buyee'
-    const ok = window.confirm(
-      `Sync ${shop} purchases?\n\n` +
-        '1. A Chrome window will open — leave it open.\n' +
-        '2. If it asks you to sign in, finish login there.\n' +
-        '3. Come back here; sync waits up to ~10 minutes, then continues.\n\n' +
-        'Do not close Chrome until this page says Sync finished.',
-    )
-    if (!ok) return
+  function beginHeadedSync(source: 'ebay' | 'buyee') {
+    setAcqFocus('bring_in')
+    setSyncShop(source)
+    setSyncPhase('confirm')
+    setSyncDetail(null)
+  }
+
+  async function runHeadedSync() {
+    if (!syncShop) return
+    const shopLabel = syncShop === 'ebay' ? 'eBay' : 'Buyee'
+    const source = syncShop
     setImportBusy(true)
-    setImportNote(
-      source === 'ebay'
-        ? 'Opening Chrome for eBay… Sign in there if asked; leave the window open.'
-        : 'Opening Chrome for Buyee… Sign in there if asked; leave the window open.',
+    setSyncPhase('waiting_login')
+    setSyncDetail(
+      `Opening Chrome for ${shopLabel}. If it asks you to sign in, finish login there and leave the window open.`,
+    )
+    setImportNote(`Opening Chrome for ${shopLabel}…`)
+    // Brief beat so “Waiting for login” is readable before the long request.
+    await new Promise((resolve) => window.setTimeout(resolve, 600))
+    setSyncPhase('reading')
+    setSyncDetail(
+      `Reading ${shopLabel} orders — can take up to ~10 minutes. Do not close Chrome.`,
     )
     try {
       const result = await fetchJson<Row>(
@@ -794,10 +806,17 @@ export default function CollectionPage() {
           body: source === 'buyee' ? JSON.stringify({ force: forceBuyee }) : undefined,
         },
       )
-      setImportNote(String(result.note || 'Sync finished.'))
+      const note = String(result.note || 'Sync finished.')
+      setSyncPhase('done')
+      setSyncDetail(note)
+      setImportNote(note)
+      setAcqFocus('batch')
       refreshAcquisition()
     } catch (e) {
-      setImportNote(e instanceof Error ? e.message : 'Headed sync failed')
+      const message = e instanceof Error ? e.message : 'Headed sync failed'
+      setSyncPhase('error')
+      setSyncDetail(message)
+      setImportNote(message)
     } finally {
       setImportBusy(false)
     }
@@ -1178,22 +1197,16 @@ export default function CollectionPage() {
               <button
                 type="button"
                 className="btn"
-                disabled={importBusy}
-                onClick={() => {
-                  setAcqFocus('bring_in')
-                  void headedSync('ebay')
-                }}
+                disabled={importBusy || syncPhase === 'waiting_login' || syncPhase === 'reading'}
+                onClick={() => beginHeadedSync('ebay')}
               >
                 Sync eBay
               </button>
               <button
                 type="button"
                 className="btn"
-                disabled={importBusy}
-                onClick={() => {
-                  setAcqFocus('bring_in')
-                  void headedSync('buyee')
-                }}
+                disabled={importBusy || syncPhase === 'waiting_login' || syncPhase === 'reading'}
+                onClick={() => beginHeadedSync('buyee')}
               >
                 Sync Buyee
               </button>
@@ -1206,6 +1219,92 @@ export default function CollectionPage() {
                 Re-read Buyee packages already on file (fills empty delivery/cost)
               </label>
             </div>
+            {syncPhase !== 'idle' && syncShop ? (
+              <div className="sync-progress-card" role="status">
+                <div className="batch-result-head">
+                  <strong>
+                    Sync {syncShop === 'ebay' ? 'eBay' : 'Buyee'}
+                  </strong>
+                  {(syncPhase === 'confirm' ||
+                    syncPhase === 'done' ||
+                    syncPhase === 'error') && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        setSyncPhase('idle')
+                        setSyncShop(null)
+                        setSyncDetail(null)
+                      }}
+                    >
+                      {syncPhase === 'confirm' ? 'Cancel' : 'Close'}
+                    </button>
+                  )}
+                </div>
+                <ol className="sync-progress-steps">
+                  {(
+                    [
+                      ['confirm', 'Confirm'],
+                      ['waiting_login', 'Waiting for login'],
+                      ['reading', 'Reading orders'],
+                      ['done', 'Done'],
+                    ] as const
+                  ).map(([id, label]) => {
+                    const order = ['confirm', 'waiting_login', 'reading', 'done'] as const
+                    const current =
+                      syncPhase === 'error'
+                        ? order.indexOf('reading')
+                        : order.indexOf(
+                            syncPhase === 'idle' ? 'confirm' : syncPhase,
+                          )
+                    const stepIndex = order.indexOf(id)
+                    const state =
+                      syncPhase === 'error' && id === 'reading'
+                        ? 'error'
+                        : stepIndex < current
+                          ? 'done'
+                          : stepIndex === current
+                            ? 'active'
+                            : 'todo'
+                    return (
+                      <li key={id} className={`sync-progress-step sync-${state}`}>
+                        {label}
+                      </li>
+                    )
+                  })}
+                </ol>
+                {syncDetail ? (
+                  <p className="muted small" style={{ margin: '0.35rem 0 0.55rem' }}>
+                    {syncDetail}
+                  </p>
+                ) : (
+                  <p className="muted small" style={{ margin: '0.35rem 0 0.55rem' }}>
+                    A Chrome window will open. Sign in there if asked, leave it open, then come
+                    back here.
+                  </p>
+                )}
+                {syncPhase === 'confirm' ? (
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={importBusy}
+                    onClick={() => void runHeadedSync()}
+                  >
+                    Open Chrome and start sync
+                  </button>
+                ) : null}
+                {syncPhase === 'error' ? (
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={importBusy}
+                    onClick={() => void runHeadedSync()}
+                  >
+                    Try again
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
             <div className="toolbar" style={{ marginBottom: '0.45rem' }}>
               <label className="btn">
                 Upload purchase file(s)

@@ -870,17 +870,52 @@ input[readonly] { color: var(--muted); background: var(--panel); }
   box-shadow: 0 0.4rem 1rem rgba(49, 51, 63, 0.08);
   transform: translateY(-1px);
 }
-.batch-result-card {
+.batch-result-card,
+.sync-progress-card {
   border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
   border-radius: 0.65rem;
   padding: 0.75rem 0.9rem;
   background: color-mix(in srgb, var(--accent) 6%, var(--bg));
+}
+.sync-progress-card {
+  margin-bottom: 0.65rem;
 }
 .batch-result-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
+}
+.sync-progress-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  list-style: none;
+  margin: 0.55rem 0 0;
+  padding: 0;
+}
+.sync-progress-step {
+  padding: 0.25rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.sync-progress-step.sync-done {
+  color: var(--text);
+  border-color: color-mix(in srgb, #0a7a30 35%, var(--border));
+  background: rgba(9, 171, 59, 0.1);
+}
+.sync-progress-step.sync-active {
+  color: var(--text);
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+  font-weight: 600;
+}
+.sync-progress-step.sync-error {
+  color: #8a1f1f;
+  border-color: color-mix(in srgb, #8a1f1f 40%, var(--border));
+  background: rgba(200, 40, 40, 0.08);
 }
 
 .discogs-cover-pile {
