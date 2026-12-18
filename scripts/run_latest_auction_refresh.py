@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -21,6 +22,7 @@ from typing import Any
 import psycopg
 from psycopg.rows import dict_row
 
+from auction_etl.browser import buyee_owner, ebay_owner
 from auction_etl.browser.ebay_owner import owner_socket_path
 from auction_etl.database.session import engine as warehouse_engine
 from auction_etl.runtime_authority import cloud_runtime_detected
@@ -67,16 +69,53 @@ class CommandFailure(RuntimeError):
 
 
 def close_marketplace_browsers() -> None:
-    """Leave persistent headed owners running after a finished refresh.
+    """Shut down headed eBay/Buyee owners after a successful refresh.
 
-    eBay (and Buyee) recovery depends on a long-lived CDP Chrome profile.
-    Shutting those owners down at the end of every refresh forced a cold
-    Playwright relaunch next time, which re-triggers Akamai 403s and undoes
-    any human challenge clearing in the owned window.
+    Successful runs should not leave blank Chrome windows on the desktop.
+    Owners are started again on the next refresh via ensure_*_owner. If a
+    challenge was mid-clear (authentication_required), the caller skips this
+    so the signed-in window stays open for the collector.
     """
     log = logging.getLogger("latest-auction-refresh")
-    log.info(
-        "Leaving eBay and Buyee browser owners running for the next refresh."
+
+    def _shutdown_one(*, label: str, health_fn, request_fn) -> None:
+        try:
+            metadata = health_fn(timeout_seconds=2.0)
+        except Exception as exc:  # noqa: BLE001 — owner may already be gone
+            log.info("%s owner not running (%s); nothing to close.", label, exc)
+            return
+        owner_pid = int(metadata.get("pid") or 0)
+        try:
+            request_fn("shutdown", timeout_seconds=5.0)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("%s owner shutdown request failed: %s", label, exc)
+            return
+        if owner_pid <= 0:
+            log.info("%s owner shutdown requested (no pid).", label)
+            return
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(owner_pid, 0)
+            except ProcessLookupError:
+                log.info("%s owner closed (pid %s).", label, owner_pid)
+                return
+            time.sleep(0.1)
+        log.warning(
+            "%s owner pid %s did not exit after shutdown; leaving it alone.",
+            label,
+            owner_pid,
+        )
+
+    _shutdown_one(
+        label="eBay",
+        health_fn=ebay_owner.health,
+        request_fn=ebay_owner.request,
+    )
+    _shutdown_one(
+        label="Buyee",
+        health_fn=buyee_owner.health,
+        request_fn=buyee_owner.request,
     )
 
 

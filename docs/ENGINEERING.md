@@ -109,7 +109,7 @@ scripts/
 
 | Marketplace | Primary browser/session path | Failure signal | Recovery |
 | --- | --- | --- | --- |
-| **eBay** | Persistent headed Google Chrome CDP owner rooted at `profiles/chrome-cdp-facerecords`; `storage_state` is secondary. | Akamai challenge / sign-in / stale jar | Start `scripts/ensure_ebay_owner.py`; if blocked, gracefully shut down the off-desktop owner through its socket, wait for its PID to exit, then restart with `AUCTION_CHROME_VISIBLE=1` and clear the challenge in the same profile. |
+| **eBay** | Persistent headed Google Chrome CDP owner rooted at `profiles/chrome-cdp-facerecords`; `storage_state` is secondary. Successful refresh shuts the owner down so blank Chrome does not linger; the next refresh starts it again. | Akamai challenge / sign-in / stale jar | Start `scripts/ensure_ebay_owner.py`; if blocked, gracefully shut down the off-desktop owner through its socket, wait for its PID to exit, then restart with `AUCTION_CHROME_VISIBLE=1` and clear the challenge in the same profile. |
 
 Callers without `AUCTION_EBAY_CDP_URL` (refresh, crawl, purchase import)
 ask the owner socket for its health `cdp_url` and attach over CDP when the

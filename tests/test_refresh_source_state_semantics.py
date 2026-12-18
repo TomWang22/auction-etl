@@ -28,7 +28,7 @@ WORKER = Path(
 )
 
 
-def test_completed_refresh_keeps_marketplace_owners_alive() -> None:
+def test_completed_refresh_closes_marketplace_owners_when_successful() -> None:
     source = RUNNER.read_text(encoding="utf-8")
     completed = source.split('"phase": "completed"', 1)[1]
     before_return = completed.split("return 0", 1)[0]
@@ -36,8 +36,10 @@ def test_completed_refresh_keeps_marketplace_owners_alive() -> None:
     assert 'if not status.get("authentication_required")' in before_return
 
     helper = inspect.getsource(refresh.close_marketplace_browsers)
-    assert "shutdown" not in helper
-    assert "Leaving eBay and Buyee browser owners running" in helper
+    assert 'request_fn("shutdown"' in helper or 'request_fn("shutdown",' in helper
+    assert "ebay_owner" in helper
+    assert "buyee_owner" in helper
+    assert "Leaving eBay and Buyee browser owners running" not in helper
 
 
 def ebay_idle_branch() -> str:

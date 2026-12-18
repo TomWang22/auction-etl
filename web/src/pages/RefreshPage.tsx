@@ -336,6 +336,20 @@ export default function RefreshPage() {
     void loadActivity(activityWindow)
   }, [activityWindow])
 
+  // Drop the transient "queued" line once the job finishes so the page
+  // reads as done (banner already says Marketplace sales are up to date).
+  useEffect(() => {
+    if (!status) return
+    if (!['completed', 'failed', 'cancelled'].includes(overallState)) return
+    if (
+      status === 'Refresh job queued' ||
+      status === 'Reusing existing queued/running job' ||
+      status === 'Cancellation requested'
+    ) {
+      setStatus(null)
+    }
+  }, [overallState, status])
+
   async function startJob() {
     setBusy(true)
     setStatus(null)

@@ -96,7 +96,7 @@ See also [`ENGINEERING.md`](ENGINEERING.md).
 ### eBay owner unavailable, stale, or challenged
 
 - **Cause:** The persistent headed Google Chrome CDP owner rooted at `profiles/chrome-cdp-facerecords` is absent, stale, signed out, or blocked by an Akamai challenge. The Playwright `storage_state` jar is secondary; repeatedly rotating it does not repair a challenged owned profile.
-- **Daily refresh:** `run_latest_auction_refresh.py` now runs `scripts/ensure_ebay_owner.py` before the tracked-artist crawl (same pattern as Buyee). A blank `about:blank` Chrome window after ensure is expected until crawl attaches. Refresh no longer shuts the eBay/Buyee owners down at the end — killing them forced a cold Playwright relaunch and re-blocked sold search.
+- **Daily refresh:** `run_latest_auction_refresh.py` runs `scripts/ensure_ebay_owner.py` before the tracked-artist crawl (same pattern as Buyee). A blank `about:blank` Chrome window after ensure is expected until crawl attaches. On a **successful** refresh (no `authentication_required`), owners are shut down so blank Chrome windows do not linger; the next refresh starts them again via ensure. If sign-in is still needed, owners stay open for the collector.
 - **Owner-first recovery:** Ensure or reuse the background owner:
 
 ```bash
