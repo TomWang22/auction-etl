@@ -50,6 +50,7 @@ class DiscogsSearchBody(BaseModel):
     artist: str | None = None
     title: str | None = None
     media_type: str | None = None
+    disc_count: int | None = Field(default=None, ge=0, le=200)
 
 
 def _find_queue_row(
@@ -238,6 +239,7 @@ def match_discogs_search(
             title=body.title,
             query=body.query.strip(),
             listing_media=body.media_type,
+            listing_disc_count=body.disc_count,
         )
     except DiscogsRateLimitError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc

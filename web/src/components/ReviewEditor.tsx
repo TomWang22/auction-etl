@@ -44,6 +44,7 @@ import {
 import { isMatchedIdentity, mediaTypeLabel, saveSubject } from '../lib/reviewNav'
 import type { SaveNoticeOpts } from '../lib/reviewNav'
 import { formatCell } from '../lib/rows'
+import DiscogsHitPicker from './DiscogsHitPicker'
 
 function SelectField({
   label,
@@ -95,16 +96,6 @@ function TextField({
       <input type={type} value={value} onChange={(e) => onChange(e.target.value)} />
     </label>
   )
-}
-
-function hitThumb(hit: Row): string {
-  return String(hit.thumb || hit.discogs_thumb_url || '')
-}
-
-function hitId(hit: Row): number | null {
-  const raw = hit.id ?? hit.discogs_id ?? hit.release_id
-  const n = Number(raw)
-  return Number.isFinite(n) && n > 0 ? n : null
 }
 
 export default function ReviewEditor({
@@ -786,45 +777,14 @@ export default function ReviewEditor({
               MR9949).
             </p>
           )}
-          {hits.length > 0 && (
-            <div className="discogs-hits">
-              {hits.map((hit, index) => {
-                const id = hitId(hit)
-                const thumb = hitThumb(hit)
-                const formats = Array.isArray(hit.format)
-                  ? hit.format.join(', ')
-                  : formatCell(hit.format)
-                const multiHint = hit.covers_multi_disc ? ' · covers multi-disc' : ''
-                return (
-                  <div
-                    className={`discogs-hit${hit.covers_multi_disc ? ' discogs-hit-preferred' : ''}`}
-                    key={`${id || 'hit'}-${index}`}
-                  >
-                    {thumb ? (
-                      <img src={thumb} alt="" referrerPolicy="no-referrer" />
-                    ) : (
-                      <div className="discogs-hit-empty" />
-                    )}
-                    <div className="discogs-hit-body">
-                      <strong>{formatCell(hit.title)}</strong>
-                      <span className="muted small">
-                        {[hit.catno, hit.year, hit.country, formats].filter(Boolean).join(' · ')}
-                        {multiHint}
-                      </span>
-                    </div>
-                    <button
-                      className="btn primary"
-                      type="button"
-                      disabled={!id || applying === id}
-                      onClick={() => id && void useRelease(id, hit)}
-                    >
-                      {applying === id ? '…' : 'Use this'}
-                    </button>
-                  </div>
-                )
-              })}
-            </div>
-          )}
+          {hits.length > 0 ? (
+            <DiscogsHitPicker
+              hits={hits}
+              applying={applying}
+              listingHint={String(detail?.title || '').trim()}
+              onUse={(releaseId, hit) => void useRelease(releaseId, hit)}
+            />
+          ) : null}
 
           <h3>Pressing identification</h3>
           <div className="form form-4">

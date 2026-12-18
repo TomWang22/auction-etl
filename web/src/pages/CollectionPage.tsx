@@ -1444,7 +1444,12 @@ export default function CollectionPage() {
                       syncPhase === 'error'
                         ? order.indexOf('reading')
                         : order.indexOf(
-                            syncPhase === 'idle' ? 'confirm' : syncPhase,
+                            syncPhase === 'confirm' ||
+                              syncPhase === 'waiting_login' ||
+                              syncPhase === 'reading' ||
+                              syncPhase === 'done'
+                              ? syncPhase
+                              : 'confirm',
                           )
                     const stepIndex = order.indexOf(id)
                     const state =

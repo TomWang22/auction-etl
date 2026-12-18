@@ -43,6 +43,7 @@ import {
   type CollectionSaveNotice,
 } from '../lib/collectionNav'
 import { formatCell } from '../lib/rows'
+import DiscogsHitPicker from './DiscogsHitPicker'
 
 const BULK_LOT_MEDIA = new Set([
   'LP_BULK_LOT',
@@ -156,12 +157,6 @@ function TextField({
 
 function hitThumb(hit: Row): string {
   return String(hit.thumb || hit.discogs_thumb_url || '')
-}
-
-function hitId(hit: Row): number | null {
-  const raw = hit.id ?? hit.discogs_id ?? hit.release_id
-  const n = Number(raw)
-  return Number.isFinite(n) && n > 0 ? n : null
 }
 
 function moneyCell(value: unknown, currency?: unknown): string {
@@ -611,6 +606,13 @@ export default function CollectionAnatomyEditor({
           artist: detail?.artist_name || detail?.artist || null,
           title: detail?.album_title || detail?.title || null,
           media_type: mediaType || detail?.media_type || null,
+          disc_count:
+            discCount !== ''
+              ? Number(discCount)
+              : detail?.manual_disc_count ??
+                detail?.effective_disc_count ??
+                detail?.disc_count ??
+                null,
         }),
       })
       setHits(payload.rows || [])
@@ -871,47 +873,16 @@ export default function CollectionAnatomyEditor({
               set. Prefer a Discogs catno that covers every disc.
             </p>
           )}
-          {hits.length > 0 && (
-            <div className="discogs-hits">
-              {hits.map((hit, index) => {
-                const id = hitId(hit)
-                const thumb = hitThumb(hit)
-                const formats = Array.isArray(hit.format)
-                  ? hit.format.join(', ')
-                  : formatCell(hit.format)
-                const multiHint = hit.covers_multi_disc ? ' · covers multi-disc' : ''
-                return (
-                  <div
-                    className={`discogs-hit${hit.covers_multi_disc ? ' discogs-hit-preferred' : ''}`}
-                    key={`${id || 'hit'}-${index}`}
-                  >
-                    {thumb ? (
-                      <img src={thumb} alt="" referrerPolicy="no-referrer" />
-                    ) : (
-                      <div className="discogs-hit-empty" />
-                    )}
-                    <div className="discogs-hit-body">
-                      <strong>{formatCell(hit.title)}</strong>
-                      <span className="muted small">
-                        {[hit.catno, hit.year, hit.country, formats]
-                          .filter(Boolean)
-                          .join(' · ')}
-                        {multiHint}
-                      </span>
-                    </div>
-                    <button
-                      className="btn primary"
-                      type="button"
-                      disabled={!id || applying === id}
-                      onClick={() => id && void useRelease(id, hit)}
-                    >
-                      {applying === id ? '…' : 'Use this'}
-                    </button>
-                  </div>
-                )
-              })}
-            </div>
-          )}
+          {hits.length > 0 ? (
+            <DiscogsHitPicker
+              hits={hits}
+              applying={applying}
+              listingHint={String(
+                detail?.album_title || detail?.title || titleHint || '',
+              ).trim()}
+              onUse={(releaseId, hit) => void useRelease(releaseId, hit)}
+            />
+          ) : null}
         </>
       ) : (
         <p className="muted small">
