@@ -42,8 +42,8 @@ const MARKETPLACES = [
 const IDENTITY_PILES = [
   { id: 'all', label: 'All' },
   { id: 'matched', label: 'Matched' },
-  { id: 'need_decision', label: 'Need a decision' },
-  { id: 'unmatched', label: 'Unmatched' },
+  { id: 'need_decision', label: 'Confirm Discogs' },
+  { id: 'unmatched', label: 'Pick Discogs' },
   { id: 'lots', label: 'Lots' },
 ] as const
 
@@ -464,10 +464,10 @@ export default function ReviewPage() {
                   ? `${formatCount(matched)} matched (${Math.round((matched * 100) / (musicTotal || 1))}%)`
                   : '',
                 needDecision != null
-                  ? `${formatCount(needDecision)} need a decision (${Math.round((needDecision * 100) / (musicTotal || 1))}%)`
+                  ? `${formatCount(needDecision)} confirm Discogs (${Math.round((needDecision * 100) / (musicTotal || 1))}%)`
                   : '',
                 unmatched != null
-                  ? `${formatCount(unmatched)} unmatched (${Math.round((unmatched * 100) / (musicTotal || 1))}%)`
+                  ? `${formatCount(unmatched)} pick Discogs (${Math.round((unmatched * 100) / (musicTotal || 1))}%)`
                   : '',
                 lotsCount ? `${formatCount(lotsCount)} lots parked` : '',
               ]
@@ -496,7 +496,7 @@ export default function ReviewPage() {
         <div>
           <h1>Review marketplace sales</h1>
           <p className="muted small">
-            Pick a media type, open a pile, then select a row to edit under the table.
+            Pick a media type, open a Discogs-match pile, then select a row to edit under the table.
           </p>
         </div>
       </header>

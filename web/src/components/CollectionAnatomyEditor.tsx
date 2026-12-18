@@ -60,10 +60,10 @@ function isBulkLotMedia(media: string): boolean {
 
 function identityLabel(status: unknown): string {
   const raw = String(status || '').trim()
-  if (!raw) return 'Unmatched'
+  if (!raw) return 'Pick Discogs'
   const folded = raw.toLowerCase()
   if (folded === 'unmatched' || folded === 'unknown' || folded === 'new') {
-    return 'Unmatched'
+    return 'Pick Discogs'
   }
   if (
     folded === 'needs_review' ||
@@ -71,7 +71,7 @@ function identityLabel(status: unknown): string {
     folded === 'review' ||
     folded === 'ambiguous'
   ) {
-    return 'Need decision'
+    return 'Confirm Discogs'
   }
   if (folded === 'filled_auto') return 'Matched'
   if (
@@ -88,10 +88,9 @@ function identityTone(label: string): string {
   switch (label) {
     case 'Matched':
       return 'ok'
-    case 'Need decision':
+    case 'Confirm Discogs':
+    case 'Pick Discogs':
       return 'warn'
-    case 'Unmatched':
-      return 'muted'
     default:
       return 'muted'
   }
@@ -426,9 +425,21 @@ export default function CollectionAnatomyEditor({
     ['Ship', shipDisplay],
     ['Tax', taxDisplay],
     ['Fees', feesDisplay],
-    ['Landed', moneyCell(detail.landed_usd ?? detail.purchase_total_usd, 'USD')],
+    ['Paid all-in', moneyCell(detail.landed_usd ?? detail.purchase_total_usd, 'USD')],
   ]
-  const matchedLabel = identityLabel(detail.identity_status)
+  const matchedLabel = (() => {
+    const label = identityLabel(detail.identity_status)
+    const hasPressing =
+      detail.pressing_id != null && String(detail.pressing_id).trim() !== ''
+    // A filled_manual status without a pressing is still a pick for the user.
+    if (!hasPressing && label === 'Matched') return 'Pick Discogs'
+    if (!hasPressing && !String(detail.identity_status || '').trim()) {
+      return 'Pick Discogs'
+    }
+    return label
+  })()
+  const needsDiscogsPick =
+    matchedLabel === 'Pick Discogs' || matchedLabel === 'Confirm Discogs'
 
   function collectorBody(): Row {
     const edition = editionPayload({
@@ -721,13 +732,21 @@ export default function CollectionAnatomyEditor({
             </a>
           ) : null}
           <button className="btn primary" type="button" disabled={busy} onClick={() => void save()}>
-            {busy ? 'Saving…' : 'Save collector record'}
+            {busy ? 'Saving…' : 'Save this copy'}
           </button>
           {status && <span className="ok">{status}</span>}
         </div>
       </div>
 
       {error && <p className="error">{error}</p>}
+
+      {needsDiscogsPick ? (
+        <p className="status-badge status-warn" style={{ alignSelf: 'flex-start' }}>
+          {matchedLabel === 'Confirm Discogs'
+            ? 'Confirm Discogs — pick the right release below, then Use this.'
+            : 'Pick Discogs — search below for this copy, then Use this.'}
+        </p>
+      ) : null}
 
       <div className="stat-row compact">
         {costChips.map(([label, value]) => (
@@ -737,7 +756,7 @@ export default function CollectionAnatomyEditor({
           </div>
         ))}
         <div className="stat-chip">
-          <span className="muted small">Identity</span>
+          <span className="muted small">Discogs match</span>
           <strong title={String(detail.identity_status || 'unmatched')}>
             <span className={`status-badge status-${identityTone(matchedLabel)}`}>
               {matchedLabel}
@@ -745,11 +764,11 @@ export default function CollectionAnatomyEditor({
           </strong>
         </div>
         <div className="stat-chip">
-          <span className="muted small">Completeness</span>
+          <span className="muted small">Condition</span>
           <strong
             title={
               anatomyComplete
-                ? 'Anatomy filled — same gate as Review ✓'
+                ? 'Condition checklist filled — same gate as Review ✓'
                 : `Still open: ${liveGaps.join(', ')}`
             }
           >
@@ -758,7 +777,7 @@ export default function CollectionAnatomyEditor({
                 ✓
               </span>
             ) : (
-              <span className="status-badge status-warn">Incomplete</span>
+              <span className="status-badge status-warn">Still open</span>
             )}
           </strong>
         </div>
@@ -821,11 +840,11 @@ export default function CollectionAnatomyEditor({
 
       {!lotMode ? (
         <>
-          <h3>Look up on Discogs</h3>
+          <h3>{needsDiscogsPick ? 'Pick Discogs release' : 'Look up on Discogs'}</h3>
           <p className="muted small">
-            Type a year, an album name, a catalog number (MR 3037 or 2475536), or a Discogs release
-            id from the URL. Pick the cover, then Use this — same as Review marketplace sales.
-            Identity flips to Matched once applied.
+            {needsDiscogsPick
+              ? 'Required for this copy. Type a year, album name, catalog number (MR 3037), or Discogs release id, pick the cover, then Use this.'
+              : 'Type a year, an album name, a catalog number (MR 3037 or 2475536), or a Discogs release id from the URL. Pick the cover, then Use this — same as Review marketplace sales. Discogs match flips to Matched once applied.'}
           </p>
           <div className="toolbar">
             <input
@@ -1080,7 +1099,7 @@ export default function CollectionAnatomyEditor({
         />
       </label>
       <label className="field">
-        <span>Completeness / pressing notes</span>
+        <span>Condition / pressing notes</span>
         <textarea
           value={completenessNotes}
           onChange={(e) => setCompletenessNotes(e.target.value)}

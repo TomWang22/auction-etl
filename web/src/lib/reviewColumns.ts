@@ -10,7 +10,7 @@ const REVIEW_COLUMN_ORDER: { field: string; headerName: string; width?: number; 
   { field: 'image_url', headerName: 'Photo', width: 64 },
   { field: 'title', headerName: 'Title', width: 360, flex: 1.4 },
   { field: 'recent_change_display', headerName: 'Status', width: 72 },
-  { field: 'identity_status', headerName: 'Identity', width: 118 },
+  { field: 'identity_status', headerName: 'Discogs match', width: 130 },
   { field: 'media_type', headerName: 'Media', width: 108 },
   { field: 'artist', headerName: 'Artist', width: 130 },
   { field: 'marketplace', headerName: 'Source', width: 108 },

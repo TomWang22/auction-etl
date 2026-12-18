@@ -86,7 +86,7 @@ const shelfColumns: ColDef[] = [
   { field: 'listing_id', headerName: 'Listing', width: 140 },
   {
     field: 'identity_status',
-    headerName: 'Identity',
+    headerName: 'Discogs match',
     width: 130,
     headerTooltip:
       'Pick Discogs = still need a release · Confirm Discogs = ambiguous candidates · Matched = done',
@@ -96,14 +96,14 @@ const shelfColumns: ColDef[] = [
   },
   {
     field: 'recent_change_display',
-    headerName: 'Status',
-    width: 72,
+    headerName: 'Condition',
+    width: 88,
     headerTooltip:
-      '✓ anatomy filled · blank still open — same idea as Review marketplace sales',
+      '✓ condition checklist filled · blank still open — same idea as Review marketplace sales',
     valueGetter: (p) => (shelfAnatomyFilled(p.data || {}) ? '✓' : ''),
     tooltipValueGetter: (p) => {
       const gaps = anatomyGaps(p.data || {})
-      return gaps.length ? `Still open: ${gaps.join(', ')}` : 'Anatomy filled'
+      return gaps.length ? `Still open: ${gaps.join(', ')}` : 'Condition filled'
     },
     cellRenderer: StatusBadge,
   },
@@ -128,7 +128,12 @@ const shelfColumns: ColDef[] = [
   { field: 'paid_usd', headerName: 'Item USD', width: 100 },
   { field: 'shipping_usd', headerName: 'Ship USD', width: 100 },
   { field: 'fees_usd', headerName: 'Fees USD', width: 100 },
-  { field: 'landed_usd', headerName: 'Landed USD', width: 110 },
+  {
+    field: 'landed_usd',
+    headerName: 'Paid all-in',
+    width: 110,
+    headerTooltip: 'Item + shipping + tax + fees in USD',
+  },
   { field: 'paid_on', headerName: 'Acquired', width: 110 },
   { field: 'delivered_on', headerName: 'Delivered', width: 110 },
   { field: 'manual_condition_media', headerName: 'Media cond.', width: 110 },
@@ -208,12 +213,12 @@ const purchasedColumns: ColDef[] = [
       if (!gaps.length) {
         return <span className="status-glyph" aria-label="Complete">✓</span>
       }
-      return <span className="status-badge status-warn">Incomplete</span>
+        return <span className="status-badge status-warn">Missing facts</span>
     },
   },
   {
     field: 'identity_status',
-    headerName: 'Identity',
+    headerName: 'Discogs match',
     width: 130,
     headerTooltip:
       'Pick Discogs = still need a release · Confirm Discogs = ambiguous candidates · Matched = done',
@@ -288,8 +293,9 @@ const purchasedColumns: ColDef[] = [
   },
   {
     field: 'landed_usd',
-    headerName: 'Landed USD',
+    headerName: 'Paid all-in',
     width: 110,
+    headerTooltip: 'Item + shipping + tax + fees in USD',
     valueGetter: (p) => purchasedMoneyOrBlank(p.data, 'landed_usd'),
   },
   {
@@ -1535,7 +1541,12 @@ function SpendPanel({
     { field: 'shipping_amount_usd', headerName: 'Shipping', width: 110 },
     { field: 'tax_amount_usd', headerName: 'Tax', width: 90 },
     { field: 'fee_amount_usd', headerName: 'Fees', width: 90 },
-    { field: 'purchase_total_usd', headerName: 'Landed', width: 110 },
+    {
+      field: 'purchase_total_usd',
+      headerName: 'Paid all-in',
+      width: 110,
+      headerTooltip: 'Item + shipping + tax + fees in USD',
+    },
   ]
 
   return (

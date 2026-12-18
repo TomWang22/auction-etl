@@ -6,23 +6,23 @@ const LABELS: Record<string, string> = {
   filled_manual: 'Matched',
   matched: 'Matched',
   confirmed: 'Matched',
-  needs_review: 'Need decision',
-  need_decision: 'Need decision',
-  review: 'Need decision',
-  ambiguous: 'Need decision',
-  unmatched: 'Unmatched',
-  unknown: 'Unmatched',
-  new: 'Unmatched',
+  // Collection + Review: say what to do, not just "open".
+  needs_review: 'Confirm Discogs',
+  need_decision: 'Confirm Discogs',
+  review: 'Confirm Discogs',
+  ambiguous: 'Confirm Discogs',
+  unmatched: 'Pick Discogs',
+  unknown: 'Pick Discogs',
+  new: 'Pick Discogs',
 }
 
 function toneFor(label: string): string {
   switch (label) {
     case 'Matched':
       return 'ok'
-    case 'Need decision':
+    case 'Confirm Discogs':
+    case 'Pick Discogs':
       return 'warn'
-    case 'Unmatched':
-      return 'muted'
     default:
       return 'muted'
   }

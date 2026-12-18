@@ -619,7 +619,7 @@ export default function ReviewEditor({
             </a>
           ) : null}
           <button className="btn primary" disabled={saving || !detail} onClick={() => void save()}>
-            {saving ? 'Saving…' : 'Save collector record'}
+            {saving ? 'Saving…' : 'Save this listing'}
           </button>
           <button
             className="btn"
@@ -628,7 +628,7 @@ export default function ReviewEditor({
             title="Save this form and file the sale under the media type chosen here. Discogs does not have to list the release."
             onClick={() => void markMatched()}
           >
-            Mark matched
+            Mark as matched
           </button>
           <button className="btn" onClick={onClose}>
             Close
@@ -695,19 +695,13 @@ export default function ReviewEditor({
               <strong>{formatCell(detail.bid_count)}</strong>
             </div>
             <div className="stat-chip">
-              <span className="muted small">Identity</span>
+              <span className="muted small">Discogs match</span>
               <strong title={String(detail.identity_status || 'unmatched')}>
                 <span
                   className={`status-badge status-${
                     alreadyMatched
                       ? 'ok'
-                      : ['needs_review', 'need_decision', 'review', 'ambiguous'].includes(
-                            String(detail.identity_status || '')
-                              .trim()
-                              .toLowerCase(),
-                          )
-                        ? 'warn'
-                        : 'muted'
+                      : 'warn'
                   }`}
                 >
                   {alreadyMatched
@@ -717,8 +711,8 @@ export default function ReviewEditor({
                             .trim()
                             .toLowerCase(),
                         )
-                      ? 'Need decision'
-                      : 'Unmatched'}
+                      ? 'Confirm Discogs'
+                      : 'Pick Discogs'}
                 </span>
               </strong>
             </div>
@@ -762,7 +756,7 @@ export default function ReviewEditor({
             </div>
           </div>
 
-          <h3>Look up on Discogs</h3>
+          <h3>{alreadyMatched ? 'Look up on Discogs' : 'Pick Discogs release'}</h3>
           <p className="muted small">
             Type a year, an album name, or a catalog number. Pick the cover, then Use this — same as
             Streamlit pressing search.
@@ -993,7 +987,7 @@ export default function ReviewEditor({
             />
           </label>
           <label className="field">
-            <span>Completeness / pressing notes</span>
+            <span>Condition / pressing notes</span>
             <textarea
               value={completenessNotes}
               onChange={(e) => setCompletenessNotes(e.target.value)}
