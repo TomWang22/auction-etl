@@ -241,7 +241,7 @@ ownership:
 
 React/FastAPI is the live frontend. Streamlit is the dual-run sidecar.
 Marketplace refresh stays in `scripts/run_latest_auction_refresh.py`. See the
-README architecture diagram for the end-to-end map; this file keeps the
+README problem, architecture, and breakdown; this file keeps the
 historical cloud topology below.
 
 ### 2.1b Historical Vercel + Neon staging topology

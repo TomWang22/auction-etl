@@ -26,7 +26,10 @@ def test_readme_contains_collector_ledger_architecture() -> None:
     assert "# Auction ETL" in value
     assert "one collector" in value
     assert "Buyee" in value
+    assert "## What problem we aim to solve" in value
+    assert "## Why this v2 overhaul, before v3" in value
     assert "## Architecture overview" in value
+    assert "## Breakdown" in value
     assert "```mermaid" in value
     assert "Vercel" in value
     assert "Neon" in value
@@ -53,6 +56,10 @@ def test_local_docs_expose_c4_and_partial_dockerization() -> None:
 
     engineering = read(ENGINEERING)
     assert "## Why we chose this shape" in engineering
+    assert "## Why this stack" in engineering
+    assert "## Why this v2 overhaul, before v3" in engineering
+    assert "## Breakthroughs" in engineering
+    assert "What v3 can take" in engineering
     assert "## Usual collector workflow" in engineering
     assert "## Usual operator workflow on this Mac" in engineering
     assert "partially Dockerized" in engineering

@@ -6,13 +6,15 @@ in Collector Review (Caddy + React/FastAPI). Streamlit remains the dual-run
 sidecar. Purchases land from eBay / Buyee / Record City on My collection;
 My collection → Spend is the expense view.
 
-This document explains **why the runtime is shaped this way**, the **usual
-collector workflow**, the **usual operator workflow on this Mac**, and the
-stack, scrape, intake, duplicates, rate limits, and site-layout recovery map.
+This document answers **why the stack was picked this way**, **why the v2
+overhaul happened before v3**, records the **breakthroughs**, and keeps the
+usual collector workflow, operator workflow, scrape, intake, duplicates,
+rate limits, and site-layout recovery map.
 
-Companion ops history: [`RUNBOOK.md`](RUNBOOK.md). C4 diagrams and dockerized
-status: [`ARCHITECTURE.md`](ARCHITECTURE.md). New-user install commands:
-[`../README.md`](../README.md). Measured HTTP and warehouse percentiles:
+The short product map is [`../README.md`](../README.md): the problem, the
+architecture, and the breakdown. Companion ops history: [`RUNBOOK.md`](RUNBOOK.md).
+C4 diagrams and dockerized status: [`ARCHITECTURE.md`](ARCHITECTURE.md).
+Measured HTTP and warehouse percentiles:
 [`warehouse-load-percentiles.md`](warehouse-load-percentiles.md).
 
 ---
@@ -55,6 +57,101 @@ The live collector app is **partially Dockerized**. Colima runs
 `auction-etl-db-1` and `auction-etl-review-*`. Host launchd runs
 `com.auction-etl.web-api` (`scripts/run_collector_front.sh`): Hypercorn, then
 Caddy.
+
+## Why this stack
+
+| Question | Answer |
+| --- | --- |
+| Why one local warehouse? | Sales, owned copies, and jobs share identity `(marketplace, listing_id)`. A second cloud database would split authority. |
+| Why Colima Docker for Postgres? | Named volume, loopback `5544`, dump/restore stays the recoverability contract. |
+| Why is the live door a host process? | Yahoo callback, mkcert, launchd, and headed Chrome profiles already live on this Mac. |
+| Why Caddy? | Yahoo OIDC needs HTTPS. Caddy terminates TLS and speaks HTTP/1.1, HTTP/2, and HTTP/3 on loopback. |
+| Why Hypercorn, not uvicorn? | uvicorn could not speak HTTP/2. Caddy proxies h2c to Hypercorn on `:8503`. |
+| Why HTTP/3 on host Caddy only? | Host Caddy can bind UDP 8501. Colima SSH port forwarding does not carry Docker UDP, so `:8521` stays HTTP/2. |
+| Why bind `127.0.0.1`? | One-collector warehouse. The door stays on this Mac. |
+| Why no Redis or Lua? | One collector, one worker. Warehouse SELECTs are milliseconds. Extra cache servers add failure modes. |
+| Why one Hypercorn worker? | Isolated k6 on 20 Dec 2026 did not beat one worker at 8 VUs. |
+| Why React/FastAPI? | Collector doors are a SPA. Streamlit stays on `:8502` for dual-run. |
+| Why refresh outside HTTP? | Marketplace crawls last minutes and own Chrome. |
+| Why headed Google Chrome? | eBay and Buyee challenge true headless Chromium. |
+| Why Yahoo for Japan comps? | Public closed search covers the market. Buyee stays for bills and history. |
+| Why フリマ search-only? | Detail bursts 429 the flea host. Refresh must keep going. |
+| Why three-day lookback? | Daily refresh stops at `max(ended_at\|sold_at) - 3 days`. |
+| Why Gripsweat USD on eBay twins? | eBay cards show display currency. Matching Gripsweat id is the transaction-day USD. |
+| Why Yahoo OIDC? | Sign-in identifies the collector. The browser never supplies `account_id` as truth. |
+| Why these cert names? | Callback is `https://localhost:8501/oauth2callback`. Cert SANs: `localhost`, `127.0.0.1`, `::1`. |
+| Why no Kubernetes, NodePort, or MetalLB? | One Mac, one loopback door. Those labs publish HTTP/3 through a cluster Service. This app does not. |
+| Why no gRPC? | The collector UI is a browser talking HTTPS. |
+| Why isolated `:8521`? | Prove the Caddy/Hypercorn split without taking the Yahoo door. |
+| Why nearest-rank percentiles? | Interpolation would invent a sample the run never saw. p100 is the max. |
+| Why keep Vercel / Railway / Neon detached? | Historical shells. They must not connect to loopback Postgres. |
+
+---
+
+## Why this v2 overhaul, before v3
+
+v2 closed the Collector Review runtime. v3 starts after this closeout.
+
+The v1 live door was Streamlit TLS or uvicorn HTTP/1.1 on the public port.
+The browser hop did not multiplex. Match queue SQL rebuilt every auction as
+JSON, then extracted title, catalog, url, and `created_at` from that JSON.
+The warehouse was already local. The Review path was not yet a proven TLS
+HTTP/2 door, and HTTP/3 had not been shown on the wire.
+
+v2 existed to make one collector’s Review desk fast enough, multiplexed, and
+proven, without turning a one-Mac warehouse into a cluster.
+
+| v2 change | Why we did it |
+| --- | --- |
+| Caddy in front of the API | Yahoo OIDC needs HTTPS on `localhost:8501`. TLS belongs on the public door. The API process stays private on loopback. |
+| Hypercorn h2c on `:8503` | uvicorn could not speak HTTP/2. Caddy proxies HTTP/2 cleartext so the live hop multiplexes without a second TLS cert on the API. |
+| Raise Hypercorn keep-alive | Default `keep_alive_max_requests=1000` sent GOAWAY and Caddy turned in-flight streams into 502. Live keep-alive is now `1_000_000`. |
+| Match queue SQL rewrite | The JSON rebuild made Match the slow page. Revision `f4a8c2d1e907` cut list SQL p50 from **693 ms** to **27.7 ms**. |
+| Measure before adding workers or Redis | Isolated k6 did not beat one worker at 8 VUs. Warehouse SELECTs were already milliseconds. Extra cache servers would not shorten the Python queue. |
+| HTTP/3 on host Caddy | Host Caddy can bind UDP 8501. A curl HTTP/3 200 is not enough. The pcap had to show QUIC v1, Initial, Handshake, 1-RTT, ALPN `h3`, and a decrypted GET. |
+| 0-RTT | Optional for the QUIC gate. A quic-go client with a session cache proved Caddy accepted QUIC packet type 1. |
+| HTTP/1.1, HTTP/2, and HTTP/3 | Those are the three browser protocols. The 87-GET walk proved all three on the same loopback door. |
+| Loopback, no NodePort | One Mac. Host Caddy on `127.0.0.1` is the cheap path. A cluster Service is for a later LAN or second machine. |
+| Partial Docker | Postgres and isolated Review `:8521` belong in Colima. Live Review, Streamlit, refresh, and headed Chrome stay host processes so launchd, mkcert, and Chrome profiles keep working. |
+| Short README, long engineering guide | A new reader needs the problem, the architecture, and the breakdown. The why and the breakthroughs belong here. |
+
+### What v2 closed
+
+- Live Collector Review on host Caddy `:8501` with TLS 1.3 and HTTP/1.1, HTTP/2, and HTTP/3.
+- Hypercorn h2c on `:8503`, one worker by default, signed-cookie sessions.
+- Match queue SQL rewrite and nearest-rank load tables.
+- Wire proof: pcap for HTTP/2, HTTP/3, 0-RTT, and the three-protocol walk.
+- Isolated Docker Review `:8521` as the spare HTTP/2 door.
+- C4 Level 1–3, dockerized status, and this why-guide.
+
+### What v3 can take
+
+- Shelf and Review page latency still sit in Python enrichment on one sync worker. The shelf SELECT is about **2.6 ms**.
+- Completeness alerts remain the next SQL cost on Match, about **64 ms** p50.
+- Docker Review `:8521` stays HTTP/2 because Colima SSH port forwarding does not carry UDP.
+- A LAN door, Kubernetes, NodePort, or MetalLB wait until a second machine or a real LAN IP is required.
+- gRPC stays out. The collector UI is a browser talking HTTPS.
+
+v2 did not load-test the operator account. Throwaway `loadtest@example.invalid` was the load identity. Operator owned copies stayed 68.
+
+---
+
+## Breakthroughs
+
+These are the measured wins. Full tables: [`warehouse-load-percentiles.md`](warehouse-load-percentiles.md).
+
+| Breakthrough | What changed | Evidence |
+| --- | --- | --- |
+| Match queue SQL | View rebuilt every auction as JSON, then extracted fields from text. Revision `f4a8c2d1e907` plus custom-plan execution. | List SQL p50 **27.7 ms**, **96.0%** below **693 ms**. Search p50 **32.7 ms**. Detail p50 **0.61 ms**. |
+| HTTP/2 live door | Caddy TLS HTTP/2 on `:8501`, Hypercorn h2c on `:8503`. | Live pcap ALPN `h2`. Keep-alive 1,200 health GETs, one backend TCP, stream ids 1..2399. |
+| HTTP/3 live door | Host Caddy UDP 8501. `--http3-only`, SNI `localhost`. | QUIC v1, Initial + Handshake + 1-RTT, ALPN `h3`, decrypted HTTP/3 GET. |
+| 0-RTT | curl 8.19 cannot persist HTTP/3 tickets. quic-go session cache did. | Resume GET health 10.5 ms after 39.6 ms cold. QUIC packet type 1. |
+| Three protocols | HTTP/1.1, HTTP/2, and HTTP/3 on the same loopback door. | 87-GET walk: 29/29 each protocol. Backend hop stayed HTTP/2 on 8503. |
+| Partial Docker | Warehouse and isolated Review in Colima. Live door on the host. | `:8521` HTTP/2 200. Live `:8501` stays the Yahoo callback. |
+| Worker default | Two workers vs one at 8 VUs. | Mixed p50 47.9 ms vs 50.0 ms. Live stays `AUCTION_API_WORKERS=1`. |
+| Warehouse reads | Postgres 16.16 tuned GUCs. | `owned_copy` shelf SQL p50 2.60 ms. Page latency stayed a Python queue. |
+
+Load used throwaway `loadtest@example.invalid`. Operator owned copies stayed 68. Isolated `:8511` stays down.
 
 ---
 

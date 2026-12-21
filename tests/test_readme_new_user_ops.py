@@ -10,6 +10,10 @@ README = Path(__file__).resolve().parents[1] / "README.md"
 def test_readme_has_new_user_working_operations() -> None:
     text = README.read_text(encoding="utf-8")
 
+    assert "## What problem we aim to solve" in text
+    assert "## Why this v2 overhaul, before v3" in text
+    assert "## Architecture overview" in text
+    assert "## Breakdown" in text
     assert "## New user: working operations" in text
     assert "brew install caddy mkcert colima uv" in text
     assert "uv sync" in text
