@@ -533,3 +533,7 @@ Single-sample walk times are not percentiles. HTTP/1.1 stays available for clien
 
 Throwaway rows were cleaned after this walk. Operator owned copies stayed 68.
 
+## 21 Dec 2026: product-wide transport benchmark
+
+The latest sequential transport artifact is [`transport-benchmark.md`](transport-benchmark.md). Live `:8501` ran 55 product GETs on HTTP/1.1, HTTP/2, and HTTP/3: 3,465 measured samples, 0 fails, throwaway `loadtest@example.invalid`. Mixed HTTP/2 p50 **13.670 ms**, p99 **207.801 ms**. Product walk pcap `live-h1h2h3-product-walk-lo0.pcap` sha256 `e05eb3410e89f5755dd71bf0dcc1df5bbe22a0bf9ec0ad33020d2b6589abbba5`, 165/165. k6 VU ramps stay documented above.
+

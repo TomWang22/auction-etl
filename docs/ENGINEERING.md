@@ -16,6 +16,8 @@ architecture, and the breakdown. Companion ops history: [`RUNBOOK.md`](RUNBOOK.m
 C4 diagrams and dockerized status: [`ARCHITECTURE.md`](ARCHITECTURE.md).
 Measured HTTP and warehouse percentiles:
 [`warehouse-load-percentiles.md`](warehouse-load-percentiles.md).
+Latest product-wide transport bench:
+[`transport-benchmark.md`](transport-benchmark.md).
 
 ---
 
@@ -138,7 +140,7 @@ v2 did not load-test the operator account. Throwaway `loadtest@example.invalid` 
 
 ## Breakthroughs
 
-These are the measured wins. Full tables: [`warehouse-load-percentiles.md`](warehouse-load-percentiles.md).
+These are the measured wins. Full tables: [`warehouse-load-percentiles.md`](warehouse-load-percentiles.md). Product-wide sequential transport percentiles: [`transport-benchmark.md`](transport-benchmark.md).
 
 | Breakthrough | What changed | Evidence |
 | --- | --- | --- |

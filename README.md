@@ -223,7 +223,7 @@ flowchart LR
 
 Collector doors: Home, My records, Market prices, Keep data fresh, Review, Match. Streamlit on `:8502` is the dual-run sidecar.
 
-Warehouse SELECTs stay in milliseconds. One collector is fine. Measured limits, nearest-rank percentiles, and the pcap proofs live in [`docs/warehouse-load-percentiles.md`](docs/warehouse-load-percentiles.md) and [`docs/ENGINEERING.md`](docs/ENGINEERING.md). Isolated `:8511` stays down. Later k6 used isolated `:8512`. Load tests use throwaway `loadtest@example.invalid`. Live `:8501` is the operator door. Do not add Redis or Lua for caching: the measured queue lives in the Python process.
+Warehouse SELECTs stay in milliseconds. One collector is fine. Measured limits, nearest-rank percentiles, and the pcap proofs live in [`docs/warehouse-load-percentiles.md`](docs/warehouse-load-percentiles.md) and [`docs/ENGINEERING.md`](docs/ENGINEERING.md). The latest product-wide HTTP/1.1, HTTP/2, and HTTP/3 transport bench is [`docs/transport-benchmark.md`](docs/transport-benchmark.md). Isolated `:8511` stays down. Later k6 used isolated `:8512`. Load tests use throwaway `loadtest@example.invalid`. Live `:8501` is the operator door. Do not add Redis or Lua for caching: the measured queue lives in the Python process.
 
 eBay + Gripsweat duplicates keep the eBay row. Gripsweat sold USD on `sold_at` is the official transaction-day amount. Bare `$` on ebay.com is display currency, not official USD.
 
