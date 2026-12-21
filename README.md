@@ -25,8 +25,111 @@ The local loop is that one collector's **Yahoo Auctions, Yahoo フリマ, eBay, 
 - Local PostgreSQL **`127.0.0.1:5544/auction_warehouse`**, user `auction`.
 - `DATABASE_URL='postgresql+psycopg://auction:auction@127.0.0.1:5544/auction_warehouse'`
 - Collector Review: `AUCTION_ENV=development` on **HTTPS** `localhost:8501` with local TLS certs. Yahoo redirect URI is `https://localhost:8501/oauth2callback`.
-- Playwright persistent profiles: `profiles/facerecords` for eBay; the headed Buyee owner for Buyee.
+- Playwright persistent profiles: `profiles/chrome-cdp-facerecords` for the headed eBay Chrome CDP owner; `profiles/buyee` for the headed Buyee owner. `profiles/facerecords` is leftover Playwright state and is not the live eBay owner.
+- Google Chrome (`/Applications/Google Chrome.app`). Headed Chrome is required for eBay and Buyee. Do not switch those owners to headless Chromium.
 - Do not attach Vercel, Railway, or Neon to this loopback database.
+
+## New user: working operations
+
+A new collector on this Mac needs the local warehouse, Collector Review on HTTPS, Yahoo login, Discogs keys, and the headed Chrome owners. Follow this order once:
+
+1. Install Homebrew tools and keep Colima as Docker, with Kubernetes off:
+
+```bash
+brew install caddy mkcert colima uv
+colima start --cpu 4 --memory 4 --disk 60
+```
+
+2. Install the app and Playwright's Chrome channel from the repository:
+
+```bash
+cd ~/auction-etl
+uv sync
+uv run playwright install chrome
+```
+
+3. Copy the local env and secrets. Fill Yahoo OIDC and Discogs values in the gitignored files. Never commit `.streamlit/secrets.toml` or `.env.auction-etl.private`.
+
+```bash
+cp .env.auction-etl.example .env.auction-etl.private
+cp .streamlit/secrets.toml.example .streamlit/secrets.toml
+```
+
+Local Yahoo redirect URI must stay `https://localhost:8501/oauth2callback` in both the Yahoo Developer app and `[auth] redirect_uri`. Discogs identity fill uses `[discogs] key` and `[discogs] secret`, or env `DISCOGS_KEY` / `DISCOGS_SECRET` / `DISCOGS_TOKEN`.
+
+4. Create the local TLS certs Caddy uses:
+
+```bash
+mkdir -p .streamlit/certs
+mkcert -install
+mkcert \
+  -cert-file .streamlit/certs/localhost.pem \
+  -key-file .streamlit/certs/localhost-key.pem \
+  localhost 127.0.0.1 ::1
+```
+
+5. Start the warehouse and Collector Review:
+
+```bash
+./scripts/start-local.sh
+```
+
+Keep `https://localhost:8501` after Cursor quits with `./scripts/install_web_api_launchagent.sh`. Confirm HTTP/2:
+
+```bash
+curl -sk --http2 -D - -o /dev/null https://127.0.0.1:8501/api/health
+```
+
+The response must be `HTTP/2 200`, `via: 2.0 Caddy`, and `server: hypercorn-h2`. Do not start Streamlit TLS on port 8501. That would take the Yahoo callback away from Caddy.
+
+6. Sign in at `https://localhost:8501` with Yahoo. In development, the local warehouse is attached to that account after login.
+
+7. Sign in to eBay in the headed owner profile before the first sold-search refresh. Use the **password**, not a passkey: Playwright's Chrome does not share this Mac's passkey vault.
+
+```bash
+AUCTION_CHROME_VISIBLE=1 .venv/bin/python scripts/ensure_ebay_owner.py \
+  --storage-state ~/.auction-etl/private/ebay-storage-state.json \
+  --background
+```
+
+That opens Google Chrome on `profiles/chrome-cdp-facerecords`. Sign in, confirm a sold search loads, then leave the profile in place. Later refreshes start the owner off-desktop. If Akamai challenges the owner, shut it down through the owner socket, wait for that PID to exit, and restart with `AUCTION_CHROME_VISIBLE=1`. The exact recovery sequence is in [docs/RUNBOOK.md](docs/RUNBOOK.md) and [docs/ENGINEERING.md](docs/ENGINEERING.md). Do not homepage-warmup, rotate jars, or enable headless.
+
+8. If you use Buyee, sign in once in the headed Buyee owner on `profiles/buyee`:
+
+```bash
+AUCTION_CHROME_VISIBLE=1 .venv/bin/python scripts/ensure_buyee_owner.py
+```
+
+9. Add or enable artists in Collector Review, then start a refresh. Japan comps come from public Yahoo HTTPS. eBay comes from the headed Chrome owner. Gripsweat is HTTP probe/import and does not need a Chrome owner.
+
+HTTP/2 on this Mac needs Caddy, Hypercorn, the mkcert files, and `Caddyfile` speaking `h2c://127.0.0.1:8503`. HTTP/3 is off. Redis and Lua are not part of this runtime.
+
+## Local runtime and measured limits
+
+Collector Review is Caddy on `127.0.0.1:8501` in front of Hypercorn on `127.0.0.1:8503`. Caddy terminates the local mkcert cert (TLS 1.3) and speaks **HTTP/2** to the browser. Caddy then speaks HTTP/2 cleartext (`h2c`) to Hypercorn on loopback. FastAPI collection/review routes are sync `def` handlers. The default is one Hypercorn worker (`AUCTION_API_WORKERS=1`). Raise workers only after the UI queue is the limit; sessions are signed cookies, so extra workers do not need Redis. Do not add Redis or Lua for caching: warehouse SELECTs are already milliseconds, and the measured queue lives in the Python process. Postgres 16.16 runs in Colima as `auction-etl-db-1` on `127.0.0.1:5544` (`max_connections=100`, `shared_buffers=256MB`, `work_mem=16MB`, `random_page_cost=1.1`). Install Caddy with `brew install caddy`.
+
+The 2026-12-18 breakpoint used isolated HTTPS `:8511`. Later v2 k6 used isolated HTTPS `:8512` in front of Hypercorn `:8513`. Both used throwaway `loadtest@example.invalid`. Live `:8501` was left alone. Isolated `:8511` stays down. Percentiles are nearest-rank with no interpolation; p100 is the max sample. Full tables, including p99.9 / p99.99 / p99.999 / p99.9999, every warehouse/account/identity table, randomized pgbench insert/update/delete/mix, and warehouse DML: [docs/warehouse-load-percentiles.md](docs/warehouse-load-percentiles.md).
+
+| What | Measured 2026-12-18 |
+| --- | --- |
+| Idle collector loop (1 VU) | mixed p50 67 ms; shelf p50 146 ms; health p50 1.6 ms |
+| Still interactive | through 8 concurrent VUs; shelf p50 268 ms |
+| Tail break | 16 VUs: mixed p99 13.9 s |
+| Interactive break | 24 VUs: mixed p50 1.01 s; shelf p50 1.88 s; first 20 s timeout |
+| Process queue | 48 VUs: `/api/health` p50 321 ms |
+| Saturation | 64 VUs: mixed p50 4.64 s; shelf p50 6.52 s; health p50 1.71 s |
+| Ramp to 160 VUs | 3,838 requests, 0 HTTP errors, mixed p50 1.90 s, p99 14.6 s, p100 19.6 s; process stayed up |
+| `owned_copy` shelf SQL | p50 2.60 ms (n=10,000) |
+| pgbench random insert / update / delete / mix | 9,422 / 9,388 / 5,206 / 2,801 TPS, 0 failed |
+| pgbench select-only (1,108,591 samples) | 13,862 TPS; p50 0.531 ms; p99.9999 31.698 ms; p100 31.712 ms |
+| Read, 2 VUs, 45 s | mixed p50 57 ms; match p50 1.11 s; 0 fail |
+| Sweep 1 → 8 VUs | 1 VU match p50 781 ms; 8 VU mixed p99 6.6 s |
+| Soak, 2 VUs, 8 min | 7,212 requests, 0 fail; mixed p50 held 54–57 ms; shelf p50 150 ms |
+| DB tune | ILIKE SQL p50 1.69 → 1.21 ms; collector page latency unchanged |
+
+The warehouse SELECTs stay in milliseconds. One collector is fine. Past ~16–24 concurrent collector page loops the UI stops being interactive. Postgres tuning did not lift page latency.
+
+Match queue used to be the slow page (~0.8 s of SQL) because `system.new_auction_assignment_queue` rebuilt every auction as JSON, then extracted title/catalog/url/`created_at` from that JSON and sorted the text. After revision `f4a8c2d1e907` and custom-plan execution, list SQL p50 is **27.7 ms** (**96.0%** below the old **693 ms**), search p50 is **32.7 ms** (**96.4%** below **906 ms**), and detail p50 is **0.61 ms** (**99.4%** below **101 ms**). Full nearest-rank tables from p50 through p99.9999 and p100, with percentage reduction: [docs/warehouse-load-percentiles.md](docs/warehouse-load-percentiles.md).
 
 ## How it is designed
 
@@ -36,13 +139,13 @@ One warehouse, four live ingest paths (+ optional Buyee), one review UI:
 | --- | --- | --- | --- |
 | Yahoo Auctions | Public HTTPS closed search + item detail (`__NEXT_DATA__`), novelty stop | **JPY** | `warehouse.auction` `marketplace=yahoo_auction` |
 | Yahoo フリマ | Public HTTPS closed search only (detail 429 under load), novelty stop; skips ids already on auction | **JPY** | `warehouse.auction` `marketplace=yahoo_fleamarket` |
-| eBay | Headed completed/sold search from `profiles/facerecords`, exact raw-page import | **Listing display currency** (not automatically USD) | `warehouse.auction` `marketplace=ebay` |
+| eBay | Headed completed/sold search from `profiles/chrome-cdp-facerecords`, exact raw-page import | **Listing display currency** (not automatically USD) | `warehouse.auction` `marketplace=ebay` |
 | Gripsweat | Artist probe/import | **Official USD** on eBay duplicates (`sold_at`) | `warehouse.gripsweat_sale` |
 | Buyee (optional / legacy) | Headed owner + closed watchlist; UI multisource defaults `--skip-buyee-detail` | **JPY** | `warehouse.auction` `marketplace=buyee` |
 
 Identity is `(marketplace, listing_id)`. Yahoo Auctions / フリマ share numeric ids when the same lot appears on both; Review and ingest keep **auction**. eBay sold URLs are `https://www.ebay.com/itm/{id}`. Gripsweat archives the same sale as `https://gripsweat.com/item/{id}/...`.
 
-Measured latency and warehouse counts: [docs/superpowers/specs/2026-11-19-performance-percentiles.md](docs/superpowers/specs/2026-11-19-performance-percentiles.md). Design/ADR: [docs/ADR-2026-11-19-yahoo-jp-replace-buyee-comps.md](docs/ADR-2026-11-19-yahoo-jp-replace-buyee-comps.md).
+Measured latency and warehouse counts: [docs/warehouse-load-percentiles.md](docs/warehouse-load-percentiles.md) (server breakpoint, every table, pgbench, k6) and ingest wall clocks in [docs/superpowers/specs/2026-11-19-performance-percentiles.md](docs/superpowers/specs/2026-11-19-performance-percentiles.md). Design/ADR: [docs/ADR-2026-11-19-yahoo-jp-replace-buyee-comps.md](docs/ADR-2026-11-19-yahoo-jp-replace-buyee-comps.md).
 
 **Currency:** eBay completed/sold cards can be `US $`, `GBP`/`£`, `EUR`/`€`, `AU $`, `C $`, or a bare `$`. Bare `$` is a display amount on ebay.com, **not** official USD.
 
@@ -68,7 +171,7 @@ C4Context
 
     Person(collector, "Collector / operator", "Reviews comps; triggers refresh")
 
-    System(etl, "Auction ETL", "Local React/FastAPI (+ Streamlit dual-run) + refresh + PostgreSQL warehouse")
+    System(etl, "Auction ETL", "Caddy HTTP/2 + React/FastAPI Hypercorn + refresh + PostgreSQL warehouse")
 
     System_Ext(ebay, "eBay", "Completed/sold")
     System_Ext(grip, "Gripsweat", "Archive / official USD")
@@ -92,11 +195,18 @@ C4Context
 flowchart TB
     Operator["Collector / operator"]
 
-    subgraph UI["Streamlit frontend · HTTPS localhost:8501"]
-        Review["Review marketplace sales<br/>app/collector_review.py"]
+    subgraph Door["Live Collector Review door"]
+        Caddy["Caddy 127.0.0.1:8501<br/>TLS 1.3 · HTTP/2"]
+        API["Hypercorn 127.0.0.1:8503<br/>h2c · FastAPI"]
+        React["React SPA<br/>web/dist"]
+        Streamlit["Streamlit sidecar<br/>HTTP 127.0.0.1:8502"]
+    end
+
+    subgraph UI["Collector Review pages"]
+        Review["Review marketplace sales"]
         Collection["My collection<br/>Shelf · Acquisition · Spend"]
-        RefreshUI["Latest Auction Refresh<br/>app/pages/3_Latest_Auction_Refresh.py"]
-        Home["Home · Analytics · Pressings"]
+        RefreshUI["Refresh marketplace sales"]
+        Home["Home · Match · Analytics · Pressings"]
     end
 
     subgraph Services["Python backend services · auction_etl/"]
@@ -131,7 +241,11 @@ flowchart TB
         Discogs["Discogs API"]
     end
 
-    Operator --> UI
+    Operator -->|"HTTPS HTTP/2"| Caddy
+    Caddy -->|"h2c HTTP/2"| API
+    API --> React
+    React --> UI
+    Operator -.->|"legacy dual-run"| Streamlit
     Review --> Scope
     Collection --> Shelf
     Collection --> Billing
@@ -176,7 +290,7 @@ flowchart LR
 
 | Layer | What it owns |
 | --- | --- |
-| **Streamlit pages** | Auth, navigation, grids, forms. No long marketplace crawls inside a request. |
+| **Caddy + React/FastAPI** | Live UI on HTTPS `:8501`. Caddy terminates TLS/HTTP/2; Hypercorn serves the API on h2c `:8503`. Streamlit remains the `:8502` sidecar. No long marketplace crawls inside a request. |
 | **collection_*** / **purchase_ingest_*** | My collection: headed Buyee/eBay import, bills, leave-out/dismiss, shelf, charts. |
 | **discogs_*** | Catalog search, release fetch, pressing upsert, same-catalog sibling fill (no HTTP when a pressing is already known). |
 | **warehouse / parse / fx** | Canonical `(marketplace, listing_id)` sales, money, FX. |
@@ -294,7 +408,7 @@ kept. Refresh completion and new shelf copies also trigger this backup.
 ./scripts/enforce-local-warehouse-tuning.sh
 ```
 
-The same app can be started by hand:
+The same app can be started by hand. Hypercorn stays on loopback `8503`; Caddy owns HTTPS `8501`:
 
 ```bash
 cd ~/auction-etl
@@ -314,8 +428,11 @@ if [ ! -f .streamlit/certs/localhost.pem ]; then
     localhost 127.0.0.1 ::1
 fi
 
-python -m streamlit run             app/collector_review.py             --server.address 127.0.0.1             --server.port 8501             --server.headless true             --server.sslCertFile .streamlit/certs/localhost.pem             --server.sslKeyFile .streamlit/certs/localhost-key.pem
+.venv/bin/python scripts/run_web_api.py --host 127.0.0.1 --port 8503 --http &
+./scripts/run_caddy.sh
 ```
+
+For more than one collector page loop, keep Caddy in front. `AUCTION_API_WORKERS=2` is available, but a 20 Dec 2026 isolated k6 on this Mac did not beat one worker at 8 VUs (mixed p50 50.0 ms vs 47.9 ms). The default launch path stays at one worker until a measured queue says otherwise.
 
 Open `https://localhost:8501` for Yahoo login. Yahoo requires HTTPS, including
 localhost. Keep the Yahoo Developer redirect URI as
@@ -337,7 +454,7 @@ may not include Streamlit or the repository dependencies.
 
 Yahoo Auctions, Yahoo フリマ, eBay, and Gripsweat all write to the same
 warehouse (Buyee optional). eBay is a generalized local sold/completed crawl
-from tracked artists, using hidden headed Google Chrome. Yahoo JP uses public
+from tracked artists, using the headed Google Chrome CDP owner on `profiles/chrome-cdp-facerecords`. Yahoo JP uses public
 HTTPS + novelty stop (`auction_etl/services/yahoo_jp_ingest.py`). It is not a
 FaceRecords seller handoff.
 
@@ -359,8 +476,10 @@ unset RAILWAY_ENVIRONMENT RAILWAY_ENVIRONMENT_ID RAILWAY_PROJECT_ID RAILWAY_SERV
 
 UI multisource refresh defaults `--skip-buyee-detail` so Buyee WAF headed
 detail does not dominate wall clock (~6.5 min in the measured full run).
-Use `--skip-buyee` to omit Buyee entirely. Measured percentiles:
+Use `--skip-buyee` to omit Buyee entirely. Ingest percentiles:
 [docs/superpowers/specs/2026-11-19-performance-percentiles.md](docs/superpowers/specs/2026-11-19-performance-percentiles.md).
+Local API / warehouse load (nearest-rank, including p99.9 through p99.9999):
+[docs/warehouse-load-percentiles.md](docs/warehouse-load-percentiles.md).
 
 Teresa Teng eBay completed/sold item URLs (`itm/{id}`) are the sale
 identity. Gripsweat often archives the same sale as `/item/{id}/`.
@@ -591,7 +710,9 @@ The accepted runtime is local: Collector Review on HTTPS `localhost:8501`, Postg
 flowchart LR
     Start["./scripts/start-local.sh"]
     Watch["Watcher. Restarts the app or the database if either stops"]
-    UI["Collector Review HTTPS localhost:8501"]
+    Caddy["Caddy HTTPS :8501<br/>TLS 1.3 HTTP/2"]
+    API["Hypercorn :8503<br/>h2c FastAPI + React"]
+    Streamlit["Streamlit sidecar :8502"]
     DB[("Local PostgreSQL 5544 auction_warehouse")]
     Backup["./scripts/backup-auction-warehouse.sh"]
     Out["output/backups. Gitignored"]
@@ -602,9 +723,12 @@ flowchart LR
     Sources["Completed/sold marketplaces"]
 
     Start --> Watch
-    Watch --> UI
+    Watch --> Caddy
+    Watch --> API
+    Watch --> Streamlit
     Watch --> DB
-    UI --> DB
+    Caddy -->|"h2c"| API
+    API --> DB
     DB --> Backup
     Backup --> Out
     EbayOp --> Sources

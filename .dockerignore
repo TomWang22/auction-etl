@@ -1,6 +1,13 @@
 .git
 .gitignore
 .venv
+.vercel
+.superpowers
+tmp
+output
+web/node_modules
+.streamlit/secrets.toml
+.streamlit/certs
 __pycache__
 *.py[cod]
 *.log

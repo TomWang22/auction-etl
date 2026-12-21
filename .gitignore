@@ -50,3 +50,7 @@ app/*.backup.*
 .streamlit/secrets.toml
 .streamlit/certs/
 
+# Agent skill / plan artifacts. Keep these off the main branch.
+.superpowers/
+tmp/
+

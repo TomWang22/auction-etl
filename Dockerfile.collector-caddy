@@ -1,0 +1,4 @@
+# Isolated Collector Review TLS/HTTP2 front. Live host Caddy stays on :8501.
+FROM caddy:2.8.4
+
+COPY Caddyfile.collector-docker /etc/caddy/Caddyfile

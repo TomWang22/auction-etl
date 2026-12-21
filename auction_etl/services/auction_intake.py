@@ -58,6 +58,23 @@ def _confidence(value: Any) -> Decimal:
     return result.quantize(Decimal("0.0001"))
 
 
+_UNASSIGNED_AUCTION_PREDICATE = """
+    NOT EXISTS (
+        SELECT 1
+        FROM warehouse.auction_pressing_assignment AS assignment
+        WHERE assignment.marketplace = auction_record.marketplace
+          AND assignment.listing_id = auction_record.listing_id
+    )
+    AND EXISTS (
+        SELECT 1
+        FROM account.auction_listing AS account_listing
+        WHERE account_listing.account_id = :account_id
+          AND account_listing.marketplace = auction_record.marketplace
+          AND account_listing.listing_id = auction_record.listing_id
+    )
+"""
+
+
 def queue_count(
     engine: Engine,
     *,
@@ -68,16 +85,10 @@ def queue_count(
         return int(
             connection.execute(
                 text(
-                    """
+                    f"""
                     SELECT COUNT(*)
-                    FROM system.new_auction_assignment_queue AS queue
-                    WHERE EXISTS (
-                        SELECT 1
-                        FROM account.auction_listing AS account_listing
-                        WHERE account_listing.account_id = :account_id
-                          AND account_listing.marketplace = queue.marketplace
-                          AND account_listing.listing_id = queue.listing_id
-                    )
+                    FROM warehouse.auction AS auction_record
+                    WHERE {_UNASSIGNED_AUCTION_PREDICATE}
                     """
                 ),
                 {"account_id": str(account_id)},
@@ -102,41 +113,62 @@ def list_unassigned_auctions(
     with engine.connect() as connection:
         rows = connection.execute(
             text(
-                """
+                f"""
+                WITH page AS (
+                    SELECT
+                        auction_record.marketplace,
+                        auction_record.listing_id,
+                        auction_record.title,
+                        auction_record.catalog_number,
+                        auction_record.auction_url,
+                        auction_record.created_at
+                    FROM warehouse.auction AS auction_record
+                    WHERE {_UNASSIGNED_AUCTION_PREDICATE}
+                      AND (
+                        :marketplace = ''
+                        OR auction_record.marketplace = :marketplace
+                      )
+                      AND (
+                        :search = ''
+                        OR COALESCE(
+                            NULLIF(auction_record.title, ''),
+                            'Untitled auction'
+                        ) ILIKE '%' || :search || '%'
+                        OR COALESCE(
+                            NULLIF(auction_record.catalog_number, ''),
+                            ''
+                        ) ILIKE '%' || :search || '%'
+                        OR auction_record.listing_id ILIKE '%' || :search || '%'
+                      )
+                    ORDER BY
+                        auction_record.created_at DESC NULLS LAST,
+                        auction_record.marketplace,
+                        auction_record.listing_id
+                    LIMIT :limit
+                )
                 SELECT
-                    queue.marketplace,
-                    queue.listing_id,
-                    queue.display_title,
-                    queue.catalog_hint,
-                    queue.source_url,
-                    queue.source_changed_at,
-                    queue.queue_status,
-                    queue.identity_fingerprint,
-                    queue.auction_payload
-                FROM system.new_auction_assignment_queue AS queue
-                WHERE EXISTS (
-                    SELECT 1
-                    FROM account.auction_listing AS account_listing
-                    WHERE account_listing.account_id = :account_id
-                      AND account_listing.marketplace = queue.marketplace
-                      AND account_listing.listing_id = queue.listing_id
-                )
-                  AND (
-                    :marketplace = ''
-                    OR queue.marketplace = :marketplace
-                )
-                  AND (
-                    :search = ''
-                    OR queue.display_title ILIKE '%' || :search || '%'
-                    OR COALESCE(queue.catalog_hint, '') ILIKE
-                        '%' || :search || '%'
-                    OR queue.listing_id ILIKE '%' || :search || '%'
-                )
+                    page.marketplace,
+                    page.listing_id,
+                    COALESCE(
+                        NULLIF(page.title, ''),
+                        'Untitled auction'
+                    ) AS display_title,
+                    NULLIF(page.catalog_number, '')::text AS catalog_hint,
+                    NULLIF(page.auction_url, '') AS source_url,
+                    NULLIF(to_jsonb(page.created_at) #>> '{{}}', '')
+                        AS source_changed_at,
+                    'UNASSIGNED'::text AS queue_status,
+                    md5(page.marketplace || '|' || page.listing_id)
+                        AS identity_fingerprint,
+                    to_jsonb(auction_record) AS auction_payload
+                FROM page
+                JOIN warehouse.auction AS auction_record
+                  ON auction_record.marketplace = page.marketplace
+                 AND auction_record.listing_id = page.listing_id
                 ORDER BY
-                    queue.source_changed_at DESC NULLS LAST,
-                    queue.marketplace,
-                    queue.listing_id
-                LIMIT :limit
+                    page.created_at DESC NULLS LAST,
+                    page.marketplace,
+                    page.listing_id
                 """
             ),
             {
@@ -151,6 +183,63 @@ def list_unassigned_auctions(
 
 
 
+def get_unassigned_auction(
+    engine: Engine,
+    *,
+    account_id: uuid.UUID | str,
+    marketplace: str,
+    listing_id: str,
+) -> dict[str, Any] | None:
+    """Return one visible unassigned auction by marketplace and listing id."""
+    marketplace_value = _clean_text(marketplace)
+    listing_value = _clean_text(listing_id)
+
+    if not marketplace_value or not listing_value:
+        return None
+
+    with engine.connect() as connection:
+        row = connection.execute(
+            text(
+                f"""
+                SELECT
+                    auction_record.marketplace,
+                    auction_record.listing_id,
+                    COALESCE(
+                        NULLIF(auction_record.title, ''),
+                        'Untitled auction'
+                    ) AS display_title,
+                    NULLIF(auction_record.catalog_number, '')::text
+                        AS catalog_hint,
+                    NULLIF(auction_record.auction_url, '') AS source_url,
+                    NULLIF(to_jsonb(auction_record.created_at) #>> '{{}}', '')
+                        AS source_changed_at,
+                    'UNASSIGNED'::text AS queue_status,
+                    md5(
+                        auction_record.marketplace
+                        || '|'
+                        || auction_record.listing_id
+                    ) AS identity_fingerprint,
+                    to_jsonb(auction_record) AS auction_payload
+                FROM warehouse.auction AS auction_record
+                WHERE auction_record.marketplace = :marketplace
+                  AND auction_record.listing_id = :listing_id
+                  AND {_UNASSIGNED_AUCTION_PREDICATE}
+                """
+            ),
+            {
+                "account_id": str(account_id),
+                "marketplace": marketplace_value,
+                "listing_id": listing_value,
+            },
+        ).mappings().one_or_none()
+
+    if row is None:
+        return None
+
+    return _dictionary(row)
+
+
+
 def list_queue_marketplaces(
     engine: Engine,
     *,
@@ -160,17 +249,11 @@ def list_queue_marketplaces(
     with engine.connect() as connection:
         values = connection.execute(
             text(
-                """
-                SELECT DISTINCT queue.marketplace
-                FROM system.new_auction_assignment_queue AS queue
-                WHERE EXISTS (
-                    SELECT 1
-                    FROM account.auction_listing AS account_listing
-                    WHERE account_listing.account_id = :account_id
-                      AND account_listing.marketplace = queue.marketplace
-                      AND account_listing.listing_id = queue.listing_id
-                )
-                ORDER BY queue.marketplace
+                f"""
+                SELECT DISTINCT auction_record.marketplace
+                FROM warehouse.auction AS auction_record
+                WHERE {_UNASSIGNED_AUCTION_PREDICATE}
+                ORDER BY auction_record.marketplace
                 """
             ),
             {"account_id": str(account_id)},
@@ -356,22 +439,33 @@ def _preview_with_connection(
         text(
             """
             SELECT
-                queue.marketplace,
-                queue.listing_id,
-                queue.display_title,
-                queue.catalog_hint,
-                queue.source_url,
-                queue.source_changed_at,
-                queue.auction_payload
-            FROM system.new_auction_assignment_queue AS queue
-            WHERE queue.marketplace = :marketplace
-              AND queue.listing_id = :listing_id
+                auction_record.marketplace,
+                auction_record.listing_id,
+                COALESCE(
+                    NULLIF(auction_record.title, ''),
+                    'Untitled auction'
+                ) AS display_title,
+                NULLIF(auction_record.catalog_number, '')::text
+                    AS catalog_hint,
+                NULLIF(auction_record.auction_url, '') AS source_url,
+                NULLIF(to_jsonb(auction_record.created_at) #>> '{}', '')
+                    AS source_changed_at,
+                to_jsonb(auction_record) AS auction_payload
+            FROM warehouse.auction AS auction_record
+            WHERE auction_record.marketplace = :marketplace
+              AND auction_record.listing_id = :listing_id
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM warehouse.auction_pressing_assignment AS assignment
+                  WHERE assignment.marketplace = auction_record.marketplace
+                    AND assignment.listing_id = auction_record.listing_id
+              )
               AND EXISTS (
                   SELECT 1
                   FROM account.auction_listing AS account_listing
                   WHERE account_listing.account_id = :account_id
-                    AND account_listing.marketplace = queue.marketplace
-                    AND account_listing.listing_id = queue.listing_id
+                    AND account_listing.marketplace = auction_record.marketplace
+                    AND account_listing.listing_id = auction_record.listing_id
               )
             """
         ),

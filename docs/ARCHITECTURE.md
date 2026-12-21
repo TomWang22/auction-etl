@@ -39,7 +39,7 @@ C4Context
 
     Person(collector, "Collector / operator", "Reviews comps; triggers refresh")
 
-    System(etl, "Auction ETL", "Local Streamlit + refresh runner + PostgreSQL warehouse")
+    System(etl, "Auction ETL", "Caddy HTTP/2 + React/FastAPI Hypercorn + refresh runner + PostgreSQL warehouse")
 
     System_Ext(ebay, "eBay", "Completed/sold listings")
     System_Ext(grip, "Gripsweat", "Archive / official USD")
@@ -64,7 +64,9 @@ flowchart LR
     Operator["Collector / operator"]
 
     subgraph Review["Collector Review"]
-        UI["Streamlit HTTPS 127.0.0.1:8501"]
+        Caddy["Caddy HTTPS 127.0.0.1:8501<br/>TLS 1.3 · HTTP/2"]
+        API["Hypercorn 127.0.0.1:8503<br/>h2c · FastAPI + React"]
+        Streamlit["Streamlit sidecar HTTP 127.0.0.1:8502"]
     end
 
     subgraph Data["Authoritative data plane"]
@@ -87,8 +89,10 @@ flowchart LR
         Buyee["Buyee"]
     end
 
-    Operator --> UI
-    UI --> DB
+    Operator -->|"HTTPS HTTP/2"| Caddy
+    Caddy -->|"h2c HTTP/2"| API
+    API --> DB
+    Operator -.->|"legacy dual-run"| Streamlit
     Operator --> Refresh
     Refresh --> EbayOp
     Refresh --> YahooJP
@@ -114,9 +118,11 @@ archive pages back to 2014 on a routine run.
 
 Accepted local contracts:
 
-- Collector Review is Streamlit on `https://localhost:8501` with mkcert TLS.
-  Yahoo OIDC identifies the operator; local warehouse listings are attached to
-  that personal account in development.
+- Collector Review is Caddy on `https://localhost:8501` with mkcert TLS 1.3
+  and HTTP/2. Caddy proxies HTTP/2 cleartext to Hypercorn on `127.0.0.1:8503`.
+  Yahoo OIDC identifies the operator; the redirect URI stays
+  `https://localhost:8501/oauth2callback`. Streamlit remains the `:8502`
+  dual-run sidecar.
 - Warehouse identity is `(marketplace, listing_id)` on `warehouse.auction`.
 - Five live marketplaces: eBay, Gripsweat, Yahoo Auctions, Yahoo フリマ, Buyee.
 - eBay acquisition is a generalized local sold+completed crawl (`LH_Sold=1`,
@@ -140,9 +146,10 @@ ownership:
 | `collection_acquisition` | Auction/fixed/OBO, shop, artist fold, package charts |
 | `discogs_identity` / `discogs_fill` | Search, release choice, pressing assign |
 
-Streamlit is the frontend only. Marketplace refresh stays in
-`scripts/run_latest_auction_refresh.py`. See the README architecture diagram
-for the end-to-end map; this file keeps the historical cloud topology below.
+React/FastAPI is the live frontend. Streamlit is the dual-run sidecar.
+Marketplace refresh stays in `scripts/run_latest_auction_refresh.py`. See the
+README architecture diagram for the end-to-end map; this file keeps the
+historical cloud topology below.
 
 ### 2.1b Historical Vercel + Neon staging topology
 
@@ -342,7 +349,7 @@ This repository therefore contains more than the cloud refresh path. It also con
 | Component | Architectural role | Current accepted state |
 | --- | --- | --- |
 | Local PostgreSQL `127.0.0.1:5544` | Authoritative warehouse + durable coordination | **Accepted / local data plane** |
-| Collector Review HTTP `127.0.0.1:8501` | Review UI against the local warehouse | **Accepted / local** |
+| Collector Review HTTPS `127.0.0.1:8501` | Caddy TLS/HTTP/2 door in front of Hypercorn h2c `:8503` | **Accepted / local** |
 | Headed eBay operator | External completed/sold acquire from persistent `profiles/facerecords` | **Accepted / required for eBay** |
 | Headed Buyee owner | Authenticated Buyee watchlist + detail fallback | **Accepted / local** |
 | Gripsweat probe/import | Artist search archive ingest | **Accepted / local** |
@@ -375,7 +382,9 @@ flowchart TB
     Collector["Collector / reviewer"]
 
     subgraph Host["Current Auction ETL host"]
-        Streamlit["Streamlit UI<br/>app/collector_review.py"]
+        Caddy["Caddy HTTPS :8501<br/>TLS 1.3 HTTP/2"]
+        API["Hypercorn h2c :8503<br/>FastAPI + React"]
+        Streamlit["Streamlit sidecar :8502"]
         Refresh["Latest Auction Refresh"]
         Launcher["Local detached refresh launcher"]
         Round["run_multisource_ingestion_round.py"]
@@ -396,9 +405,11 @@ flowchart TB
         DB[("PostgreSQL<br/>auction_warehouse")]
     end
 
-    Collector --> Streamlit
-    Streamlit --> DB
-    Streamlit --> Refresh
+    Collector -->|"HTTPS HTTP/2"| Caddy
+    Caddy -->|"h2c HTTP/2"| API
+    API --> DB
+    API --> Refresh
+    Collector -.-> Streamlit
     Refresh --> Launcher
     Launcher --> Round
     Round --> Latest
@@ -897,7 +908,7 @@ Renaming those identifiers must be a separate migration because scripts, deploym
 ## 21. Architecture rules
 
 1. Local PostgreSQL on `127.0.0.1:5544` is authoritative data.
-2. Collector Review on HTTP `127.0.0.1:8501` is the review UI against that warehouse.
+2. Collector Review on HTTPS `127.0.0.1:8501` is the review UI against that warehouse. Caddy terminates TLS/HTTP/2 and proxies h2c to Hypercorn on `127.0.0.1:8503`.
 3. eBay is headed external-only: persistent `profiles/facerecords`, sold+completed newest-first, no `_ipg`, no anonymous Chromium fallback.
 4. Buyee uses the headed owner; Gripsweat uses probe/import; all three write the same local warehouse.
 5. Marketplace execution belongs to local operator scripts, not a Vercel request.
@@ -912,7 +923,7 @@ Renaming those identifiers must be a separate migration because scripts, deploym
 
 ```text
 Local PostgreSQL 127.0.0.1:5544 = authoritative warehouse
-Collector Review HTTP 8501      = review UI
+Collector Review HTTPS 8501     = Caddy HTTP/2 door; Hypercorn h2c on 8503
 eBay operator                   = headed persistent facerecords profile → exact raw-page refresh
 Buyee owner                     = headed Playwright owner + HTTPS watchlist
 Gripsweat                       = probe / import

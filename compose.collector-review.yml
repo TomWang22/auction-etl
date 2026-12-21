@@ -1,0 +1,41 @@
+# Isolated Collector Review in Docker. Live launchd Caddy stays on :8501.
+# Browser door: https://localhost:8521
+services:
+  collector-api:
+    build:
+      context: .
+      dockerfile: Dockerfile.collector-api
+    environment:
+      DATABASE_URL: postgresql+psycopg://auction:auction@host.docker.internal:5544/auction_warehouse
+      AUCTION_ENV: development
+      OIDC_ENV: development
+      OIDC_REDIRECT_URI: https://localhost:8521/oauth2callback
+      AUCTION_FORWARDED_ALLOW_IPS: "*"
+      PYTHONPATH: /app
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./.streamlit/secrets.toml:/app/.streamlit/secrets.toml:ro
+    expose:
+      - "8503"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8503/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  caddy:
+    build:
+      context: .
+      dockerfile: Dockerfile.collector-caddy
+    image: auction-etl-review-caddy:2.8.4
+    depends_on:
+      collector-api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8521:8521"
+    volumes:
+      - ./Caddyfile.collector-docker:/etc/caddy/Caddyfile:ro
+      - ./.streamlit/certs/localhost.pem:/certs/localhost.pem:ro
+      - ./.streamlit/certs/localhost-key.pem:/certs/localhost-key.pem:ro

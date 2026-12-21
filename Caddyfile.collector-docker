@@ -1,0 +1,15 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+	servers {
+		protocols h1 h2
+	}
+}
+
+# Listen on all container interfaces so Colima can publish :8521.
+# Host-header / SNI may be localhost or 127.0.0.1.
+https://:8521 {
+	tls /certs/localhost.pem /certs/localhost-key.pem
+	reverse_proxy h2c://collector-api:8503
+}

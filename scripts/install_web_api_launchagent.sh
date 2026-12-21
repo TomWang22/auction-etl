@@ -9,11 +9,13 @@ DST="$HOME/Library/LaunchAgents/${LABEL}.plist"
 mkdir -p "$HOME/Library/LaunchAgents"
 cp "$SRC" "$DST"
 
-# Stop any ad-hoc listener so launchd owns the port.
-if lsof -nP -iTCP:8501 -sTCP:LISTEN >/dev/null 2>&1; then
-  kill $(lsof -t -iTCP:8501 -sTCP:LISTEN) 2>/dev/null || true
-  sleep 1
-fi
+# Stop any ad-hoc listener so launchd owns the public and upstream ports.
+for port in 8501 8503; do
+  if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+    kill $(lsof -t -iTCP:"$port" -sTCP:LISTEN) 2>/dev/null || true
+  fi
+done
+sleep 1
 
 launchctl bootout "gui/$(id -u)/${LABEL}" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$DST"

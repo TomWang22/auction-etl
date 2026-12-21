@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Keep React FastAPI (:8501) alive after Cursor/Grok quits.
+  Keep Collector Review (Caddy HTTP/2 :8501 → Hypercorn h2c :8503) alive after Cursor/Grok quits.
 
   Install once:
     bash scripts/install_web_api_launchagent.sh
@@ -18,14 +18,8 @@
   <string>/Users/tom/auction-etl</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/opt/homebrew/bin/uv</string>
-    <string>run</string>
-    <string>python</string>
-    <string>scripts/run_web_api.py</string>
-    <string>--host</string>
-    <string>127.0.0.1</string>
-    <string>--port</string>
-    <string>8501</string>
+    <string>/bin/bash</string>
+    <string>/Users/tom/auction-etl/scripts/run_collector_front.sh</string>
   </array>
   <key>RunAtLoad</key>
   <true/>

@@ -7,6 +7,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
+from auction_etl.services.auction_intake import queue_count
+
 PAGE_CATALOG: dict[str, dict[str, str]] = {
     "home": {
         "title": "Home",
@@ -202,13 +204,9 @@ def page_summary(
         stats = {"artists": len(rows)}
     elif slug == "match":
         stats = {
-            "queue_rows": _scalar(
+            "queue_rows": queue_count(
                 engine,
-                """
-                SELECT COUNT(*) FROM system.new_auction_assignment_queue
-                WHERE account_id = CAST(:account_id AS uuid)
-                """,
-                {"account_id": account_id},
+                account_id=account_id,
             )
         }
     elif slug == "pressings":

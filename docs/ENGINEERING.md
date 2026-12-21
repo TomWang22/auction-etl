@@ -20,7 +20,7 @@ Companion ops history: [`RUNBOOK.md`](RUNBOOK.md). Architecture history:
 | Package | `auction_etl` + `app/` | Library vs Streamlit pages |
 | Warehouse | PostgreSQL `127.0.0.1:5544/auction_warehouse` | Sole data authority |
 | ORM / SQL | SQLAlchemy 2 + Alembic | Engines, migrations, raw SQL where needed |
-| UI | Streamlit + streamlit-aggrid + Altair | Operator UI on HTTPS localhost:8501 |
+| UI | Caddy HTTP/2 + React/FastAPI Hypercorn; Streamlit sidecar `:8502` | Operator UI on HTTPS localhost:8501 |
 | Auth | Yahoo OIDC (Authlib) | Identifies the collector; does not scrape Yahoo Auctions |
 | Browser | Playwright + real Google Chrome (`channel=chrome`) | Headed only; eBay/Buyee block true headless |
 | HTTP | httpx / BeautifulSoup / lxml | Yahoo JP public HTTPS + `__NEXT_DATA__`; Gripsweat; Buyee HTTPS when WAF allows |
@@ -242,7 +242,9 @@ C4Container
     Person(collector, "Collector")
 
     Container_Boundary(etl, "Auction ETL") {
-        Container(ui, "Streamlit UI", "Python", "Home, Review, Refresh, Artists, My collection")
+        Container(caddy, "Caddy", "HTTPS :8501", "TLS 1.3 HTTP/2 door")
+        Container(ui, "Hypercorn + React/FastAPI", "h2c :8503", "Home, Review, Refresh, Artists, My collection")
+        Container(streamlit, "Streamlit sidecar", "HTTP :8502", "Legacy dual-run UI")
         Container(refresh, "Refresh runner", "run_latest_auction_refresh.py", "Five-marketplace orchestration + ops.*")
         Container(services, "auction_etl services", "Python", "yahoo_jp_ingest, refresh_lookback, warehouse, collection_*")
         Container(parsers, "Parsers", "Python", "Yahoo / Buyee / eBay / Gripsweat HTML → fields")
@@ -251,7 +253,9 @@ C4Container
 
     System_Ext(markets, "Marketplaces", "eBay, Gripsweat, Yahoo Auctions, Yahoo フリマ, Buyee")
 
-    Rel(collector, ui, "Operate")
+    Rel(collector, caddy, "HTTPS HTTP/2")
+    Rel(caddy, ui, "h2c HTTP/2")
+    Rel(collector, streamlit, "Legacy dual-run")
     Rel(ui, db, "Read/write review + shelf")
     Rel(ui, refresh, "Enqueue / observe")
     Rel(refresh, services, "Ingest + lookback cutoffs")

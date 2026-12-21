@@ -16,6 +16,7 @@ from auction_etl.services.auction_intake import (
     list_current_alerts,
     list_exact_pressings,
     list_match_basis_options,
+    get_unassigned_auction,
     list_queue_marketplaces,
     list_unassigned_auctions,
     preview_assignment,
@@ -59,22 +60,12 @@ def _find_queue_row(
     marketplace: str,
     listing_id: str,
 ) -> dict[str, Any] | None:
-    rows = list_unassigned_auctions(
+    return get_unassigned_auction(
         get_engine(),
         account_id=account_id,
-        limit=50,
         marketplace=marketplace,
-        search=listing_id,
+        listing_id=listing_id,
     )
-    market = marketplace.casefold().strip()
-    listing = listing_id.strip()
-    for row in rows:
-        if (
-            str(row.get("marketplace") or "").casefold().strip() == market
-            and str(row.get("listing_id") or "").strip() == listing
-        ):
-            return row
-    return None
 
 
 @router.get("/queue")

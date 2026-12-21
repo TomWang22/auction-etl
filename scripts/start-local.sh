@@ -24,6 +24,7 @@ fi
 
 APP_HOST="127.0.0.1"
 APP_PORT="8501"
+API_PORT="${AUCTION_API_PORT:-8503}"
 STREAMLIT_PORT="${AUCTION_STREAMLIT_PORT:-8502}"
 # react = FastAPI+SPA on 8501 (Streamlit retired)
 # dual  = FastAPI on 8501 + Streamlit HTTP on 8502 (proxy leftovers)
@@ -399,7 +400,17 @@ run_web_api() {
   set -u
   python "${REPO_ROOT}/scripts/run_web_api.py" \
     --host "$APP_HOST" \
-    --port "$APP_PORT"
+    --port "$API_PORT" \
+    --http
+}
+
+run_caddy() {
+  bash "${REPO_ROOT}/scripts/run_caddy.sh"
+}
+
+ensure_caddy() {
+  command -v caddy >/dev/null 2>&1 ||
+    fail "Caddy is required for HTTPS HTTP/2 on :8501. Install with: brew install caddy"
 }
 
 ensure_web_dist() {
@@ -468,7 +479,11 @@ supervise() {
       run_streamlit_legacy
     else
       ensure_web_dist
-      run_web_api
+      run_web_api &
+      local api_pid=$!
+      run_caddy
+      kill "$api_pid" 2>/dev/null || true
+      wait "$api_pid" 2>/dev/null || true
     fi
     local status=$?
     set -e
@@ -501,6 +516,7 @@ ensure_postgres || exit 1
 verify_identity
 ensure_certs
 if [[ "$UI_MODE" != "streamlit" ]]; then
+  ensure_caddy
   ensure_web_dist
 fi
 replace_broken_local_streamlit
