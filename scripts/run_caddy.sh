@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Terminate Collector Review TLS on :8501 and speak HTTP/2 to the browser.
+# Terminate Collector Review TLS on :8501 and speak HTTP/1.1, HTTP/2, and HTTP/3 to the browser.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

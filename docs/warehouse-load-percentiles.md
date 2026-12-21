@@ -11,9 +11,9 @@ Nearest-rank percentiles. **No interpolation.** Rank = `ceil(p/100 * n)`. **p100
 | Piece | What is actually running |
 | --- | --- |
 | Collector Review | Caddy `:8501` → Hypercorn `scripts/run_web_api.py --http` on `127.0.0.1:8503` |
-| Reverse proxy | Caddy, HTTP/2 to the browser, HTTP/2 cleartext (`h2c`) to Hypercorn |
+| Reverse proxy | Caddy, HTTP/1.1, HTTP/2, and HTTP/3 to the browser, HTTP/2 cleartext (`h2c`) to Hypercorn |
 | TLS | mkcert localhost cert terminated by Caddy, **TLSv1.3** |
-| HTTP | **HTTP/2** on `:8501` and on the Caddy → Hypercorn hop `:8503` |
+| HTTP | **HTTP/1.1**, **HTTP/2**, and **HTTP/3** on `:8501`. Caddy → Hypercorn hop `:8503` stays **HTTP/2** h2c |
 | App handlers | FastAPI **sync** `def` routes (`shelf`, `acquisition`, `review`, `match`, …). Default is one Hypercorn worker. |
 | Cache | In-process `lru_cache` / dict caches. No Redis, no Lua. |
 | DB pool | SQLAlchemy default (`pool_size=5`, `max_overflow=10`) per worker process |
@@ -480,5 +480,56 @@ Isolated k6 on `:8512`, throwaway `loadtest@example.invalid`, 68 copies, nearest
 
 Two workers did not beat one worker at 8 VUs on this Mac. Live stays at `AUCTION_API_WORKERS=1`. Isolated `:8511`–`:8515` were stopped afterwards. Throwaway rows were cleaned. Operator owned copies stayed 68. Isolated Docker Review `:8521` stayed up.
 
+## 20 Dec 2026 night: MetalLB and HTTP/3
+
+MetalLB is a bare-metal Kubernetes LoadBalancer. This Mac has no running k3d or kind cluster, kubectl has no current context, and Collector Review is loopback Caddy. MetalLB is not needed until a LAN Kubernetes LoadBalancer must own a real IP.
+
+HTTP/3 was first proven on isolated host Caddy `:8512` → Hypercorn `:8513`. Live `:8501` then enabled `protocols h1 h2 h3`. Docker Review `:8521` stays HTTP/2 because Colima `portForwarder: ssh` does not carry published UDP to the Mac. Isolated `:8512`/`:8513` were stopped afterwards. k8s and MetalLB are not required for custom SNI: Caddy already selects the mkcert cert from the TLS hostname. The current cert names are `localhost`, `127.0.0.1`, and `::1`.
+
 Tuned GUCs were applied with `ALTER SYSTEM` on `auction-etl-db-1` and survive container restart via `postgresql.auto.conf`. `compose.auction-etl.yml` now passes the same values on the Postgres command line so a recreated container keeps them.
+
+## 20 Dec 2026 night: final HTTP/2 and QUIC pcap
+
+Capture design followed the record-platform and Off-Campus Housing Tracker QUIC labs: Homebrew curl with ngtcp2, `--http3-only` so there is no HTTP/2 fallback, hostname `localhost` with SNI, dumpcap on `lo0`, drain 5 seconds, tshark QUIC packet types, and `SSLKEYLOGFILE` decrypt. Those labs treat 0-RTT as optional. The strict gate is Initial, Handshake, 1-RTT, QUIC version 1, ALPN `h3`, and decrypted HTTP/3.
+
+Live `:8501` was not load-tested. Health GETs only. Operator owned copies stayed 68. Isolated Docker Review `:8521` stayed HTTP/2 200.
+
+| Capture | sha256 | Wire result |
+| --- | --- | --- |
+| Forced HTTP/2 `live-h2-keyed-lo0.pcap` | `72ccb58eeeea88b55843c0a0ca9dc2c8a0c315fd5e4455da352b2f5282ac1456` | TCP 8501: 33. UDP 8501: 0. QUIC: 0. ALPN `h2`. Decrypted `GET /api/health`. Caddy → Hypercorn HTTP/2 on 8503. |
+| Cold HTTP/3 `live-h3-cold-keyed-lo0.pcap` | `c1d719e408ab60d692347c6d791e34ece99d6da3eb6ea923d58d94f2d04517b5` | UDP 8501: 17. TCP 8501: 0. QUIC version `0x00000001`. Version negotiation: 0. Initial + Handshake + 13 short-header 1-RTT. TLS 1.3, cipher `TLS_AES_128_GCM_SHA256`, ALPN `h3`, SNI `localhost`. Decrypted HTTP/3 `GET /api/health` → 200. Backend hop stayed HTTP/2 on 8503. |
+| Five HTTP/3 GETs `live-h3-repeat-lo0.pcap` | `18b52bf2c5f02f5dcf0c779a446e67f4f33ae5102f6b96557dedcee0c128e13b` | 5× HTTP/3 200. QUIC packets: 81. TCP 8501: 0. Five decrypted HTTP/3 GETs. Initial frames: 25. Handshake frames: 15. 1-RTT short headers: 61. |
+| 0-RTT attempt `live-h3-0rtt-retry-lo0.pcap` | `e94870486b9270080cdc65f2ffb6ea7d8c43f58933adc79f3f9a3867c9713a15` | Second curl process still did a full Initial handshake. `quic.long.packet_type==1` (0-RTT): 0. This curl build lists `--ssl-sessions` but libcurl rejects it, so tickets did not persist across processes. 0-RTT is not required to prove QUIC. |
+
+HTTP/3 on live `:8501` is QUIC v1 with a real handshake, not a UDP fluke. HTTP/3 stops at Caddy. Hypercorn stays h2c.
+
+## 20 Dec 2026 night: 0-RTT and full Collector Review walk
+
+Homebrew curl 8.19 still cannot persist HTTP/3 tickets (`--ssl-sessions` is rejected by this libcurl). 0-RTT needs a client that keeps a TLS session cache and opens a new QUIC connection. A local quic-go HTTP/3 client did that against live Caddy. GET only. Throwaway `loadtest@example.invalid`. Live `:8501` was not load-tested.
+
+| Capture | sha256 | Result |
+| --- | --- | --- |
+| Go 0-RTT health `h3-0rtt-go-lo0.pcap` | `f4ef3e92125d5acde07fa7d1cc8bcc52bf87816bd491223f11888c80e5c907dc` | First GET HTTP/3 200, `did_resume=false`, 39.6 ms. Second new connection HTTP/3 200, `did_resume=true`, 10.5 ms. Frame 37: `quic.long.packet_type` `0,1` (Initial + 0-RTT) to UDP 8501. TCP 8501: 0. |
+| Go 0-RTT `/api/auth/me` `h3-0rtt-me-lo0.pcap` | `625ef5158cbc2db37d53ab8c028a6de187d51425358bce50459c8c7a9e799c55` | Throwaway session. First 200 / 27.5 ms / resume false. Second 200 / 6.0 ms / resume true. One 0-RTT packet to UDP 8501. |
+| Full walk `full-h2-h3-walk-lo0.pcap` | `c8f2910282ba5e84f2bd6ad5fd170d4712eb5eba9f1a42f1bf69390f6dc1e392` | 58 GETs: SPA shells, JS/CSS, health, nav, and authenticated collector APIs. HTTP/2 29/29 and HTTP/3 29/29. Unauthenticated `/api/auth/me` stayed 401. Decrypted HTTP/3 paths matched the walk. Backend hop stayed HTTP/2 on 8503. |
+| HTTP/3 multiplex `h3-mux-lo0.pcap` | `850cf91c1db6ea249533dca6b5d7028b926d488f9df6033cd09af578d5d72aa5` | One curl `--http3-only --parallel` batch. TCP 8501: 0. QUIC streams 0,4,8,12,16,20,24,28 carried health, me, shelf, review listings, match queue, artists, CSS, and `/home`. |
+
+Single-sample walk times are not percentiles. First HTTP/2 `/api/collection/shelf` was 5.839 s; the later HTTP/3 shelf GET was 0.079 s. That first-hit cost is process warmup, not a protocol ranking.
+
+Throwaway rows were cleaned afterwards. Operator owned copies stayed 68.
+
+## 20 Dec 2026 night: HTTP/1.1, HTTP/2, and HTTP/3 on loopback
+
+The three application edge protocols are HTTP/1.1, HTTP/2, and HTTP/3. Live proof stayed on host Caddy `127.0.0.1:8501` with SNI `localhost`. The cheap path is that loopback bind: TCP 8501 for HTTP/1.1 and HTTP/2, UDP 8501 for HTTP/3. No Kubernetes, NodePort, MetalLB, or socat hop.
+
+Forced clients: Homebrew curl `--http1.1`, `--http2`, and `--http3-only`. Live `:8501` was not load-tested. Throwaway `loadtest@example.invalid`. Operator owned copies stayed 68. Isolated Docker Review `:8521` stayed HTTP/2 200.
+
+| Capture | sha256 | Wire result |
+| --- | --- | --- |
+| Health trio `live-h1h2h3-health-lo0.pcap` | `1be1f6744f9de39a2b10c4e3b0f21c32d2f2335f9865b0934abd4691df06e01c` | Three `/api/health` GETs. HTTP/1.1: TCP 8501, ALPN `http/1.1`, decrypted `GET /api/health` → 200. HTTP/2: TCP 8501, ALPN `h2`. HTTP/3: UDP 8501, QUIC v1, ALPN `h3`. NodePort 30443: 0. Backend hop HTTP/2 on 8503. HTTP/1.1 on 8503: 0. |
+| Full walk `full-h1h2h3-walk-lo0.pcap` | `d443387ec4de2ff2393e4df86eb9482fa5fde1899783a02757a5f4096ccfb41c` | 87 GETs: SPA shells, JS/CSS, health, nav, and authenticated collector APIs. HTTP/1.1 29/29, HTTP/2 29/29, HTTP/3 29/29. Each protocol: 28×200 and unauthenticated `/api/auth/me` 401. SNI `localhost` on all 87 handshakes. TLS 1.3. Decrypted HTTP/1.1, HTTP/2, and HTTP/3 paths matched the walk. Caddy → Hypercorn carried 87 HTTP/2 GETs on 8503. HTTP/1.1 on 8503: 0. QUIC v1 Initial + Handshake on the HTTP/3 third. NodePort: 0. |
+
+Single-sample walk times are not percentiles. HTTP/1.1 stays available for clients that do not speak HTTP/2 or HTTP/3. Caddy still upgrades the Hypercorn hop to h2c.
+
+Throwaway rows were cleaned after this walk. Operator owned copies stayed 68.
 

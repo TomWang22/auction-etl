@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 README = ROOT / "README.md"
 ARCHITECTURE = ROOT / "docs" / "ARCHITECTURE.md"
+ENGINEERING = ROOT / "docs" / "ENGINEERING.md"
 DEPLOYMENT = ROOT / "docs" / "DEPLOYMENT.md"
 DATABASE = ROOT / "docs" / "DATABASE_DEPLOYMENT.md"
 
@@ -31,6 +32,38 @@ def test_readme_contains_collector_ledger_architecture() -> None:
     assert "Neon" in value
     assert "5544" in value
     assert "Railway" in value
+
+
+def test_local_docs_expose_c4_and_partial_dockerization() -> None:
+    """Local docs keep C4 L1-L3 and the mixed Docker/host runtime."""
+    readme = read(README)
+    architecture = read(ARCHITECTURE)
+
+    assert "### C4 Level 1 — System context" in readme
+    assert "### C4 Level 2 — Containers" in readme
+    assert "### C4 Level 3 — Collector Review components" in readme
+    assert "### C4 Level 3 — Refresh components" in readme
+    assert "partially Dockerized" in readme
+    assert "#### C4 Level 1 — Context" in architecture
+    assert "#### C4 Level 2 — Containers" in architecture
+    assert "#### C4 Level 3 — Collector Review components" in architecture
+    assert "#### C4 Level 3 — Refresh components" in architecture
+    assert "partially Dockerized" in architecture
+    assert "Host processes" in architecture or "host processes" in architecture
+
+    engineering = read(ENGINEERING)
+    assert "## Why we chose this shape" in engineering
+    assert "## Usual collector workflow" in engineering
+    assert "## Usual operator workflow on this Mac" in engineering
+    assert "partially Dockerized" in engineering
+    assert "https://localhost:8501" in engineering
+    assert "Keep data fresh" in engineering
+    assert "loadtest@example.invalid" in engineering
+    assert "HTTP/1.1" in readme
+    assert "HTTP/1.1" in architecture
+    assert "HTTP/1.1" in engineering
+    assert "NodePort" in engineering
+    assert "--http1.1" in engineering
 
 
 def test_architecture_separates_control_plane_and_worker() -> None:

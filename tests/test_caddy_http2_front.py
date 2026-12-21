@@ -10,10 +10,12 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_caddyfile_terminates_http2_on_8501() -> None:
     source = (ROOT / "Caddyfile").read_text(encoding="utf-8")
 
-    assert "protocols h1 h2" in source
+    assert "protocols h1 h2 h3" in source
     assert "https://localhost:8501" in source
     assert "reverse_proxy h2c://127.0.0.1:8503" in source
     assert "bind 127.0.0.1" in source
+    assert "NodePort" not in source
+    assert "30443" not in source
 
 
 def test_web_api_defaults_to_plain_http_behind_caddy() -> None:

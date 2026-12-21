@@ -80,7 +80,7 @@ Keep `https://localhost:8501` after Cursor quits with `./scripts/install_web_api
 curl -sk --http2 -D - -o /dev/null https://127.0.0.1:8501/api/health
 ```
 
-The response must be `HTTP/2 200`, `via: 2.0 Caddy`, and `server: hypercorn-h2`. Do not start Streamlit TLS on port 8501. That would take the Yahoo callback away from Caddy.
+The response must be `HTTP/2 200`, `via: 2.0 Caddy`, and `server: hypercorn-h2`. `curl -sk --http1.1` must return `HTTP/1.1 200`. Homebrew `curl -sk --http3-only` must return `HTTP/3 200`. Do not start Streamlit TLS on port 8501. That would take the Yahoo callback away from Caddy.
 
 6. Sign in at `https://localhost:8501` with Yahoo. In development, the local warehouse is attached to that account after login.
 
@@ -102,11 +102,11 @@ AUCTION_CHROME_VISIBLE=1 .venv/bin/python scripts/ensure_buyee_owner.py
 
 9. Add or enable artists in Collector Review, then start a refresh. Japan comps come from public Yahoo HTTPS. eBay comes from the headed Chrome owner. Gripsweat is HTTP probe/import and does not need a Chrome owner.
 
-HTTP/2 on this Mac needs Caddy, Hypercorn, the mkcert files, and `Caddyfile` speaking `h2c://127.0.0.1:8503`. HTTP/3 is off. Redis and Lua are not part of this runtime.
+HTTP/1.1, HTTP/2, and HTTP/3 on this Mac need Caddy, Hypercorn, the mkcert files, and `Caddyfile` speaking `h2c://127.0.0.1:8503`. Live `:8501` serves HTTP/1.1 and HTTP/2 on loopback TCP and HTTP/3 on loopback UDP. Docker Review `:8521` stays HTTP/2 because Colima's SSH port forwarder does not carry Docker UDP to the Mac. Redis and Lua are not part of this runtime.
 
 ## Local runtime and measured limits
 
-Collector Review is Caddy on `127.0.0.1:8501` in front of Hypercorn on `127.0.0.1:8503`. Caddy terminates the local mkcert cert (TLS 1.3) and speaks **HTTP/2** to the browser. Caddy then speaks HTTP/2 cleartext (`h2c`) to Hypercorn on loopback. FastAPI collection/review routes are sync `def` handlers. The default is one Hypercorn worker (`AUCTION_API_WORKERS=1`). Raise workers only after the UI queue is the limit; sessions are signed cookies, so extra workers do not need Redis. Do not add Redis or Lua for caching: warehouse SELECTs are already milliseconds, and the measured queue lives in the Python process. Postgres 16.16 runs in Colima as `auction-etl-db-1` on `127.0.0.1:5544` (`max_connections=100`, `shared_buffers=256MB`, `work_mem=16MB`, `random_page_cost=1.1`). Install Caddy with `brew install caddy`.
+Collector Review is Caddy on `127.0.0.1:8501` in front of Hypercorn on `127.0.0.1:8503`. Caddy terminates the local mkcert cert (TLS 1.3) and speaks **HTTP/1.1**, **HTTP/2**, and **HTTP/3** to the browser. Caddy then speaks HTTP/2 cleartext (`h2c`) to Hypercorn on loopback. FastAPI collection/review routes are sync `def` handlers. The default is one Hypercorn worker (`AUCTION_API_WORKERS=1`). Raise workers only after the UI queue is the limit; sessions are signed cookies, so extra workers do not need Redis. Do not add Redis or Lua for caching: warehouse SELECTs are already milliseconds, and the measured queue lives in the Python process. Postgres 16.16 runs in Colima as `auction-etl-db-1` on `127.0.0.1:5544` (`max_connections=100`, `shared_buffers=256MB`, `work_mem=16MB`, `random_page_cost=1.1`). Install Caddy with `brew install caddy`.
 
 The 2026-12-18 breakpoint used isolated HTTPS `:8511`. Later v2 k6 used isolated HTTPS `:8512` in front of Hypercorn `:8513`. Both used throwaway `loadtest@example.invalid`. Live `:8501` was left alone. Isolated `:8511` stays down. Percentiles are nearest-rank with no interpolation; p100 is the max sample. Full tables, including p99.9 / p99.99 / p99.999 / p99.9999, every warehouse/account/identity table, randomized pgbench insert/update/delete/mix, and warehouse DML: [docs/warehouse-load-percentiles.md](docs/warehouse-load-percentiles.md).
 
@@ -161,7 +161,24 @@ Measured latency and warehouse counts: [docs/warehouse-load-percentiles.md](docs
 
 ## Architecture overview
 
-C4 diagrams (Level 1 context, Level 2 containers, Level 3 refresh). Full history lives in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/ENGINEERING.md`](docs/ENGINEERING.md).
+C4 diagrams (Level 1 context, Level 2 containers, Level 3 components). Full
+history lives in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and
+[`docs/ENGINEERING.md`](docs/ENGINEERING.md). Why these runtime choices were
+made, plus the usual collector and operator workflows, are in
+[`docs/ENGINEERING.md`](docs/ENGINEERING.md).
+
+The live collector app is **partially Dockerized**. Colima Docker runs the
+warehouse and the isolated Review copy. The live Yahoo door, Streamlit
+sidecar, refresh workers, and headed Chrome stay Mac host processes.
+
+| Piece | Runtime now | Docker? |
+| --- | --- | --- |
+| PostgreSQL `127.0.0.1:5544` (`auction-etl-db-1`) | Colima Docker, `compose.auction-etl.yml` | Yes |
+| Isolated Review `https://localhost:8521` | `compose.collector-review.yml` Caddy + Hypercorn | Yes |
+| Live Review `https://localhost:8501` | launchd `com.auction-etl.web-api`: host Caddy + Hypercorn | No, host |
+| Streamlit sidecar `:8502` | Mac Python process | No, host |
+| Refresh worker + `run_latest_auction_refresh.py` | Mac Python + headed Chrome profiles | No, host |
+| Full-app / refresh images | `Dockerfile.auction-etl`, `Dockerfile.auction-etl.refresh` | Built for optional containers; live start does not use them |
 
 ### C4 Level 1 — System context
 
@@ -171,22 +188,26 @@ C4Context
 
     Person(collector, "Collector / operator", "Reviews comps; triggers refresh")
 
-    System(etl, "Auction ETL", "Caddy HTTP/2 + React/FastAPI Hypercorn + refresh + PostgreSQL warehouse")
+    System(etl, "Auction ETL", "Local collector workspace: Review UI, refresh, PostgreSQL warehouse")
 
+    System_Ext(yahoo_oidc, "Yahoo OIDC", "Identifies the collector")
     System_Ext(ebay, "eBay", "Completed/sold")
     System_Ext(grip, "Gripsweat", "Archive / official USD")
     System_Ext(yahoo_auc, "Yahoo Auctions", "Public closed Japan auctions")
     System_Ext(yahoo_flea, "Yahoo フリマ", "Public closed Japan flea")
     System_Ext(buyee, "Buyee", "Watchlist + bills")
     System_Ext(discogs, "Discogs", "Pressing identity")
+    System_Ext(fx, "FX rates", "Local currency to USD")
 
     Rel(collector, etl, "HTTPS localhost:8501")
+    Rel(etl, yahoo_oidc, "OIDC callback localhost:8501")
     Rel(etl, ebay, "Headed Chrome")
     Rel(etl, grip, "Probe / audit + lookback")
     Rel(etl, yahoo_auc, "HTTPS novelty + lookback")
     Rel(etl, yahoo_flea, "HTTPS search-only + lookback")
     Rel(etl, buyee, "Headed owner")
     Rel(etl, discogs, "API")
+    Rel(etl, fx, "Stamp USD")
 ```
 
 ### C4 Level 2 — Containers
@@ -195,102 +216,131 @@ C4Context
 flowchart TB
     Operator["Collector / operator"]
 
-    subgraph Door["Live Collector Review door"]
-        Caddy["Caddy 127.0.0.1:8501<br/>TLS 1.3 · HTTP/2"]
-        API["Hypercorn 127.0.0.1:8503<br/>h2c · FastAPI"]
-        React["React SPA<br/>web/dist"]
-        Streamlit["Streamlit sidecar<br/>HTTP 127.0.0.1:8502"]
+    subgraph Host["Mac host · live collector"]
+        Caddy["Host Caddy 127.0.0.1:8501<br/>TLS 1.3 · HTTP/1.1 · HTTP/2 · HTTP/3"]
+        API["Host Hypercorn 127.0.0.1:8503<br/>h2c · FastAPI + React"]
+        Streamlit["Host Streamlit sidecar<br/>HTTP 127.0.0.1:8502"]
+        Worker["Host refresh worker<br/>run_cloud_refresh_worker.py"]
+        Refresh["run_latest_auction_refresh.py"]
+        Chrome["Headed Chrome<br/>eBay + Buyee profiles"]
     end
 
-    subgraph UI["Collector Review pages"]
-        Review["Review marketplace sales"]
-        Collection["My collection<br/>Shelf · Acquisition · Spend"]
-        RefreshUI["Refresh marketplace sales"]
-        Home["Home · Match · Analytics · Pressings"]
+    subgraph Docker["Colima Docker"]
+        DB[("PostgreSQL auction-etl-db-1<br/>127.0.0.1:5544")]
+        DockerCaddy["Review Caddy<br/>127.0.0.1:8521 HTTP/2"]
+        DockerAPI["Review Hypercorn<br/>collector-api :8503"]
     end
 
-    subgraph Services["Python backend services · auction_etl/"]
-        Shelf["collection_shelf<br/>owned copies · anatomy · same-catalog fill"]
-        SpendSvc["collection_spend + spend_view<br/>USD buckets · line charts · platform filter"]
-        Billing["collection_billing<br/>yen bills · gaps · order"]
-        Import["collection_import<br/>Buyee / Record City / informal lots"]
-        Acquire["collection_acquisition<br/>type · shop · artist · package charts"]
-        Identity["discogs_identity + discogs_fill<br/>search · release · pressing assign"]
-        YahooIngest["yahoo_jp_ingest + refresh_lookback"]
-        Scope["tracked_listing_scope · warehouse · fx"]
+    subgraph Sources["External systems"]
+        YahooOIDC["Yahoo OIDC"]
+        Markets["eBay · Gripsweat · Yahoo Auctions · Yahoo フリマ · Buyee · Discogs"]
     end
 
-    subgraph Data["Authoritative data plane"]
-        DB[("PostgreSQL 127.0.0.1:5544<br/>auction_warehouse")]
-    end
-
-    subgraph Execution["Local execution · five marketplaces"]
-        Refresh["scripts/run_latest_auction_refresh.py"]
-        EbayOp["Headed eBay sold crawl"]
-        YahooJP["Yahoo JP HTTPS novelty + lookback"]
-        BuyeeOwner["Headed Buyee owner"]
-        Gripsweat["Gripsweat probe / audit + lookback"]
-    end
-
-    subgraph Sources["Marketplace sources"]
-        YahooA["Yahoo Auctions closed"]
-        YahooF["Yahoo フリマ closed"]
-        Ebay["eBay completed/sold"]
-        Grip["Gripsweat"]
-        Buyee["Buyee watchlist"]
-        Discogs["Discogs API"]
-    end
-
-    Operator -->|"HTTPS HTTP/2"| Caddy
+    Operator -->|"HTTPS HTTP/1.1 or HTTP/2 or HTTP/3"| Caddy
     Caddy -->|"h2c HTTP/2"| API
-    API --> React
-    React --> UI
+    API --> DB
+    API --> YahooOIDC
     Operator -.->|"legacy dual-run"| Streamlit
-    Review --> Scope
-    Collection --> Shelf
-    Collection --> Billing
-    Collection --> Import
-    Collection --> Acquire
-    Collection --> Identity
-    Collection --> SpendSvc
-    RefreshUI --> Refresh
-    Shelf --> DB
-    SpendSvc --> DB
-    Billing --> DB
-    Import --> DB
-    Acquire --> DB
-    Identity --> Discogs
-    Identity --> DB
-    Scope --> DB
-    YahooIngest --> DB
-    Refresh --> EbayOp
-    Refresh --> YahooJP
-    Refresh --> Gripsweat
-    Refresh --> BuyeeOwner
-    YahooJP --> YahooA
-    YahooJP --> YahooF
-    EbayOp --> Ebay
-    Gripsweat --> Grip
-    BuyeeOwner --> Buyee
+    Operator -->|"HTTPS :8521 isolated"| DockerCaddy
+    DockerCaddy -->|"h2c"| DockerAPI
+    DockerAPI --> DB
+    API -->|"enqueue refresh"| DB
+    Worker --> Refresh
+    Refresh --> Chrome
+    Refresh --> Markets
     Refresh --> DB
 ```
 
-### C4 Level 3 — Daily refresh lookback
+### C4 Level 3 — Collector Review components
 
 ```mermaid
-flowchart LR
-    PG["PostgreSQL<br/>max(ended_at|sold_at)"]
-    LB["refresh_lookback<br/>cutoff = max − N days<br/>default N=3"]
-    SCRAPE["Newest-first scrape<br/>eBay · Buyee · Gripsweat · Yahoo ×2"]
-    STOP["Stop when page ≤ cutoff<br/>or novelty / known-ID gate"]
-    PG --> LB --> SCRAPE --> STOP
+flowchart TB
+    subgraph API["Host Hypercorn · FastAPI"]
+        SPA["React SPA · web/dist"]
+        Session["Signed-cookie SessionMiddleware"]
+        Auth["auth · Yahoo OIDC"]
+        Health["health"]
+        ReviewR["review · match · artists"]
+        CollectionR["collection"]
+        AnalyticsR["analytics · library · pages"]
+        RefreshR["refresh"]
+    end
+
+    subgraph Services["auction_etl services"]
+        ReviewSvc["review_listings · tracked_listing_scope"]
+        CollectionSvc["collection_shelf · billing · import · acquisition · spend"]
+        IdentitySvc["discogs_identity · discogs_fill"]
+        WarehouseSvc["warehouse · parse · fx"]
+        JobsSvc["refresh_jobs · local_refresh_dispatch"]
+    end
+
+    DB[("PostgreSQL warehouse / account / ops")]
+    Discogs["Discogs API"]
+
+    SPA --> Session
+    Session --> Auth
+    Session --> Health
+    Session --> ReviewR
+    Session --> CollectionR
+    Session --> AnalyticsR
+    Session --> RefreshR
+    ReviewR --> ReviewSvc
+    CollectionR --> CollectionSvc
+    CollectionR --> IdentitySvc
+    AnalyticsR --> WarehouseSvc
+    RefreshR --> JobsSvc
+    ReviewSvc --> DB
+    CollectionSvc --> DB
+    IdentitySvc --> Discogs
+    IdentitySvc --> DB
+    WarehouseSvc --> DB
+    JobsSvc --> DB
 ```
+
+### C4 Level 3 — Refresh components
+
+```mermaid
+flowchart TB
+    Worker["run_cloud_refresh_worker.py"]
+    Latest["run_latest_auction_refresh.py"]
+    LB["refresh_lookback<br/>cutoff = max(ended_at or sold_at) − N days"]
+    YA["yahoo_auction novelty + lookback"]
+    YF["yahoo_fleamarket search-only + lookback"]
+    E["eBay headed sold+completed crawl"]
+    G["Gripsweat probe / audit"]
+    B["Buyee headed owner"]
+    POST["features → classify → FX → doctor"]
+    DB[("PostgreSQL")]
+
+    Worker --> Latest
+    Latest --> LB
+    LB --> YA
+    LB --> YF
+    LB --> E
+    LB --> G
+    LB --> B
+    YA --> POST
+    YF --> POST
+    E --> POST
+    G --> POST
+    B --> POST
+    POST --> DB
+    YA --> DB
+    YF --> DB
+    E --> DB
+    G --> DB
+    B --> DB
+```
+
+Daily refresh uses PostgreSQL `max(ended_at|sold_at) - lookback_days` (default 3)
+so scrapes stop once pages fall below that floor.
 
 ### Backend breakdown
 
 | Layer | What it owns |
 | --- | --- |
-| **Caddy + React/FastAPI** | Live UI on HTTPS `:8501`. Caddy terminates TLS/HTTP/2; Hypercorn serves the API on h2c `:8503`. Streamlit remains the `:8502` sidecar. No long marketplace crawls inside a request. |
+| **Host Caddy + React/FastAPI** | Live UI on HTTPS `:8501`. Caddy terminates TLS and speaks HTTP/1.1, HTTP/2, and HTTP/3; Hypercorn serves the API on h2c `:8503`. Streamlit remains the `:8502` sidecar. No long marketplace crawls inside a request. |
+| **Docker Review `:8521`** | Isolated Caddy + Hypercorn copy of the same UI. HTTP/2 only. Talks to the same warehouse. |
 | **collection_*** / **purchase_ingest_*** | My collection: headed Buyee/eBay import, bills, leave-out/dismiss, shelf, charts. |
 | **discogs_*** | Catalog search, release fetch, pressing upsert, same-catalog sibling fill (no HTTP when a pressing is already known). |
 | **warehouse / parse / fx** | Canonical `(marketplace, listing_id)` sales, money, FX. |
@@ -710,7 +760,7 @@ The accepted runtime is local: Collector Review on HTTPS `localhost:8501`, Postg
 flowchart LR
     Start["./scripts/start-local.sh"]
     Watch["Watcher. Restarts the app or the database if either stops"]
-    Caddy["Caddy HTTPS :8501<br/>TLS 1.3 HTTP/2"]
+    Caddy["Caddy HTTPS :8501<br/>TLS 1.3 HTTP/1.1 HTTP/2 HTTP/3"]
     API["Hypercorn :8503<br/>h2c FastAPI + React"]
     Streamlit["Streamlit sidecar :8502"]
     DB[("Local PostgreSQL 5544 auction_warehouse")]

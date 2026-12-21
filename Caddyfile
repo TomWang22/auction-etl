@@ -3,7 +3,7 @@
 	auto_https off
 	persist_config off
 	servers {
-		protocols h1 h2
+		protocols h1 h2 h3
 	}
 }
 

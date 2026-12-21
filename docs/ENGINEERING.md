@@ -2,13 +2,147 @@
 
 Single local product: one collector’s Yahoo Auctions / Yahoo フリマ / eBay /
 Gripsweat sales (Buyee optional legacy) in one PostgreSQL warehouse, reviewed
-in Streamlit. Purchases land from eBay / Buyee / Record City on My collection;
-My collection → Spend is the expense view. This document is the high-level map
-of stack, scrape, intake, duplicates, rate limits, and how to survive site
-layout changes.
+in Collector Review (Caddy + React/FastAPI). Streamlit remains the dual-run
+sidecar. Purchases land from eBay / Buyee / Record City on My collection;
+My collection → Spend is the expense view.
 
-Companion ops history: [`RUNBOOK.md`](RUNBOOK.md). Architecture history:
-[`ARCHITECTURE.md`](ARCHITECTURE.md).
+This document explains **why the runtime is shaped this way**, the **usual
+collector workflow**, the **usual operator workflow on this Mac**, and the
+stack, scrape, intake, duplicates, rate limits, and site-layout recovery map.
+
+Companion ops history: [`RUNBOOK.md`](RUNBOOK.md). C4 diagrams and dockerized
+status: [`ARCHITECTURE.md`](ARCHITECTURE.md). New-user install commands:
+[`../README.md`](../README.md). Measured HTTP and warehouse percentiles:
+[`warehouse-load-percentiles.md`](warehouse-load-percentiles.md).
+
+---
+
+## Why we chose this shape
+
+Auction ETL is a one-collector local workspace. The warehouse, the review
+UI, and the marketplace crawls all live on this Mac. Cloud hosts stay out of
+the data plane because headed Chrome, Yahoo’s `localhost:8501` callback, and
+the local dump/restore loop do not fit a request-scoped worker.
+
+| Choice | Why this, and not the other path |
+| --- | --- |
+| One local PostgreSQL warehouse | Sales, owned copies, refresh jobs, and account visibility need one identity: `(marketplace, listing_id)`. A second cloud database would split authority. |
+| Colima Docker for Postgres | The warehouse is reproducible, backed by a named volume, and published only on `127.0.0.1:5544`. Recreating the container keeps the same dump/restore contract. |
+| Partial Docker, live door on the host | Postgres and isolated Review `:8521` run in Docker. Live Review, Streamlit, refresh, and headed Chrome stay host processes so launchd, mkcert, and Chrome profiles keep working. |
+| Host Caddy on `:8501` | Yahoo OIDC requires HTTPS. Caddy terminates the mkcert cert, speaks HTTP/1.1, HTTP/2, and HTTP/3 to the browser, and keeps the public door separate from the API process. |
+| Hypercorn on `:8503` over h2c | uvicorn could not speak HTTP/2. Caddy proxies HTTP/2 cleartext to Hypercorn so the live hop multiplexes without a second TLS cert on the API. |
+| HTTP/3 on live `:8501` only | Host Caddy can bind UDP 8501 on loopback. Docker Review stays HTTP/2 because Colima’s SSH port forwarder does not carry container UDP to the Mac. |
+| Bind Caddy to `127.0.0.1` | The warehouse and Chrome profiles are local. Publishing the door on the LAN would expose a one-collector app without a LAN auth story. |
+| Signed-cookie sessions, no Redis, no Lua | One collector, one Hypercorn worker. Warehouse SELECTs are milliseconds. Extra cache servers would add failure modes without shortening the measured UI queue. |
+| One Hypercorn worker by default | Isolated k6 on 20 Dec 2026 did not beat one worker at 8 VUs. Raise `AUCTION_API_WORKERS` only after the Python queue is the limit. |
+| React/FastAPI as the live UI | Collector doors (My records, Market prices, Keep data fresh) are a SPA. Streamlit stays on `:8502` while dual-run pages remain useful. |
+| Refresh outside the HTTP request | Marketplace crawls last minutes and own Chrome. A Review click enqueues `ops.refresh_job`; the host worker runs `run_latest_auction_refresh.py`. |
+| Headed Google Chrome for eBay and Buyee | Those sites challenge or block true headless Chromium. The persistent profiles keep the signed-in owner. |
+| Yahoo Auctions + フリマ for Japan comps | Public closed search covers the market. Buyee watchlist is watched-only and operationally heavy. Buyee stays for bills and history. See [`ADR-2026-11-19-yahoo-jp-replace-buyee-comps.md`](ADR-2026-11-19-yahoo-jp-replace-buyee-comps.md). |
+| Yahoo フリマ search-only | Detail bursts 429 the whole flea host for many minutes. Refresh must keep going after a flea pause. |
+| Three-day lookback | Daily refresh stops at `max(ended_at\|sold_at) - 3 days` so a routine run does not walk archives back to 2014. |
+| Gripsweat as official USD on eBay twins | eBay cards show display currency. When Gripsweat has the same listing id, its sold USD is the transaction-day amount. Review still shows the native eBay row. |
+| Yahoo OIDC, no local password DB | Sign-in only identifies the collector. Authorization resolves the Yahoo subject to an account; the browser never supplies `account_id` as truth. |
+| mkcert names `localhost`, `127.0.0.1`, `::1` | The Yahoo callback is `https://localhost:8501/oauth2callback`. Extra hostnames need a cert and Yahoo-app change first. |
+| No Kubernetes, NodePort, or MetalLB | There is one Mac and a loopback door. HTTP/1.1, HTTP/2, and HTTP/3 all terminate on host Caddy `127.0.0.1:8501`. NodePort, MetalLB, and socat are the expensive cluster path used by other labs. Custom SNI is Caddy cert selection. |
+| No gRPC in this app | The collector UI is a browser talking HTTPS. Marketplace and Discogs traffic is HTTPS or a local Chrome CDP owner. |
+| Isolated Docker Review `:8521` | A container copy can prove the Caddy/Hypercorn split without taking the live Yahoo door. |
+| Isolated load ports `:8511`–`:8515` stay down | Load tests use a throwaway account and isolated ports. Live `:8501` is the operator door. |
+| Nearest-rank percentiles, p100 = max | Interpolation would invent a sample the run never saw. |
+| Vercel / Railway / Neon stay detached | They are historical shells. They must not connect to the loopback warehouse. See [`LOCAL_AUTHORITY_CUTOVER.md`](LOCAL_AUTHORITY_CUTOVER.md). |
+
+The live collector app is **partially Dockerized**. Colima runs
+`auction-etl-db-1` and `auction-etl-review-*`. Host launchd runs
+`com.auction-etl.web-api` (`scripts/run_collector_front.sh`): Hypercorn, then
+Caddy.
+
+---
+
+## Usual collector workflow
+
+This is the day-to-day loop for the person reviewing records. First-time
+machine setup is in the README **New user: working operations** section.
+
+```mermaid
+flowchart LR
+    SignIn["Open https://localhost:8501<br/>Sign in with Yahoo"]
+    Home["Home"]
+    Records["My records<br/>bills · Discogs · condition · spend"]
+    Artists["Artists to track"]
+    Refresh["Keep data fresh"]
+    Prices["Market prices"]
+    Review["Review marketplace sales"]
+    Match["Match new listings"]
+
+    SignIn --> Home
+    Home --> Records
+    Home --> Artists
+    Artists --> Refresh
+    Home --> Refresh
+    Refresh --> Prices
+    Refresh --> Review
+    Refresh --> Match
+    Records --> Prices
+```
+
+1. Open `https://localhost:8501` and sign in with Yahoo. The callback returns
+   to `/oauth2callback` on that same host.
+2. Land on **Home**. The three collector doors are **My records**, **Market
+   prices**, and **Keep data fresh**.
+3. In **My records**, bring in copies you bought: headed eBay or Buyee import,
+   Record City paste, or manual add for off-platform purchases. Confirm the
+   queue, **Leave out** rows that are not yours, then fill Discogs identity
+   and condition. **Spend** is the expense view for those copies.
+4. In **Artists to track**, enable the artists marketplace refreshes should
+   search. Japan comps come from public Yahoo closed search. eBay comes from
+   the headed Chrome owner. Gripsweat is HTTP probe/import.
+5. In **Keep data fresh**, start a refresh and watch each marketplace finish.
+   Crawls run outside the page request. When a marketplace is done, its new
+   sales must be visible in Review, not only in a side table.
+6. In **Market prices**, read what those copies and other sales of the same
+   pressing sold for, including what you paid when you own the sale.
+7. In **Review marketplace sales**, search the full listing grid when a single
+   sale needs a grade, scene, or Discogs fill.
+8. In **Match new listings** (Advanced), connect newly collected listings to
+   the exact physical pressing. Completeness, evidence, and pressing library
+   stay in Advanced so a weekend buyer is not asked to start there.
+
+Typical order once the shelf exists: **shelf first, then spend; refresh comps
+when they are stale; then match and review.** Refresh marketplace sales does
+not import personal bills. Bills come in under My records.
+
+Streamlit on `http://127.0.0.1:8502` is the dual-run sidecar. Use
+`https://localhost:8501` as the live collector door.
+
+---
+
+## Usual operator workflow on this Mac
+
+This is the loop for keeping the local workspace up.
+
+1. Start or recover the stack with `./scripts/start-local.sh`. That brings up
+   Colima Docker Postgres on `127.0.0.1:5544` and the live Review door. An
+   empty volume restores the newest warehouse dump.
+2. Confirm `curl -sk --http1.1 https://127.0.0.1:8501/api/health` returns
+   `HTTP/1.1 200`, `curl -sk --http2` returns `HTTP/2 200`, and Homebrew
+   `curl --http3-only` returns `HTTP/3 200`. Wire proof is a loopback pcap:
+   HTTP/1.1 is TCP 8501 with ALPN `http/1.1`; HTTP/2 is TCP 8501 with ALPN
+   `h2`; HTTP/3 is UDP 8501 QUIC v1 with Initial, Handshake, 1-RTT, ALPN
+   `h3`, and a decrypted HTTP/3 GET. 0-RTT is optional and is not the QUIC
+   gate. The three protocols stay on that loopback bind.
+3. Keep the door after Cursor quits with
+   `./scripts/install_web_api_launchagent.sh`.
+4. Before the first eBay refresh, sign in once in headed Chrome on
+   `profiles/chrome-cdp-facerecords` with the **password**, not a passkey.
+   Later refreshes start that owner off-desktop.
+5. If Buyee bills are in use, sign in once on `profiles/buyee`.
+6. Optional spare door: isolated Docker Review at `https://localhost:8521`.
+   That copy is HTTP/2 only and talks to the same warehouse.
+7. After a successful refresh, the newest dump under `output/backups/` is the
+   recoverability point. `./scripts/restart-local.sh` backs up first when the
+   database is up.
+8. Load tests stay on throwaway `loadtest@example.invalid` and isolated ports.
+   Isolated `:8511` stays down. Do not load-test the operator account.
 
 ---
 
@@ -17,10 +151,11 @@ Companion ops history: [`RUNBOOK.md`](RUNBOOK.md). Architecture history:
 | Layer | Choice | Why |
 | --- | --- | --- |
 | Language | Python 3.11+ | One runtime for scrape, parse, UI, CLI |
-| Package | `auction_etl` + `app/` | Library vs Streamlit pages |
+| Package | `auction_etl` + `web/` + `app/` | Library, live React SPA, Streamlit dual-run pages |
 | Warehouse | PostgreSQL `127.0.0.1:5544/auction_warehouse` | Sole data authority |
 | ORM / SQL | SQLAlchemy 2 + Alembic | Engines, migrations, raw SQL where needed |
-| UI | Caddy HTTP/2 + React/FastAPI Hypercorn; Streamlit sidecar `:8502` | Operator UI on HTTPS localhost:8501 |
+| UI | Host Caddy HTTP/1.1+HTTP/2+HTTP/3 + React/FastAPI Hypercorn; Streamlit sidecar `:8502`; Docker Review `:8521` | Operator UI on HTTPS localhost:8501 |
+| Docker | Colima warehouse + isolated Review images | Live Review, Streamlit, refresh, and headed Chrome stay host processes |
 | Auth | Yahoo OIDC (Authlib) | Identifies the collector; does not scrape Yahoo Auctions |
 | Browser | Playwright + real Google Chrome (`channel=chrome`) | Headed only; eBay/Buyee block true headless |
 | HTTP | httpx / BeautifulSoup / lxml | Yahoo JP public HTTPS + `__NEXT_DATA__`; Gripsweat; Buyee HTTPS when WAF allows |
@@ -37,7 +172,7 @@ Companion ops history: [`RUNBOOK.md`](RUNBOOK.md). Architecture history:
 1. **Parse / classify** — pure functions over HTML or title text (`parsers/`, `classifiers/media.py`).
 2. **Service** — DB read/write with SQLAlchemy `text()` or small helpers (`services/*`).
 3. **Script / owner** — long-lived process (Buyee/eBay Chrome) or one-shot CLI.
-4. **Page** — Streamlit calls services; caches DataFrames; never crawls marketplaces inside a click.
+4. **Page** — React or Streamlit calls services; never crawls marketplaces inside a click.
 
 Identity is always **`(marketplace, listing_id)`**. Money and media ride on that key.
 
@@ -46,7 +181,12 @@ Identity is always **`(marketplace, listing_id)`**. Money and media ride on that
 ## 2. Backend layout
 
 ```text
-app/                          Streamlit pages
+web/                          Live React Collector Review
+  src/pages/HomePage.tsx      Collector doors
+  src/pages/CollectionPage.tsx My records / spend
+  src/pages/ReviewPage.tsx    Marketplace sales grid
+  src/pages/RefreshPage.tsx   Keep data fresh
+app/                          Streamlit dual-run pages
   collector_review.py         Review marketplace sales
   pages/17_My_Collection.py   Shelf / Acquisition / Spend views
   app/collection_spend_view.py Spend line charts + platform filter
@@ -66,7 +206,10 @@ auction_etl/
     local_warehouse_backup.py Latest dump, prune, worker sandbox scrub
   reporting/                  Review dataset integration
 scripts/
-  start-local.sh              Colima + db create/restore + Streamlit
+  start-local.sh              Colima + db create/restore + Caddy/Hypercorn Review
+  run_collector_front.sh      Host Hypercorn :8503 then Caddy :8501
+  run_caddy.sh                Host TLS door, HTTP/1.1, HTTP/2, and HTTP/3
+  run_web_api.py              Hypercorn FastAPI + React
   restart-local.sh            Backup first (if DB up), then start-local
   backup-auction-warehouse.sh RP-style dump + indexes.tsv + newest-only prune
   enforce-local-warehouse-tuning.sh
@@ -242,26 +385,54 @@ C4Container
     Person(collector, "Collector")
 
     Container_Boundary(etl, "Auction ETL") {
-        Container(caddy, "Caddy", "HTTPS :8501", "TLS 1.3 HTTP/2 door")
-        Container(ui, "Hypercorn + React/FastAPI", "h2c :8503", "Home, Review, Refresh, Artists, My collection")
-        Container(streamlit, "Streamlit sidecar", "HTTP :8502", "Legacy dual-run UI")
-        Container(refresh, "Refresh runner", "run_latest_auction_refresh.py", "Five-marketplace orchestration + ops.*")
+        Container(caddy, "Host Caddy", "HTTPS :8501", "TLS 1.3 HTTP/1.1 + HTTP/2 + HTTP/3 door")
+        Container(ui, "Host Hypercorn + React/FastAPI", "h2c :8503", "Home, Review, Refresh, Artists, My collection")
+        Container(streamlit, "Host Streamlit sidecar", "HTTP :8502", "Legacy dual-run UI")
+        Container(dockerReview, "Docker Review", "HTTPS :8521", "Isolated Caddy + Hypercorn copy")
+        Container(refresh, "Host refresh runner", "run_latest_auction_refresh.py", "Five-marketplace orchestration + ops.*")
         Container(services, "auction_etl services", "Python", "yahoo_jp_ingest, refresh_lookback, warehouse, collection_*")
         Container(parsers, "Parsers", "Python", "Yahoo / Buyee / eBay / Gripsweat HTML → fields")
-        ContainerDb(db, "PostgreSQL", "127.0.0.1:5544", "warehouse + account + ops")
+        ContainerDb(db, "Docker PostgreSQL", "127.0.0.1:5544", "warehouse + account + ops")
     }
 
     System_Ext(markets, "Marketplaces", "eBay, Gripsweat, Yahoo Auctions, Yahoo フリマ, Buyee")
 
-    Rel(collector, caddy, "HTTPS HTTP/2")
+    Rel(collector, caddy, "HTTPS HTTP/1.1 or HTTP/2 or HTTP/3")
     Rel(caddy, ui, "h2c HTTP/2")
+    Rel(collector, dockerReview, "Isolated HTTPS HTTP/2")
     Rel(collector, streamlit, "Legacy dual-run")
     Rel(ui, db, "Read/write review + shelf")
+    Rel(dockerReview, db, "Same warehouse")
     Rel(ui, refresh, "Enqueue / observe")
     Rel(refresh, services, "Ingest + lookback cutoffs")
     Rel(services, parsers, "Parse raw pages")
     Rel(refresh, markets, "Scrape newest-first")
     Rel(services, db, "Upsert (marketplace, listing_id)")
+```
+
+### C4 — Level 3 Collector Review components
+
+```mermaid
+flowchart TB
+    SPA["React SPA"]
+    Auth["auth / signed cookies"]
+    Review["review · match · artists"]
+    Collection["collection"]
+    Analytics["analytics · library · pages"]
+    RefreshAPI["refresh enqueue"]
+    Services["auction_etl services"]
+    DB[("PostgreSQL")]
+
+    SPA --> Auth
+    Auth --> Review
+    Auth --> Collection
+    Auth --> Analytics
+    Auth --> RefreshAPI
+    Review --> Services
+    Collection --> Services
+    Analytics --> Services
+    RefreshAPI --> Services
+    Services --> DB
 ```
 
 ### C4 — Level 3 Refresh components
@@ -390,7 +561,9 @@ Important `warehouse` tables: `auction`, `auction_detail`, `gripsweat_sale`, `re
 
 ## 9. Frontend performance contracts
 
-Streamlit re-runs the whole script on interaction. The browser “Running”
+Live Collector Review is the React SPA behind Caddy and Hypercorn. The
+Streamlit sidecar still re-runs the whole script on interaction. The browser
+“Running”
 accessibility status stays up until that run finishes — so Review first paint
 is dominated by Python over the kept pile, not by SQL (~0.5s).
 
@@ -440,6 +613,8 @@ Companion ops: [`RUNBOOK.md`](RUNBOOK.md) (フリマ 429). Discogs auth notes: `
 ## 11. Local authority reminder
 
 - DB: `DATABASE_URL=postgresql+psycopg://auction:auction@127.0.0.1:5544/auction_warehouse`
-- UI: `https://localhost:8501` with mkcert TLS
+- UI: `https://localhost:8501` with mkcert TLS, host Caddy HTTP/1.1, HTTP/2, and HTTP/3
+- Isolated Docker Review: `https://localhost:8521` HTTP/2
+- Streamlit sidecar: `http://127.0.0.1:8502`
 - GitHub is the promotion boundary; cloud must not attach to loopback Postgres
 - Specs: `docs/superpowers/specs/2026-11-21-local-recoverability-design.md`, `2026-11-21-headed-purchase-ingest-design.md`, `2026-11-21-recordcity-bulk-invoice-design.md`, `2026-11-21-discogs-title-match-design.md`
